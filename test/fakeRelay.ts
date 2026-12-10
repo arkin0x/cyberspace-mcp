@@ -15,8 +15,8 @@ import type { NostrEvent } from '../src/nostr/event.js'
 export interface FakePolicy {
   /** Reads need NIP-42 auth first, as the canonical relay requires. */
   requireAuth: boolean
-  /** The OK-false reason for an event, or null to accept it. */
-  refuse: (ev: NostrEvent) => string | null
+  /** The OK-false reason for an event, or null to accept it; `conn` is the connection's serial number on this relay (1, 2, ...), for a per-connection limit. */
+  refuse: (ev: NostrEvent, conn?: number) => string | null
   /** A dead relay: it accepts connections and answers nothing, ever. */
   silent: boolean
   /** It delivers stored events but never says EOSE. */
@@ -61,6 +61,8 @@ interface Connection {
   authedAs: string | null
   challenge: string
   subs: Map<string, Filter[]>
+  /** Its serial number on this relay, 1 for the first connection. */
+  serial: number
 }
 
 let challengeCounter = 0
@@ -87,6 +89,8 @@ export class FakeRelay {
   /** Called with every event a client publishes and the relay takes: a service listening on the relay (a fake NWC wallet). */
   readonly onPublished: Array<(ev: NostrEvent) => void> = []
   private readonly conns = new Set<Connection>()
+  /** How many connections were ever opened to this relay, and when (ms), for a connection-rate limit. */
+  readonly connectionsOpened: number[] = []
 
   constructor(url: string, policy: Partial<FakePolicy> = {}) {
     this.url = normalizeURL(url)
@@ -156,7 +160,8 @@ export class FakeRelay {
   }
 
   connect(socket: FakeSocket): Connection {
-    const conn: Connection = { socket, authed: false, authedAs: null, challenge: `challenge-${++challengeCounter}`, subs: new Map() }
+    this.connectionsOpened.push(Date.now())
+    const conn: Connection = { socket, authed: false, authedAs: null, challenge: `challenge-${++challengeCounter}`, subs: new Map(), serial: this.connectionsOpened.length }
     this.conns.add(conn)
     if (this.policy.requireAuth && !this.policy.challengeOnReq && !this.policy.silent) this.reply(conn, ['AUTH', conn.challenge])
     return conn
@@ -216,7 +221,7 @@ export class FakeRelay {
         if (this.policy.challengeOnReq) this.reply(conn, ['AUTH', conn.challenge])
         return
       }
-      const refusal = this.policy.refuse(ev)
+      const refusal = this.policy.refuse(ev, conn.serial)
       if (refusal) {
         this.reply(conn, ['OK', ev.id, false, refusal])
         return

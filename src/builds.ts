@@ -150,6 +150,17 @@ export class Builds {
     return b
   }
 
+  /** Record many pieces just placed under one build, written once (place_layout). Returns the build. */
+  recordMany(label: unknown, pieces: readonly BuildPiece[]): Build {
+    const b = this.ensure(this.target(label))
+    const ids = new Set(pieces.map((p) => `${p.lookupId}/${p.id}`))
+    b.pieces = b.pieces.filter((p) => !(ids.has(`${p.lookupId}/${p.id}`) && !p.removedAt))
+    b.pieces.push(...pieces.map(safe))
+    b.updatedAt = this.now()
+    this.save()
+    return b
+  }
+
   /**
    * The build a thing in a bag belongs to: the build with a piece still
    * there by this id, else by this lineage when exactly one piece has it

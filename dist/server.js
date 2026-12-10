@@ -8,8 +8,8 @@ import { readFileSync } from 'node:fs';
 import { FACE_MODES } from 'sno-core/face';
 import { EYE_REACH } from 'sno-core/eye';
 import { z } from 'zod';
-import { Agent, MAX_KEY_HEIGHT, Refusal } from './agent.js';
-import { MAX_MESSAGE_LENGTH } from './hidden/bags.js';
+import { Agent, MAX_KEY_HEIGHT, MAX_LAYOUT_PLACEMENTS, OBJECTS_PER_SECOND, Refusal } from './agent.js';
+import { BAG_SAFE_BYTES, MAX_MESSAGE_LENGTH } from './hidden/bags.js';
 import { MAX_COMMENT_LENGTH } from './hidden/comments.js';
 import { MAX_OPERATOR_MESSAGE } from './operator.js';
 import { RENDER_DEFAULT_SIZE, RENDER_MAX_SIZE, RENDER_MIN_SIZE } from './render.js';
@@ -54,7 +54,7 @@ export function kitsMarkdown(guides) {
         '',
         'Kits are local data on this machine. Never publish a kit, its guide, or a kit piece on its own; place pieces only as part of your own builds.',
         '',
-        'The workflow: `kit` to see what is installed and search, `kit_piece` for one piece (its origin, its openings or edges, where they face once turned), plan every placement (`piece`, `at` [x, y, z] in whole gibsons from your layout origin, `turn` in quarter turns about +y), `check_layout` until it shows no errors, `render` with `layout` to look (top view with `cut` for enclosed rooms), then stand at the origin, `check_layout` again with `origin: { "dx": 0, "dy": 0, "dz": 0 }`, and `place` each piece with `kit`, `turn`, `coordinate` (the same offsets) and the height it gives.',
+        'The workflow: `kit` to see what is installed and search, `kit_piece` for one piece (its origin, its openings or edges, where they face once turned), plan every placement (`piece`, `at` [x, y, z] in whole gibsons from your layout origin, `turn` in quarter turns about +y), `check_layout` until it shows no errors, `render` with `layout` to look (top view with `cut` for enclosed rooms), then stand at the origin, `check_layout` again with `origin: { "dx": 0, "dy": 0, "dz": 0 }`, and `place` each piece with `kit`, `turn`, `coordinate` (the same offsets) and the height it gives. A big build (dozens to hundreds of pieces in one cube) goes in one call instead: `place_layout` with the same placements, `origin` and that height, first with `dry_run: true`; it puts everything in one bag, signed once, and moves pieces by reference when the bag would be too full, as ONOSENDAI does.',
         '',
         ...guides.map((g) => `---\n\n<!-- ${g.kit}: ${g.title} -->\n\n${g.text.trim()}\n`),
     ].join('\n');
@@ -131,7 +131,7 @@ export const STARTER_TOOLS = ['identity', 'whereami', 'look', 'plan_hop', 'hop',
  */
 export const TOOL_NAMES = [
     'identity', 'whereami', 'look', 'plan_hop', 'hop', 'station', 'board', 'ride', 'ride_status', 'say', 'listen', 'wait_for',
-    'find', 'hide', 'items', 'forge_item', 'seal_chest', 'seal_door', 'open_chest', 'comment', 'take', 'place', 'placed', 'remove_placed',
+    'find', 'hide', 'items', 'forge_item', 'seal_chest', 'seal_door', 'open_chest', 'comment', 'take', 'place', 'place_layout', 'placed', 'remove_placed',
     'move_placed', 'constrain_placed', 'builds', 'build', 'build_add', 'build_rename', 'build_use', 'build_notes', 'notes', 'delete_build', 'trash', 'restore_build', 'set_avatar', 'publish_object', 'validate_object', 'render', 'kit', 'kit_piece', 'check_layout', 'budget', 'outbox', 'inbox',
     'orders_waiting', 'follow_operator', 'roam', 'visit', 'wallet', 'message_operator', 'log_travel', 'wake_again', 'work_done',
 ];
@@ -192,6 +192,14 @@ const placementSchema = z.object({
     open: z.array(z.enum(['+x', '-x', '+y', '-y', '+z', '-z'])).optional().describe('World faces of this tile left open on purpose: the way in from outside.'),
     height: z.number().int().min(0).max(16).optional().describe('This piece\'s bag height, in place of the layout\'s.'),
     room_height: z.number().int().min(1).max(16).optional().describe('On a closed door: it will be sealed with seal_door as a locked door whose room is the cube of this height around it; give the locked room\'s pieces this height.'),
+});
+/** One piece of place_layout: a check_layout placement whose at may hold parts of a gibson. */
+const layoutPlacementSchema = z.object({
+    piece: z.string().describe('The kit piece\'s id (or the unique end of it).'),
+    at: z.union([z.tuple([z.number(), z.number(), z.number()]), z.object({ x: z.number(), y: z.number(), z: z.number() })]).describe('Gibsons from origin: [x, y, z]. Parts of a gibson are baked into the copy.'),
+    turn: z.number().int().optional().describe('Quarter turns about Y in degrees: 0, 90, 180, 270 (90 takes +x to -z and +z to +x).'),
+    scale: z.number().int().min(0).optional(),
+    label: z.string().max(80).optional(),
 });
 const snoPayload = z.record(z.string(), z.unknown()).describe('An SNO object payload (DECK-0003 section 1): v, name, unit, mode, vertices, colors, faces, and the optional fields.');
 /** What items and chests are, said once and reused in every tool that touches them (arkinox, 2026-10-12). */
@@ -579,6 +587,18 @@ export function createServer(agent, log = () => { }, hooks = {}, options = {}) {
         },
         annotations: { readOnlyHint: false, destructiveHint: false },
     }, async (args) => call(() => agent.place(args)));
+    server.registerTool('place_layout', {
+        title: 'Place a layout of kit pieces in one bag',
+        description: `Place a whole build of kit pieces into ONE bag in one call, signed once, as ONOSENDAI fills a bag: for a big build (a city of hundreds of pieces) instead of one place call per piece. Each placement is a kit piece, at: [x, y, z] from origin, turn and scale, as check_layout takes them (check the layout there first, at whole gibsons). at may hold parts of a gibson (y -7.6): a coordinate is always whole gibsons, so the rest is baked into that piece's copy (120 ticks to a gibson for a unit-0 piece; pieces of unit 4 and up need whole gibsons, and a piece that turns as it moves may only be moved by part of a gibson along its turning axis). Every piece must lie in the one cube of height that holds origin, unclipped; any that does not is listed and nothing is placed. The bag is read fresh from the relays first and what it holds is kept. A piece over 16,384 bytes goes by reference (its own sealed kind 33331 object); when the bag would pass ${BAG_SAFE_BYTES} bytes, the largest of the rest go by reference too until it fits, exactly as ONOSENDAI decides; if even all of them by reference do not fit, nothing is placed. dry_run: true checks everything and says how many go inline and by reference and how large the bag and its objects are, and sends nothing; use it first. Otherwise the hidden objects go out first, one after another at ${OBJECTS_PER_SECOND} a second under the canonical relay's rate limit (about 160 s for 390 objects; the dry run says how long), then the bag once. A rate-limited object is sent again as the same event after a wait. If the call stops before the bag (no relay takes an object, a STOP, a lost answer), every object already out is named by its address and kept in this server's layout journal: call place_layout again with the same layout and it reuses them and goes on, and once the bag went out the same call says the layout is already placed instead of placing it twice. At most ${MAX_LAYOUT_PLACEMENTS} pieces a call; another call with a different layout adds to the same bag. Every piece is recorded in build (or the current build).`,
+        inputSchema: {
+            placements: z.array(layoutPlacementSchema).min(1).max(MAX_LAYOUT_PLACEMENTS),
+            origin: coordinate.describe('Where the layout\'s [0, 0, 0] is: 64 hex, { x, y, z, plane }, or { dx, dy, dz } from where you stand.'),
+            height: z.number().int().min(0).max(MAX_KEY_HEIGHT).describe('The bag height: every piece goes into the one cube of this height that holds origin.'),
+            build: buildArg,
+            dry_run: z.boolean().optional().describe('true to check and measure only: nothing is signed for the relays or sent.'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    }, async (args) => call(() => agent.placeLayout(args)));
     /** How a placed thing is named, said once for the tools that take one (arkinox, 2026-10-20). */
     const targetWords = 'Which thing (required): "last" (the newest thing you placed or moved, of any type unless you give type; also "this" or "it"), its exact name as placed lists it (a shard\'s name, a message\'s first words, a key\'s or chest\'s name; never part of a name), or its id (at least 8 hex characters, as placed, hide or move_placed gave it). When a name fits several things the call is refused with the candidates and their ids; nothing is changed.';
     const typeWords = z.enum(['shard', 'message', 'key', 'chest', 'audio']).optional().describe('Only things of this type: "last" with type "shard" is the newest shard you placed. Use it when your operator names the kind of thing ("delete the shard").');

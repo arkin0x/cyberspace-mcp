@@ -34,7 +34,10 @@ import { askChainEvents, parsePubkey } from './chain/resolve.js';
 import { causeWords, decideSelfCheck } from './chain/selfCheck.js';
 import { AVATAR_CONTENT_WARN, AVATAR_KIND, DEFAULT_AVATAR_PER_DAY, avatarContentBytes, avatarTemplate, avatarTooLarge, avatarTooLargeWords, paidShard, verifyAvatar } from './avatar.js';
 import { Chat } from './chat.js';
-import { CHAT_KIND, HIDDEN_KIND, bagGrowthRefusal, MAX_ABOUT, MAX_ITEM_NAME, bagEntries, carriedTags, hintPlaneFor, namesNoPlane, planeOfEntry, sameHintBox, MAX_MESSAGE_LENGTH, MAX_RIDDLE_LENGTH, OBJECT_KIND, bagSettingsOf, bagTemplate, chestInnerTemplate, heightHint, isReference, audioLabel, itemLineage, keyInnerTemplate, messageInnerTemplate, messagePreview, objectTemplate, payloadBytes, referenceCount, referenceTo, rumorOf, shardInnerTemplate, unbag, wantsReference, entryKey, } from './hidden/bags.js';
+import { BAG_SAFE_BYTES, MAX_REFERENCES_PER_BAG, CHAT_KIND, HIDDEN_KIND, bagGrowthRefusal, MAX_ABOUT, MAX_ITEM_NAME, bagEntries, carriedTags, hintPlaneFor, namesNoPlane, planeOfEntry, sameHintBox, MAX_MESSAGE_LENGTH, MAX_RIDDLE_LENGTH, OBJECT_KIND, bagSettingsOf, bagTemplate, chestInnerTemplate, heightHint, isReference, audioLabel, itemLineage, keyInnerTemplate, messageInnerTemplate, messagePreview, objectTemplate, objectTemplateOf, payloadBytes, referenceCount, referenceTo, rumorOf, shardInnerTemplate, unbag, wantsReference, entryKey, } from './hidden/bags.js';
+import { ReferenceBatcher } from './hidden/referenceBatch.js';
+import { LayoutJournal, layoutHash, sha256Hex } from './hidden/layoutJournal.js';
+import { bagMeter, bagSizeRefusal, planFit, referenceFor, sealedLength, signedBytes, widestHint, withReferences } from './hidden/bagFit.js';
 import { MAX_COMMENT_LENGTH, itemKind, sealedComment } from './hidden/comments.js';
 import { forgeKey, openWithSecret, openerFor, readContents, requiresLabel, sealEntries } from './hidden/chests.js';
 import { CASHU_TOKEN, chestStatus, contentLine, contentRow, handle, itemRow, placeWords, purposeOf, takenRow } from './items.js';
@@ -45,7 +48,7 @@ import { attributed, bytesToHex, hexToBytes, nowSeconds, signEvent, tagValue } f
 import { Outbox } from './nostr/outbox.js';
 import { unwrapMessage, wrapMessage, wrapReaction } from './nostr/dm.js';
 import { mergeAnswers } from './nostr/relayOutcome.js';
-import { DEFAULT_RELAY, GENERAL_RELAYS, Relays, isDefaultRelay, normalizeRelay } from './nostr/relays.js';
+import { DEFAULT_RELAY, GENERAL_RELAYS, Relays, isDefaultRelay, normalizeRelay, RATE_LIMITED } from './nostr/relays.js';
 import { OperatorWatch } from './follow.js';
 import { ORDERS_POLL_MS, OperatorChannel, noOperatorWords } from './operator.js';
 import { Presence, neighborhoodFilter, sectorsApart } from './presence.js';
@@ -54,8 +57,8 @@ import { profileTemplate, MAX_PICTURE_URL, pictureUrl, publishedFields } from '.
 import { objectHandle, renderShard } from './render.js';
 import { validateSnoPayload } from './sno.js';
 import { DoorStore, MAX_LOOK_BYTES, ROOM_BAG_SETTINGS, roomEntries, roomKey, roomLookupId } from './hidden/doors.js';
-import { turnModel } from './kits/transform.js';
-import { KitLibrary, kitsDirCandidates } from './kits/library.js';
+import { shiftModel, splitOffset, ticksPerGibson, turnModel } from './kits/transform.js';
+import { KitError, KitLibrary, kitsDirCandidates } from './kits/library.js';
 import { KIT_PUBLISH_REFUSAL, checkLayoutTool, clipWords, kitCall, kitPieceIn, kitPieceTool, kitShard, kitTool, renderLayout } from './kits/tools.js';
 import { kitObject } from './kits/transform.js';
 import { chosenConstrainOf, walkWords, withAuthoredConstrain } from './walkConstrain.js';
@@ -180,6 +183,19 @@ function followOffWords(reason) {
 }
 /** The one DM when a STOP begins a halt: short, in the BRIEF style (follow-up to #45). */
 export const STOPPED_WORDS = 'Stopped. I\'ll wait for your next message.';
+/**
+ * Hidden objects sent a second, one at a time on the one connection: under
+ * the canonical relay's limit for addressable kinds (grain at
+ * relay.onosendai.tech: 3 a second, a burst of 8, per connection; 10 a second
+ * overall), so a city's 390 objects take about 160 s and never trip it.
+ */
+export const OBJECTS_PER_SECOND = 2.5;
+/** Tries for one object while a relay answers that it is rate limited, each after a longer wait (1 s, 2 s, ... 8 s). */
+const OBJECT_SEND_TRIES = 8;
+/** The most pieces one place_layout call places: as many references as one bag is read for (bags.ts MAX_REFERENCES_PER_BAG). */
+export const MAX_LAYOUT_PLACEMENTS = MAX_REFERENCES_PER_BAG;
+/** The public face of a hidden object, for measuring one (bags.ts OBJECT_PREVIEW). */
+const OBJECT_PREVIEW_TEXT = 'This object is hidden at a place in cyberspace. Find it with ONOSENDAI: https://onosendai.tech';
 export class Agent {
     config;
     pubkey;
@@ -187,6 +203,11 @@ export class Agent {
     kits;
     /** The doors this server sealed, with their secrets (keys/doors.json in the state directory, never shown). */
     doors;
+    /** Fetches what bags' references name, many at once (referenceBatch.ts). */
+    references;
+    /** Hidden objects a second (OBJECTS_PER_SECOND), and when the next may go (ms). */
+    objectsPerSecond;
+    nextObjectAt = 0;
     npub;
     relays;
     keeper;
@@ -267,6 +288,8 @@ export class Agent {
         if (urls.length === 0)
             throw new Error('no usable relay URL was given');
         this.relays = new Relays({ urls, signAuth: async (t) => finalizeEvent(t, this.sk), websocketImplementation: config.websocketImplementation, maxWaitMs: config.relayMaxWaitMs, log: this.log, beforePublish: () => held.assert('publish an event') });
+        this.references = new ReferenceBatcher((filter) => this.relays.query(filter));
+        this.objectsPerSecond = config.objectsPerSecond && config.objectsPerSecond > 0 ? config.objectsPerSecond : OBJECTS_PER_SECOND;
         this.holders = new Holders(dir, this.relays.canonical);
         this.keeper = new ChainKeeper(dir, this.relays, this.holders, this.pubkey, this.log);
         this.outbox = new Outbox(dir, this.relays, {
@@ -1871,19 +1894,9 @@ export class Agent {
         });
     }
     // ---- find -----------------------------------------------------------------
-    async resolveReference(ref) {
-        try {
-            if (ref[0] === 'e') {
-                const got = await this.relays.query({ ids: [ref[1]] });
-                return got[0] ?? null;
-            }
-            const [kind, pubkey, ...rest] = ref[1].split(':');
-            const got = await this.relays.query({ kinds: [Number(kind)], authors: [pubkey], '#d': [rest.join(':')] });
-            return got.sort((a, b) => b.created_at - a.created_at)[0] ?? null;
-        }
-        catch {
-            return null;
-        }
+    /** The event a reference names, or null: batched with every other reference asked for in the same turn (referenceBatch.ts). */
+    resolveReference(ref) {
+        return this.references.resolve(ref).catch(() => null);
     }
     /** Where a found thing is, as the item store keeps it. */
     static placeOfHidden(h) {
@@ -2282,6 +2295,134 @@ export class Agent {
         }
         throw new Refusal('contents must be one of: { message }, { object }, { key: { name } }, { chest: { name, lock, entries } }, { door: { name, lock, room_height } }.');
     }
+    /**
+     * Which of `fresh` (inline shards this write is writing) go by reference so
+     * the bag of `merged` fits (bagFit.ts planFit, as ONOSENDAI's signBag): none
+     * when it fits as it is, else the largest first until it does. `forced` are
+     * shards that go by reference whatever the size (large by themselves,
+     * wantsReference). Measured as signed, with the longest configured relay
+     * as each reference's hint, and nothing sealed or sent. `refusal` is the
+     * words when even every candidate by reference does not fit.
+     */
+    planByReference(merged, fresh, bag, forced = new Set(), dOf = () => undefined) {
+        const hint = widestHint(this.relays.urls);
+        const candidates = fresh.flatMap((e) => referenceFor(e, this.pubkey, dOf(e) ?? randomBytes(16).toString('hex'), hint) ?? []);
+        const chosen = new Map(candidates.filter((c) => forced.has(c.key)).map((c) => [c.key, c]));
+        const measure = bagMeter(bag.lookupId, bag.height, bag.settings, bag.place, bag.createdAt);
+        const plan = planFit(withReferences(merged, chosen), candidates.filter((c) => !chosen.has(c.key)), (es) => bagSizeRefusal(measure(es)));
+        const convert = new Map([...chosen, ...plan.convert]);
+        return { convert, refusal: plan.refusal, bytes: measure(withReferences(merged, convert)), measure };
+    }
+    /** Waits for the next hidden object's turn: OBJECTS_PER_SECOND, one after another. */
+    async objectSlot() {
+        const now = Date.now();
+        const at = Math.max(now, this.nextObjectAt);
+        this.nextObjectAt = at + 1000 / this.objectsPerSecond;
+        if (at > now)
+            await new Promise((r) => setTimeout(r, at - now));
+    }
+    /**
+     * One hidden object to the relays, paced (objectSlot). A relay that answers
+     * it is rate limited (RATE_LIMITED: NIP-01's prefix or grain's words) is
+     * sent the SAME signed event again after a wait, up to OBJECT_SEND_TRIES
+     * times; its socket is kept (relays.ts TRANSIENT). Taken when any relay
+     * took it, as every publish here is.
+     */
+    async publishPaced(event) {
+        let pending = [...this.relays.urls];
+        const accepted = [];
+        const reasons = {};
+        for (let k = 0; k < OBJECT_SEND_TRIES && pending.length > 0; k++) {
+            if (k > 0)
+                await new Promise((r) => setTimeout(r, Math.min(8, k) * 1000));
+            await this.objectSlot();
+            const r = await this.relays.publishMany(pending, event);
+            if (r.ok)
+                accepted.push(...r.accepted);
+            const limited = [];
+            for (const [url, why] of Object.entries(r.reasons)) {
+                if (RATE_LIMITED.test(why)) {
+                    limited.push(url);
+                    reasons[url] = why;
+                }
+                else
+                    reasons[url] = why;
+            }
+            for (const url of accepted)
+                delete reasons[url];
+            pending = limited;
+        }
+        for (const url of pending)
+            reasons[url] = `${reasons[url]} (still, after ${OBJECT_SEND_TRIES} tries)`;
+        if (accepted.length > 0)
+            return { ok: true, accepted, reasons };
+        return { ok: false, reason: Object.values(reasons)[0] ?? 'no relay accepted it', reasons };
+    }
+    /** The words for hidden objects out that no bag names, every one by its full address, added to an error (a Refusal, a STOP, a lost lock) without changing what kind of error it is. */
+    withOrphans(err, out, journal) {
+        if (out.length === 0)
+            return err;
+        const addresses = out.map((o) => `${OBJECT_KIND}:${o.event.pubkey}:${o.event.tags.find((t) => t[0] === 'd')?.[1] ?? ''}`);
+        const words = ` The bag was not written, so nothing was placed. ${out.length} hidden object(s) are out that no bag names yet; they cannot be read without this cube's key. ${journal
+            ? `They are kept in this server's layout journal (${journal.file} in the state directory): calling place_layout again with the same layout reuses every one of them under the same address, so nothing more is orphaned.`
+            : 'Remove them with a NIP-09 delete if they should not stay.'} Their addresses: ${addresses.join(', ')}.`;
+        if (err instanceof Refusal)
+            return new Refusal(`${err.message}${words}`);
+        if (err instanceof Error) {
+            err.message = `${err.message}${words}`;
+            return err;
+        }
+        return new Refusal(`${String(err)}${words}`);
+    }
+    /**
+     * Each planned candidate as its own kind 33331 object (bags.ts
+     * objectTemplateOf: the inline shard's payload, byte for byte, sealed with
+     * the bag's key under the candidate's d), signed and published one after
+     * another, paced under the canonical relay's limit (publishPaced); the
+     * reference names the first relay that took it. With a journal
+     * (place_layout, layoutJournal.ts): each object is kept signed before it is
+     * sent and marked once taken, an object a relay already took for the same
+     * piece is reused as it is, and one signed but not taken is sent again as
+     * the same event. Stops at the first object no relay takes, or at a STOP or
+     * a lost lock, with every object already out named by its full address.
+     */
+    async publishObjects(candidates, regionKey, now, kept) {
+        const out = new Map();
+        try {
+            for (const c of candidates) {
+                const i = kept?.indexOf.get(c.key);
+                const payloadHash = sha256Hex(c.payload);
+                const had = kept && i !== undefined ? kept.journal.objectFor(i, payloadHash) : null;
+                const same = had && had.d === c.d ? had : null;
+                if (same && same.accepted.length > 0) {
+                    out.set(c.key, { event: same.event, ref: ['a', c.ref[1], same.accepted[0], c.ref[3]], reused: true });
+                    continue;
+                }
+                const event = same ? same.event : this.sign(await objectTemplateOf(c.payload, regionKey, c.d, now));
+                if (kept && i !== undefined && !same)
+                    kept.journal.noteSigned({ i, d: c.d, payloadHash, event });
+                const result = await this.publishPaced(event);
+                if (!result.ok)
+                    throw new Refusal(`An object's own event (kind ${OBJECT_KIND}) was not accepted by any relay: ${result.reason}. Each relay said: ${Object.entries(result.reasons).map(([u, r]) => `${u}: ${r}`).join('; ')}.`);
+                if (kept && i !== undefined)
+                    kept.journal.noteAccepted(i, c.d, result.accepted);
+                out.set(c.key, { event, ref: ['a', c.ref[1], result.accepted[0] ?? '', c.ref[3]], reused: false });
+            }
+        }
+        catch (err) {
+            throw this.withOrphans(err, [...out.values()], kept?.journal ?? null);
+        }
+        return out;
+    }
+    /** hide's fit for one fresh inline shard: planned, and when it must go by reference, its object published. */
+    async fitByReference(merged, fresh, bag) {
+        const plan = this.planByReference(merged, fresh, bag);
+        if (plan.refusal || plan.convert.size === 0)
+            return { entries: merged, objects: [] };
+        const sent = await this.publishObjects([...plan.convert.values()], bag.regionKey, bag.now);
+        const entries = merged.map((e) => (isReference(e) ? e : sent.get(entryKey(e))?.ref ?? e));
+        return { entries, objects: [...sent.values()] };
+    }
     /** The key for the cube of `height` at `at`, priced against the caps and spent. */
     regionAt(at, height) {
         if (!Number.isInteger(height) || height < SCAN_MIN_HEIGHT || height > MAX_KEY_HEIGHT)
@@ -2321,14 +2462,28 @@ export class Agent {
             const hint = input.hint_heights ?? currentSettings?.hint ?? null;
             if (hint && !hintFits(hint, height))
                 throw new Refusal(`hint_heights ${hint.join(',')} cannot contain a height ${height} region: each must be from ${height} to 85.`);
-            const { entries, what, walk, objectEvent, item, chest, door, hold } = await this.entriesFor(input.contents, at, regionKey, now, { lookupId: key.lookupId, height });
+            const made = await this.entriesFor(input.contents, at, regionKey, now, { lookupId: key.lookupId, height });
+            const { walk, item, chest, door, hold } = made;
+            let { entries, what, objectEvent } = made;
             const have = new Set(carried.map(entryKey));
-            const merged = [...carried, ...entries.filter((e) => !have.has(entryKey(e)))];
+            let merged = [...carried, ...entries.filter((e) => !have.has(entryKey(e)))];
             const riddle = (input.riddle ?? currentSettings?.riddle ?? '').slice(0, MAX_RIDDLE_LENGTH);
             const createdAt = Math.max(now, (current?.created_at ?? 0) + 1, this.placements.floor(key.lookupId));
             // A hint the agent gives now names its plane; one carried forward keeps its own while the bag holds an entry there (spec 7.6 Planes, The hint).
             const hintPlane = input.hint_heights ? at.plane : hintPlaneFor(current, merged, at.plane);
-            const template = await bagTemplate(merged, regionKey, key.lookupId, height, createdAt, HIDDEN_KIND, room ? ROOM_BAG_SETTINGS : { heightTag: currentSettings?.heightTag ?? true, hint, riddle, contents: currentSettings?.contents, money: currentSettings?.money }, { at: at.position, plane: hintPlane });
+            const settings = room ? ROOM_BAG_SETTINGS : { heightTag: currentSettings?.heightTag ?? true, hint, riddle, contents: currentSettings?.contents, money: currentSettings?.money };
+            // A shard small enough to go inline goes by reference when the bag would not hold it inline (bagFit.ts, as ONOSENDAI's deploy):
+            // its own kind 33331 object, sealed with the bag's key, published first, so the bag never names what no relay has.
+            if ('object' in input.contents && entries.length === 1 && !isReference(entries[0])) {
+                const fitted = await this.fitByReference(merged, entries, { lookupId: key.lookupId, height, settings, place: { at: at.position, plane: hintPlane }, createdAt, regionKey, now });
+                if (fitted.objects.length === 1) {
+                    merged = fitted.entries;
+                    entries = [fitted.objects[0].ref];
+                    objectEvent = fitted.objects[0].event;
+                    what = `${what.replace(/, inline\)$/, ')')} by reference, because the bag would not hold it inline`;
+                }
+            }
+            const template = await bagTemplate(merged, regionKey, key.lookupId, height, createdAt, HIDDEN_KIND, settings, { at: at.position, plane: hintPlane });
             const bag = this.sign(template);
             // A bag past BAG_SAFE_BYTES is refused before anything is kept or sent, when this write makes it larger (ONOSENDAI lib/bagSize.ts, bagFit.ts growthRefusal):
             // the canonical relay refuses an event past 262,200 bytes, and a chest of up to 131,072 bytes (DECK-0004 §3.2) can bring a bag there. A write that shrinks a bag already past it still goes.
@@ -2414,6 +2569,178 @@ export class Agent {
             return this.hideReference(referenceTo(object, at.position, at.plane, this.relays.canonical), at, input.height, `object "${check.shard.name}" by ${object.pubkey.slice(0, 8)}... (public, by reference)`, input.build);
         }
         throw new Refusal('Give either an object payload or the address of a published kind 33331 object.');
+    }
+    /**
+     * place_layout: a whole layout of kit pieces into one bag, signed once
+     * (2026-12-10, the Cyber City: 497 pieces in one h11 bag). Every piece is
+     * checked first (its kit, its turn and scale, its place in the one cube,
+     * clipping), the bag is read fresh from the relays, and what goes by
+     * reference is planned as ONOSENDAI plans it (bagFit.ts): a piece over
+     * 16,384 bytes always, then the largest of the rest until the bag fits
+     * under BAG_SAFE_BYTES. dry_run stops there and sends nothing. Otherwise
+     * the hidden objects go out first, then the bag, once. A part of a gibson
+     * in a placement's `at` is baked into its copy (transform.ts shiftModel).
+     */
+    async placeLayout(input) {
+        const list = Array.isArray(input.placements) ? input.placements : [];
+        if (list.length === 0)
+            throw new Refusal('placements must list at least one piece: { piece, at: [x, y, z], turn, scale }.');
+        if (list.length > MAX_LAYOUT_PLACEMENTS)
+            throw new Refusal(`At most ${MAX_LAYOUT_PLACEMENTS} placements a call (as many references as ONOSENDAI reads in one bag); got ${list.length}. Place the rest with another call: it adds to the same bag.`);
+        const height = input.height;
+        const origin = this.target(input.origin, this.keeper.place());
+        const cubeOf = (p) => [p.x, p.y, p.z].map((v) => (v >> BigInt(height)).toString()).join(',');
+        const home = cubeOf(origin.position);
+        // Each piece, turned, scaled and moved by its part of a gibson, checked before anything is derived, signed or sent.
+        const made = new Map();
+        const problems = [];
+        let rounded = 0;
+        let baked = 0;
+        const pieces = list.map((p, i) => {
+            try {
+                const raw = Array.isArray(p.at) ? p.at : p.at && typeof p.at === 'object' ? [p.at.x, p.at.y, p.at.z] : [];
+                if (raw.length !== 3 || !raw.every((n) => typeof n === 'number' && Number.isFinite(n)))
+                    throw new KitError('at must be [x, y, z] in gibsons from the origin.');
+                const at = raw;
+                const id = `${p.piece}|${p.turn ?? 0}|${p.scale ?? 0}`;
+                let k = made.get(id);
+                if (!k) {
+                    k = kitObject(this.kits, String(p.piece), { turn: p.turn, scale: p.scale });
+                    made.set(id, k);
+                }
+                const split = splitOffset(at, k.shard.unit);
+                const shard = shiftModel(k.shard, split.ticks);
+                if (split.ticks.some((t) => t !== 0))
+                    baked++;
+                rounded = Math.max(rounded, split.rounded);
+                const per = ticksPerGibson(k.shard.unit) ?? TICKS_PER_UNIT;
+                const position = { x: origin.position.x + BigInt(split.whole[0]), y: origin.position.y + BigInt(split.whole[1]), z: origin.position.z + BigInt(split.whole[2]) };
+                if (position.x < 0n || position.y < 0n || position.z < 0n || cubeOf(position) !== home)
+                    throw new KitError(`it lies outside the height-${height} cube the origin is in, so it cannot go into that bag. Move the origin, or place it with another call at a height whose cube holds both.`);
+                const clipped = clipWords(k.entry, p.turn, p.scale, position, height, split.ticks.map((t) => t / per));
+                if (clipped)
+                    throw new KitError(clipped);
+                const v = validateSnoPayload(toPayload(shard));
+                if (!v.ok)
+                    throw new KitError(`its moved copy is not valid SNO: ${v.errors.join(' ')}`);
+                return { i, k, shard, position, label: p.label };
+            }
+            catch (err) {
+                if (err instanceof KitError || err instanceof Refusal) {
+                    problems.push(`placement ${i} (${String(p.piece)}): ${err.message}`);
+                    return null;
+                }
+                throw err;
+            }
+        });
+        if (problems.length)
+            throw new Refusal(`Nothing was placed: ${problems.length} placement(s) cannot be placed as given.\n${problems.slice(0, 20).join('\n')}${problems.length > 20 ? `\n... and ${problems.length - 20} more.` : ''}`);
+        const ready = pieces;
+        const cube = this.regionAt(origin, height);
+        // Inside one of this server's rooms at this height, the whole layout goes into the room bag, as hide puts each piece (DECK-0004 §3.7.4).
+        const inRoom = this.roomHeld(origin.position, origin.plane, height, cube.key);
+        const key = inRoom?.key ?? cube.key;
+        const regionKey = inRoom?.regionKey ?? cube.regionKey;
+        const hash = layoutHash({ origin: origin.position, plane: origin.plane, height, placements: list.map((p) => ({ piece: String(p.piece), at: Array.isArray(p.at) ? p.at : [p.at.x, p.at.y, p.at.z], turn: p.turn ?? 0, scale: p.scale ?? 0 })) });
+        return this.placements.withBags([key.lookupId], async () => {
+            const { current, entries: carried } = await this.placements.ownBag(key.lookupId, regionKey);
+            const have = new Set(carried.map(entryKey));
+            // The journal of this exact layout in this bag (layoutJournal.ts): what an earlier call of it sent.
+            const journal = new LayoutJournal(this.dir, key.lookupId, hash);
+            if (journal.bag) {
+                const still = journal.bag.keys.filter((k) => have.has(k)).length;
+                const queued = this.outbox.pending().some((e) => e.event.id === journal.bag.bagId);
+                if (still > 0 || queued) {
+                    return {
+                        text: `Already placed: this exact layout went into ${`the h${height} cube's bag`} with bag ${journal.bag.bagId.slice(0, 8)}... (${journal.bag.keys.length} piece(s)); ${still} of them ${still === 1 ? 'is' : 'are'} in the bag now${queued ? ', and that bag still waits in the outbox' : ''}. Nothing was placed again. To place it once more, take it down first (delete_build), or change the layout.`,
+                        data: { alreadyPlaced: true, bagId: journal.bag.bagId, pieces: journal.bag.keys.length, stillThere: still, queued, lookupId: key.lookupId },
+                    };
+                }
+            }
+            // Taken down since (none of it is in the bag): a new generation, none of its old objects reused (they may be deleted).
+            const reuse = journal.bag === null;
+            const now = nowSeconds();
+            const fresh = ready.map((r) => this.sign(shardInnerTemplate(r.shard, r.position, origin.plane, now)));
+            const indexOf = new Map(fresh.map((e, j) => [e.id, ready[j].i]));
+            const keptFor = (e) => {
+                if (!reuse || isReference(e))
+                    return null;
+                const i = indexOf.get(e.id);
+                return i === undefined ? null : journal.objectFor(i, sha256Hex(e.content));
+            };
+            // A piece an earlier call already signed an object for goes by reference again, under the same d: nothing it sent is left unnamed.
+            const forced = new Set(fresh.filter((e, j) => wantsReference(ready[j].shard) || keptFor(e) !== null).map((e) => e.id));
+            const large = fresh.filter((_, j) => wantsReference(ready[j].shard)).length;
+            const merged = [...carried, ...fresh.filter((e) => !have.has(entryKey(e)))];
+            const settings = inRoom ? ROOM_BAG_SETTINGS : current ? bagSettingsOf(current, height) : { heightTag: true, hint: null, riddle: '' };
+            const createdAt = Math.max(now, (current?.created_at ?? 0) + 1, this.placements.floor(key.lookupId));
+            const place = { at: origin.position, plane: hintPlaneFor(current, merged, origin.plane) };
+            const plan = this.planByReference(merged, fresh, { lookupId: key.lookupId, height, settings, place, createdAt }, forced, (e) => keptFor(e)?.d);
+            const byRef = [...plan.convert.values()];
+            const reusable = reuse ? byRef.filter((c) => { const i = indexOf.get(c.key); return i !== undefined && (journal.objectFor(i, sha256Hex(c.payload))?.accepted.length ?? 0) > 0; }).length : 0;
+            // Each object's size as signed, measured without sealing (bagFit.ts sealedLength).
+            const objectBytes = byRef.map((c) => signedBytes({ kind: OBJECT_KIND, created_at: now, content: OBJECT_PREVIEW_TEXT, tags: [['d', c.d], ['alt', OBJECT_PREVIEW_TEXT], ['encrypted', 'aes-256-gcm', 'A'.repeat(sealedLength(c.payload)), 'cyberspace:region']] }));
+            const largest = Math.max(0, ...objectBytes);
+            const counts = `${ready.length - byRef.length} inline and ${byRef.length} by reference (${large} large by themselves, ${byRef.length - large} because the bag would not hold them inline${reusable ? `; ${reusable} already sent by an earlier try of this layout, reused` : ''})`;
+            const toSend = byRef.length - reusable;
+            const sendWords = toSend > 0 ? ` Sending ${toSend} object(s) takes about ${Math.ceil(toSend / this.objectsPerSecond)} s: ${this.objectsPerSecond} a second, under the canonical relay's limit.` : '';
+            const cubeWords = `the h${height} cube at base x ${key.base.x} y ${key.base.y} z ${key.base.z}${inRoom ? `, inside the room of your door "${inRoom.door.name}" (its room bag)` : ''}`;
+            if (plan.refusal)
+                throw new Refusal(`Nothing was placed: even with every piece of this layout by reference the bag would not fit. ${plan.refusal} The bag there already holds ${carried.length} entr${carried.length === 1 ? 'y' : 'ies'}. Place part of the layout at another height or place.`);
+            if (largest > BAG_SAFE_BYTES)
+                throw new Refusal(`Nothing was placed: a piece's hidden object would be ${largest} bytes, past the ${BAG_SAFE_BYTES} one event may be. Leave that piece out.`);
+            const bakedWords = baked ? ` ${baked} piece(s) stand off the whole-gibson grid: the part of a gibson is baked into each copy's points${rounded > 1e-9 ? ` (rounded to the nearest tick, at most ${rounded.toFixed(4)} gibson off)` : ''}.` : '';
+            const summary = { pieces: ready.length, inline: ready.length - byRef.length, byReference: byRef.length, large, fitted: byRef.length - large, reused: reusable, bagBytes: plan.bytes, cap: BAG_SAFE_BYTES, entries: merged.length, carried: carried.length, objectBytes: objectBytes.reduce((a, b) => a + b, 0), largestObject: largest, offGrid: baked, lookupId: key.lookupId, cube: { height, base: key.base, plane: origin.plane }, keyMs: Math.round(cube.keyMs) };
+            if (input.dry_run) {
+                return {
+                    text: `Dry run, nothing signed was sent: ${ready.length} piece(s) would go into ${cubeWords}, ${counts}. The bag would be ${plan.bytes} of ${BAG_SAFE_BYTES} bytes with ${merged.length} entr${merged.length === 1 ? 'y' : 'ies'}${carried.length ? ` (${carried.length} already there)` : ''}; the ${byRef.length} hidden object(s) come to ${summary.objectBytes} bytes, the largest ${largest}.${bakedWords}${sendWords} Call again without dry_run to place it.`,
+                    data: { dryRun: true, ...summary },
+                };
+            }
+            // The objects go out first, paced, so the bag never names what no relay has; a refusal stops before the bag, and the journal keeps what went out.
+            const sent = await this.publishObjects(byRef, regionKey, now, reuse ? { journal, indexOf } : undefined);
+            const entries = merged.map((e) => (isReference(e) ? e : sent.get(entryKey(e))?.ref ?? e));
+            const written = fresh.map((e) => sent.get(e.id)?.ref ?? e);
+            let bag;
+            let out;
+            try {
+                bag = this.sign(await bagTemplate(entries, regionKey, key.lookupId, height, createdAt, HIDDEN_KIND, settings, place));
+                const tooBig = bagGrowthRefusal(bag, current);
+                if (tooBig)
+                    throw new Refusal(tooBig);
+                this.keys.noteOwnBag(key, createdAt, { bagId: bag.id, event: bag });
+                out = this.outbox.add(bag);
+            }
+            catch (err) {
+                throw this.withOrphans(err, [...sent.values()], journal);
+            }
+            // From here the bag is the outbox's: a second call of this layout says it is placed instead of placing it twice.
+            journal.noteBag({ bagId: bag.id, createdAt, keys: written.map(entryKey) });
+            const result = await this.outbox.send(out);
+            this.keys.notePlaced(key.lookupId, entryKey(written[written.length - 1]), createdAt);
+            // Read back from the relays, every reference fetched as any reader fetches it (in batches): what opens is what a visitor sees.
+            const opened = await unbag(bag, regionKey, (r) => this.resolveReference(r), { at: origin.position, plane: origin.plane }, height);
+            const refs = entries.filter(isReference).length;
+            this.keys.noteBag({ lookupId: key.lookupId, bagId: bag.id, author: this.pubkey, createdAt, height, base: key.base, entries: opened.map((h) => this.summarize(h, key.lookupId)), missing: refs - opened.filter((h) => h.ref).length, riddle: settings.riddle, hint: settings.hint, at: now });
+            const records = written.map((e, j) => this.buildPieceOf(e, opened, { lookupId: key.lookupId, height, at: placeOf(ready[j].position, origin.plane), createdAt, objectId: sent.get(fresh[j].id)?.event.id }));
+            let label = this.builds.target(input.build);
+            try {
+                label = this.builds.recordMany(input.build, records.map((r) => r.piece)).label;
+            }
+            catch (err) {
+                this.log(`builds: could not record a layout: ${err instanceof Error ? err.message : String(err)}`);
+            }
+            const accepted = out.accepted;
+            const refused = out.refused ?? {};
+            const text = [
+                `Placed ${ready.length} kit piece(s) in ${cubeWords} (lookup id ${key.lookupId.slice(0, 12)}...), ${counts}. The bag ${bag.id.slice(0, 8)}... is ${new TextEncoder().encode(JSON.stringify(bag)).length} of ${BAG_SAFE_BYTES} bytes and holds ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}${current ? ` (${carried.length} carried forward from ${current.id.slice(0, 8)}...)` : ''}. Key cost ${cube.keyMs.toFixed(0)} ms.${bakedWords}`,
+                accepted.length ? `Accepted by ${accepted.join(', ')}.` : `No relay accepted the bag${result.ok ? '' : `: ${result.reason}`}. It waits in the outbox.`,
+                Object.keys(refused).length ? `Refused by ${Object.entries(refused).map(([u, r]) => `${u}: ${r}`).join('; ')} (verbatim; a refusal is not retried).` : '',
+                opened.length < entries.length ? `Read back from the relays: ${opened.length} of ${entries.length} entries open.` : `Read back from the relays: all ${entries.length} entries open.`,
+                `Recorded in your build "${label}" (kept only on this machine). placed lists every piece; delete_build takes the build out again.`,
+            ].filter(Boolean).join('\n');
+            return { text, data: { ...summary, build: label, bagId: bag.id, bagBytes: new TextEncoder().encode(JSON.stringify(bag)).length, accepted, refused, opened: opened.length, ids: records.map((r, j) => ({ placement: ready[j].i, id: r.id, byReference: sent.has(fresh[j].id) })) } };
+        });
     }
     /** The newest event at a kind 33331 address ("33331:<pubkey>:<d>" or its naddr) on the configured relays. */
     async publicObject(given) {
@@ -2504,6 +2831,18 @@ export class Agent {
      * state only; nothing of it is published.
      */
     recordPiece(build, entry, opened, where) {
+        const { piece, id } = this.buildPieceOf(entry, opened, where);
+        try {
+            return { label: this.builds.record(build, piece).label, id };
+        }
+        catch (err) {
+            // The placement went out already: a ledger that cannot be written never fails it; the log says so.
+            this.log(`builds: could not record a piece: ${err instanceof Error ? err.message : String(err)}`);
+            return { label: this.builds.target(build), id };
+        }
+    }
+    /** The ledger's record of an entry just placed, and its id, as recordPiece writes it. */
+    buildPieceOf(entry, opened, where) {
         const ref = isReference(entry) ? entry : null;
         const key = entryKey(entry);
         const h = opened.find((x) => (ref ? !!x.ref && entryKey(x.ref) === key : !x.ref && x.inner.id === entry.id)) ?? null;
@@ -2513,14 +2852,7 @@ export class Agent {
             type: h ? h.type : 'unreadable', label: h ? labelOf(h) : 'placed', at: { x: where.at.position.x.toString(), y: where.at.position.y.toString(), z: where.at.position.z.toString() }, plane: where.at.plane,
             ...(ref && ref[0] === 'a' ? { objectAddress: ref[1] } : {}), placedAt: where.createdAt,
         };
-        try {
-            return { label: this.builds.record(build, piece).label, id };
-        }
-        catch (err) {
-            // The placement went out already: a ledger that cannot be written never fails it; the log says so.
-            this.log(`builds: could not record a piece: ${err instanceof Error ? err.message : String(err)}`);
-            return { label: this.builds.target(build), id };
-        }
+        return { piece, id };
     }
     // ---- builds, notes, the trash ------------------------------------------------
     //

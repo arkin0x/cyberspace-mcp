@@ -118,8 +118,15 @@ export function normalizeRelay(input) {
  * at that address) and `deleted:` (its author deleted it), RelayWriter.cpp.
  */
 export const REFUSED = /^(blocked|invalid|duplicate|pow|restricted|error|mute|replaced|deleted)\b/i;
-/** A relay's answer that may change by itself: not retried at once, left to the outbox's backoff. */
-export const TRANSIENT = /^(rate-limited|auth-required)\b/i;
+/**
+ * A relay's rate limit: NIP-01's `rate-limited:`, and grain's own words
+ * (relay.onosendai.tech says "Rate limit exceeded for category: addressable"
+ * with no prefix). The socket is alive: it is never dropped for this, and the
+ * same event is sent again later.
+ */
+export const RATE_LIMITED = /^rate-limited\b|\brate limit exceeded\b/i;
+/** A relay's answer that may change by itself: not retried at once, left to the outbox's backoff (or a caller's own pacing). */
+export const TRANSIENT = /^(rate-limited|auth-required)\b|\brate limit exceeded\b/i;
 /**
  * NIP-01's "already have this event": the relay holds this exact id, so it
  * took it. strfry (cyberspace.nostr1.com) says so with OK true, grain

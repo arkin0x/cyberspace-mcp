@@ -76,12 +76,13 @@ describe('the server', () => {
     expect(await prompts(client)).toEqual([])
     const instructions = client.getInstructions() ?? ''
     // Without a waker its two tools do not exist, so 43 in all here.
-    expect(instructions).toContain('shows 9 of its 53 tools')
+    expect(instructions).toContain('shows 9 of its 54 tools')
     expect(instructions).toContain('--tools all')
     expect(instructions).toContain('"tools" in config.json')
     expect(instructions).toMatch(/: station, board, ride, ride_status, wait_for, hide, .*log_travel\.$/m)
     expect(instructions).not.toMatch(/wake_again|work_done/)
-    expect(instructions.length).toBeLessThan(2000)
+    // The list of tools that are off names each one, so it grows by a name with each tool (2,004 with place_layout).
+    expect(instructions.length).toBeLessThan(2100)
     // About a sixth of the whole list's schema (61 KB, about 15k tokens, on 2026-11-09).
     expect(JSON.stringify(tools).length).toBeLessThan(12_000)
     // A tool left out is not there to call.
@@ -103,7 +104,7 @@ describe('the server', () => {
   it('keeps the waker\'s tools whenever a waker runs, whatever the selection', async () => {
     const client = await connect(STARTER_TOOLS, WAKER)
     expect(await names(client)).toEqual([...STARTER_TOOLS, 'wake_again', 'work_done'].sort())
-    expect(client.getInstructions()).toContain('shows 11 of its 55 tools')
+    expect(client.getInstructions()).toContain('shows 11 of its 56 tools')
     await client.close()
   })
 

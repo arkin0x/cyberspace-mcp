@@ -152,6 +152,7 @@ describe('every instruction from the operator is a job (arkinox, 2026-10-25)', (
     const idle = (): void => {
       for (const name of ['look', 'message_operator', 'say', 'inbox', 'find', 'station', 'follow_operator', 'roam', 'plan_hop', 'whereami', 'identity']) t.waker.noteTool(name, true)
       t.waker.noteTool('hop', false)
+      t.waker.noteTool('place_layout', true, {}, { dryRun: true })
     }
     await during(t.waker, progress)
     expect(t.waker.openWork?.idleTurns).toBe(0)

@@ -26,7 +26,8 @@ import { installKit, listKits, removeKit } from '../src/kits/install.js'
 import { KitLibrary, kitsDirCandidates, searchKits } from '../src/kits/library.js'
 import { checkLayout } from '../src/kits/layout.js'
 import { kitPieceIn } from '../src/kits/tools.js'
-import { kitObject, turnModel, turnY } from '../src/kits/transform.js'
+import { kitObject, turnAnim, turnModel, turnY } from '../src/kits/transform.js'
+import { composeRender, motionPose, newPose, phaseAt, readAnim } from 'sno-core/anim'
 import { toPayload } from 'sno-core/shards'
 import { createServer } from '../src/server.js'
 import { validateSnoPayload } from '../src/sno.js'
@@ -245,6 +246,60 @@ describe('kits: the library', () => {
     const auto = validateSnoPayload({ v: 2, name: 'pointer', unit: 0, mode: 'points', vertices: [[1, 0, 0]], colors: [7], faces: [] })
     if (!auto.ok) throw new Error(auto.errors.join(' '))
     expect(toPayload(turnModel(auto.shard, 1))).not.toHaveProperty('eye')
+  })
+
+  it('turns a motion (anim, DECK-0003 1.14) with the shard, exactly: at every moment the turned copy moves as the turned piece would', () => {
+    // A reader composes anim in the payload's frame about the copy's origin (sno-core composeRender, the render frame).
+    // A quarter turn there is (x, y, z) to (-z, y, x): G. The turned anim must pose as G · A · Gᵀ at every time.
+    const G1 = [[0, 0, -1], [0, 1, 0], [1, 0, 0]]
+    const matPow = (q: number): number[][] => { let m = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]; for (let k = 0; k < q; k++) m = G1.map((r) => [0, 1, 2].map((j) => r[0] * m[0][j] + r[1] * m[1][j] + r[2] * m[2][j])); return m }
+    const pose = (anim: unknown, t: number): number[] => {
+      const ms = readAnim(anim)
+      const poses = ms.map((m) => motionPose(m, phaseAt(m, t), newPose()))
+      const out = new Array<number>(16).fill(0)
+      composeRender(poses, poses.length, out)
+      return out
+    }
+    // Column-major 4x4 M; returns G M Gᵀ.
+    const conj = (M: number[], G: number[][]): number[] => {
+      const at = (r: number, c: number): number => M[c * 4 + r]
+      const out = [...M]
+      for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) { let v = 0; for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) v += G[r][i] * at(i, j) * G[c][j]; out[c * 4 + r] = v }
+      for (let r = 0; r < 3; r++) { let v = 0; for (let i = 0; i < 3; i++) v += G[r][i] * at(i, 3); out[12 + r] = v }
+      return out
+    }
+    const anims: unknown[][] = []
+    for (const a of ['x', 'y', 'z']) {
+      anims.push([['turn', a, 1, 24, 30]], [['turn', a, -1, 40, 0]], [['swing', a, 25, 1, 16, 70]], [['slide', a, 48, 1, 6, 10]], [['orbit', a, 180, 1, 30, 20]], [['orbit', a, 90, -1, 7, 300]], [['lift', a, -240, 20, 1, 9, 45]])
+      anims.push([['orbit', a, 180, 1, 30, 0], ['slide', 'y', 120, 1, 20, 0], ['turn', a, 1, 11, 5]])
+    }
+    anims.push([['path', 1, 1, 0, [120, 0, 0, 999], [0, 0, 0, 1]]], [['path', 3, 7, 15, [480, -30, 7, 2], [-9, 60, 300, 5], [0, 0, 0, 1]]])
+    for (const anim of anims) {
+      expect(readAnim(anim), JSON.stringify(anim)).toHaveLength(anim.length)
+      for (const q of [1, 2, 3]) {
+        const turned = turnAnim(anim, q) as unknown[][]
+        // Read in full by a reader, never a -0, and the same words.
+        expect(readAnim(turned), `${JSON.stringify(anim)} q ${q}`).toHaveLength(anim.length)
+        expect(JSON.stringify(turned)).not.toMatch(/-0[,\]]/)
+        expect(turned.map((m) => m[0])).toEqual(anim.map((m) => (m as unknown[])[0]))
+        for (const t of [0, 0.37, 1.9, 5.5, 13.25, 1765000000.125]) {
+          const want = conj(pose(anim, t), matPow(q))
+          const got = pose(turned, t)
+          for (let k = 0; k < 16; k++) expect(got[k], `${JSON.stringify(anim)} q ${q} t ${t} [${k}]`).toBeCloseTo(want[k], 6)
+        }
+      }
+      expect(turnAnim(anim, 4)).toEqual(anim)
+    }
+    // A path's waypoints turn exactly, in whole ticks; a dot line along +x flows along +z after one turn ((x, z) to (-z, x)).
+    expect(turnAnim([['path', 1, 1, 0, [120, 0, 0, 999], [0, 0, 0, 1]]], 1)).toEqual([['path', 1, 1, 0, [0, 0, 120, 999], [0, 0, 0, 1]]])
+    // turnModel carries it: the vertices and the motion turn together; with no anim nothing else changes.
+    const dots = validateSnoPayload({ v: 2, name: 'dots', unit: 0, mode: 'points', vertices: [[1, 0, 0]], colors: [7], faces: [], anim: [['path', 1, 1, 0, [120, 0, 0, 999], [0, 0, 0, 1]]] })
+    if (!dots.ok) throw new Error(dots.errors.join(' '))
+    const out = toPayload(turnModel(dots.shard, 1)) as unknown as { vertices: number[][]; anim: unknown }
+    expect(out.vertices[0]).toEqual([0, 0, 1])
+    expect(out.anim).toEqual([['path', 1, 1, 0, [0, 0, 120, 999], [0, 0, 0, 1]]])
+    // An entry a reader ignores is left as it is.
+    expect(turnAnim([['wobble', 1, 2, 3], ['slide', 'x', 10, 1, 4, 0]], 1)).toEqual([['wobble', 1, 2, 3], ['slide', 'z', 10, 1, 4, 0]])
   })
 
   it('knows a kit piece when an agent tries to publish one on its own, whatever it is called', () => {

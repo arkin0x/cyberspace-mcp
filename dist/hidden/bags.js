@@ -80,7 +80,8 @@ export const MAX_RIDDLE_LENGTH = 280;
  * The most a bag may grow to, in bytes as signed (ONOSENDAI lib/bagSize.ts
  * BAG_SAFE_BYTES): under the canonical relay's 262,200-byte limit on one
  * event, with a margin. A chest of up to 131,072 bytes (DECK-0004 3.2) can
- * bring a bag near it, and this server writes every entry inline.
+ * bring a bag near it; a shard that would take a bag past it goes by
+ * reference instead (bagFit.ts).
  */
 export const BAG_SAFE_BYTES = 240_000;
 /**
@@ -96,9 +97,16 @@ export function bagGrowthRefusal(bag, current) {
         return null;
     return `Too large for one bag: ${size} of ${BAG_SAFE_BYTES} bytes. Nothing was sent.`;
 }
-/** The most references one bag may make this server fetch, and how many at once. */
-const MAX_REFERENCES_PER_BAG = 64;
-const REFERENCE_CONCURRENCY = 4;
+/**
+ * The most references one bag may make this server fetch, and how many it
+ * opens at once (ONOSENDAI lib/hidden.ts MAX_REFERENCES_PER_BAG). A bag of
+ * references alone holds some 850 of them under BAG_SAFE_BYTES, so this is
+ * above that: a full bag opens whole. Every reference is asked for at once,
+ * so a batching resolver (referenceBatch.ts) fetches them in a few queries;
+ * the bound is on work, not round trips.
+ */
+export const MAX_REFERENCES_PER_BAG = 1024;
+const REFERENCE_CONCURRENCY = 8;
 /** A well-formed reference entry: an a or e tag of strings. */
 export function isReference(x) {
     return Array.isArray(x) && (x[0] === 'a' || x[0] === 'e') && typeof x[1] === 'string' && x[1].length > 0 && x.every((v) => typeof v === 'string');
@@ -127,7 +135,17 @@ export function wantsReference(shard) {
  */
 export async function objectTemplate(shard, regionKey, d, createdAt) {
     // The WALK default goes in what is sealed, as ONOSENDAI's objectTemplate writes it (#476).
-    const ciphertext = await encryptForRegion(regionKey, JSON.stringify(toPayload(withAuthoredConstrain(shard))));
+    return objectTemplateOf(JSON.stringify(toPayload(withAuthoredConstrain(shard))), regionKey, d, createdAt);
+}
+/**
+ * objectTemplate from a payload already written (ONOSENDAI objectTemplateOf):
+ * an inline shard's `content`, sealed exactly as it was carried, for a shard
+ * that goes by reference because its bag would not hold it inline
+ * (bagFit.ts). The same object, byte for byte, that a reader would have read
+ * inline.
+ */
+export async function objectTemplateOf(payload, regionKey, d, createdAt) {
+    const ciphertext = await encryptForRegion(regionKey, payload);
     return {
         kind: OBJECT_KIND,
         created_at: createdAt,
@@ -650,7 +668,15 @@ export function bagSettingsOf(ev, height) {
  * never as `h`; chat envelopes are written here too.
  */
 export async function bagTemplate(entries, regionKey, lookupId, height, createdAt, kind = HIDDEN_KIND, settings = DEFAULT_BAG_SETTINGS, place) {
-    const tags = [['d', lookupId], ['encrypted', ALGO, await encryptForRegion(regionKey, JSON.stringify(entries))], ['version', '2']];
+    return bagTemplateAround(entries, await encryptForRegion(regionKey, JSON.stringify(entries)), lookupId, height, createdAt, kind, settings, place);
+}
+/**
+ * bagTemplate around a ciphertext already made (ONOSENDAI bagTemplateAround):
+ * bagFit.ts passes a stand-in to measure a bag's signed size without
+ * encrypting it. `entries` give the public contents tags only.
+ */
+export function bagTemplateAround(entries, ciphertext, lookupId, height, createdAt, kind = HIDDEN_KIND, settings = DEFAULT_BAG_SETTINGS, place) {
+    const tags = [['d', lookupId], ['encrypted', ALGO, ciphertext], ['version', '2']];
     if (settings.heightTag)
         tags.push([HEIGHT_TAG, String(height)]);
     if (settings.hint) {
@@ -746,11 +772,27 @@ export async function unbag(outer, regionKey, resolve, origin, height) {
     const out = entries.map((entry) => (Array.isArray(entry) ? null : fromInner(entry, outer, keyHex, facts)));
     if (resolve) {
         const refs = entries.map((e, i) => [e, i]).filter(([e]) => isReference(e)).slice(0, MAX_REFERENCES_PER_BAG);
+        // Every reference is asked for at once, so a batching resolver fetches a
+        // bag's objects in a few queries (ONOSENDAI unbag); they are then opened a
+        // few at a time. One that cannot be fetched or opened is dropped.
+        const asked = refs.map(([ref]) => {
+            let target;
+            if (!ref[3] && !origin)
+                return Promise.resolve(null);
+            try {
+                target = resolve(ref).catch(() => null);
+            }
+            catch {
+                target = Promise.resolve(null);
+            }
+            return target;
+        });
         let next = 0;
         const worker = async () => {
             while (next < refs.length) {
-                const [ref, i] = refs[next++];
-                out[i] = await fromReference(ref, outer, regionKey, keyHex, resolve, facts, origin).catch(() => null);
+                const k = next++;
+                const [ref, i] = refs[k];
+                out[i] = await fromReference(ref, outer, regionKey, keyHex, () => asked[k], facts, origin).catch(() => null);
             }
         };
         await Promise.all(Array.from({ length: Math.min(REFERENCE_CONCURRENCY, refs.length) }, worker));

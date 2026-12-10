@@ -29,6 +29,15 @@
 // reader takes it as "path"). set_avatar refuses both in what the agent
 // writes, and keeps an unknown name in an object it copies by address.
 //
+// `pointsize`, `glow` (DECK-0003 1.15, 1.16: how a points-mode object's
+// points are drawn and the light around them) and `anim` (1.14: its motion
+// on the reader's clock), which sno-core 0.1.30 and 0.1.33 read and ONOSENDAI
+// draws, are kept in `extra` exactly as given when sno-core reads them: a
+// placed copy looks and moves as its author made it (2026-12-10: a kit's dot
+// lines lost their glow and their flow when placed). One sno-core does not
+// read (a glow it refuses, an anim with no motion it knows) is left out and
+// named in `repaired`, as a reader would draw it without.
+//
 // `objects` (DECK-0003 1.10: the payloads of placed objects carried inside the
 // object that places them), which sno-core 0.1.20 knows, is left out and named
 // in `ignored`, as every unknown field was before: this tool writes no table
@@ -38,8 +47,14 @@
 import { PART_REACH, blankName, fromPayload, readOpacity, toPayload, type ShardModel, type ShardPayload } from 'sno-core/shards'
 import { EYE_FIELD, readEye } from 'sno-core/eye'
 import { DEFAULT_FACE, FACE_FIELD, readFace } from 'sno-core/face'
+import { ANIM_FIELD, readAnim } from 'sno-core/anim'
+import { readGlow, readPointSize } from 'sno-core/glow'
 import { faceNameShaped } from './faceName.js'
 import { CONSTRAIN_FIELD, chosenConstrain } from './walkConstrain.js'
+
+/** The look fields kept when sno-core reads them (header). */
+const POINTSIZE_FIELD = 'pointsize'
+const GLOW_FIELD = 'glow'
 
 export type Validation =
   | {
@@ -177,7 +192,8 @@ export function validateSnoPayload(raw: unknown): Validation {
   const eye = Object.hasOwn(p, EYE_FIELD) ? readEye(carried[EYE_FIELD]) : undefined
   // Read from the payload as given: facing is a name, the same in either frame.
   const face = Object.hasOwn(p, FACE_FIELD) ? readFace(p[FACE_FIELD]) : undefined
-  const ignored = Object.keys(carried).filter((k) => k !== CONSTRAIN_FIELD && k !== EYE_FIELD && k !== FACE_FIELD)
+  const looks = [POINTSIZE_FIELD, GLOW_FIELD, ANIM_FIELD]
+  const ignored = Object.keys(carried).filter((k) => k !== CONSTRAIN_FIELD && k !== EYE_FIELD && k !== FACE_FIELD && !looks.includes(k))
   // Not written yet (see the header): named back to the agent, as before 0.1.20.
   if (p.objects !== undefined) ignored.push('objects')
   const repaired: string[] = []
@@ -192,7 +208,18 @@ export function validateSnoPayload(raw: unknown): Validation {
   if (eye) kept[EYE_FIELD] = eye
   if (face && face !== DEFAULT_FACE) kept[FACE_FIELD] = face
   if (unknownFace !== undefined) kept[FACE_FIELD] = unknownFace
-  const shard: ShardModel = Object.keys(kept).length ? { ...bare, extra: kept } : bare
+  // Kept as given when read, never rewritten, so the copy carries the author's own bytes (ONOSENDAI's deploy writes extra back unchanged).
+  for (const field of looks) {
+    if (!Object.hasOwn(carried, field)) continue
+    const raw = carried[field]
+    const reads = field === POINTSIZE_FIELD ? readPointSize(raw) !== undefined : field === GLOW_FIELD ? readGlow(raw) !== undefined : readAnim(raw).length > 0
+    if (reads) kept[field] = raw
+    else repaired.push(field)
+  }
+  // In the order the payload gave them, as sno-core carries them, so a copy is written as its author wrote it.
+  const order = [...Object.keys(carried).filter((k) => Object.hasOwn(kept, k)), ...Object.keys(kept).filter((k) => !Object.hasOwn(carried, k))]
+  const extraKept: Record<string, unknown> = Object.fromEntries(order.map((k) => [k, kept[k]]))
+  const shard: ShardModel = Object.keys(extraKept).length ? { ...bare, extra: extraKept } : bare
   const payload = toPayload(shard)
   return { ok: true, shard, payload, bytes: new TextEncoder().encode(JSON.stringify(payload)).length, vertices: shard.vertices.length, faces: shard.faces.length, ignored, repaired, ...(unknownFace !== undefined ? { unknownFace } : {}) }
 }
