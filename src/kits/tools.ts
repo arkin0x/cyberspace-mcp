@@ -142,8 +142,12 @@ export function kitPieceIn(lib: KitLibrary, shard: Pick<ShardModel, 'name' | 've
 
 export const KIT_PUBLISH_REFUSAL = 'is a kit piece. Kits are never published, as a whole or one piece on its own (your human\'s rule): build with a piece by placing it (place with kit), and publish only what you made yourself.'
 
-/** Why a kit piece placed at this gibson and height is clipped by its bag's cube, or null when it fits (ONOSENDAI deployFit.ts). */
-export function clipWords(entry: KitEntry, turn: number | undefined, scale: number | undefined, at: { x: bigint; y: bigint; z: bigint }, height: number): string | null {
+/**
+ * Why a kit piece placed at this gibson and height is clipped by its bag's
+ * cube, or null when it fits (ONOSENDAI deployFit.ts). `rest` is a part of a
+ * gibson baked into the copy (transform.ts shiftModel), in gibsons per axis.
+ */
+export function clipWords(entry: KitEntry, turn: number | undefined, scale: number | undefined, at: { x: bigint; y: bigint; z: bigint }, height: number, rest: readonly [number, number, number] = [0, 0, 0]): string | null {
   const q = quarters(turn)
   const k = 2 ** scaleStep(scale, entry.unit)
   const corners: Array<[number, number, number]> = []
@@ -152,7 +156,7 @@ export function clipWords(entry: KitEntry, turn: number | undefined, scale: numb
   const over: string[] = []
   const P = [at.x, at.y, at.z]
   for (let a = 0; a < 3; a++) {
-    const off = Number(P[a] - ((P[a] >> BigInt(height)) << BigInt(height)))
+    const off = Number(P[a] - ((P[a] >> BigInt(height)) << BigInt(height))) + rest[a]
     const lo = off + 0.5 + Math.min(...corners.map((c) => c[a])), hi = off + 0.5 + Math.max(...corners.map((c) => c[a]))
     if (lo < -1e-6) over.push(`${Math.round(-lo * 10) / 10} past -${'xyz'[a]}`)
     if (hi > side + 1e-6) over.push(`${Math.round((hi - side) * 10) / 10} past +${'xyz'[a]}`)

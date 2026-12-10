@@ -6,7 +6,7 @@ match and the walls that hide their steps, with decor to furnish them. With a
 kit installed, an agent searches it (`kit`, `kit_piece`), checks a planned
 build against the rules the kit declares (`check_layout`), looks at it
 (`render` with `layout`), and builds it (`place` with `kit`, `seal_door` for a
-locked room).
+locked room, or `place_layout` for a whole build in one bag).
 
 Kits are local data. Nothing here downloads, publishes or sends a kit. A kit
 you install stays on your machine; the agent places its pieces only inside

@@ -30,6 +30,34 @@ describe('placements (DECK-0003 1.9 rule 12) within the 4,096-unit position boun
   })
 })
 
+describe('how a points object is drawn and moves: pointsize, glow and anim (DECK-0003 1.14 to 1.16)', () => {
+  const dots = { ...tri, mode: 'points', pointsize: 18, glow: ['light', 240, 60], anim: [['path', 1, 1, 0, [120, 0, 0, 999], [0, 0, 0, 1]]], constrain: 'off' }
+
+  it('are kept exactly as given, in the order given, when sno-core reads them', () => {
+    const v = validateSnoPayload(dots)
+    expect(v.ok).toBe(true)
+    if (!v.ok) return
+    expect(v.ignored).toEqual([])
+    expect(v.repaired).toEqual([])
+    const out = v.payload as unknown as Record<string, unknown>
+    expect(out.pointsize).toBe(18)
+    expect(out.glow).toEqual(['light', 240, 60])
+    expect(out.anim).toEqual(dots.anim)
+    expect(Object.keys(out).filter((k) => ['pointsize', 'glow', 'anim', 'constrain'].includes(k))).toEqual(['pointsize', 'glow', 'anim', 'constrain'])
+  })
+
+  it('are left out, as repaired, when sno-core does not read them', () => {
+    const v = validateSnoPayload({ ...tri, glow: ['laser', 10, 10], anim: [['wobble', 1, 2, 3]], pointsize: 'big' })
+    expect(v.ok).toBe(true)
+    if (!v.ok) return
+    expect(v.repaired.sort()).toEqual(['anim', 'glow', 'pointsize'])
+    expect(v.ignored).toEqual([])
+    expect(v.payload).not.toHaveProperty('glow')
+    expect(v.payload).not.toHaveProperty('anim')
+    expect(v.payload).not.toHaveProperty('pointsize')
+  })
+})
+
 describe('fields this tool does not know', () => {
   it('are left out of the payload and named', () => {
     const v = validateSnoPayload({ ...tri, description: 'a note', blob: 'x'.repeat(40), type: 'shard' })
