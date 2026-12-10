@@ -12,7 +12,7 @@
 // title ("<title>: ...") loses that prefix.
 import { EYE_FIELD, readEye, withEye } from 'sno-core/eye';
 import { quarterTurnPart } from 'sno-core/parts';
-import { ANIM_FIELD, animOf, motionPose, newPose, readMotion } from 'sno-core/anim';
+import { ANIM_FIELD, animOf, readMotion } from 'sno-core/anim';
 import { MAX_UNIT, TICKS_PER_UNIT, neededExtent, ticksOf, toPayload, vertexAt } from 'sno-core/shards';
 import { validateSnoPayload } from '../sno.js';
 import { KitError } from './library.js';
@@ -206,14 +206,10 @@ export function splitOffset(at, unit) {
  */
 export function turningAxes(s) {
     const out = new Set();
-    for (const m of animOf(s)) {
-        const pose = newPose();
-        for (const u of [0.125, 0.25]) {
-            motionPose(m, u, pose);
-            if (pose.axis >= 0 && pose.angle !== 0)
-                out.add(pose.axis);
-        }
-    }
+    // By the motion's word (sno-core anim.ts MOTIONS): turn and swing turn about their axis; slide, lift, orbit and path only move.
+    for (const m of animOf(s))
+        if ((m.word === 'turn' || m.word === 'swing') && m.axis >= 0)
+            out.add(m.axis);
     return out;
 }
 /**

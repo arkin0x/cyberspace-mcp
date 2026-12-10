@@ -25,7 +25,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { generateSecretKey } from 'nostr-tools/pure'
 import { ticksOf } from 'sno-core/shards'
 import { Agent } from '../src/agent.js'
-import { BAG_SAFE_BYTES, HIDDEN_KIND, MAX_REFERENCES_PER_BAG, OBJECT_KIND, SHARD_KIND, bagTemplate, isReference, shardInnerTemplate, unbag, type BagEntry, type Reference } from '../src/hidden/bags.js'
+import { BAG_SAFE_BYTES, HIDDEN_KIND, bagEntries, MAX_REFERENCES_PER_BAG, OBJECT_KIND, SHARD_KIND, bagTemplate, isReference, shardInnerTemplate, unbag, type BagEntry, type Reference } from '../src/hidden/bags.js'
 import { bagMeter, planFit, referenceFor, utf8Bytes, withReferences } from '../src/hidden/bagFit.js'
 import { decryptForRegion, encryptForRegion, regionKeyAt } from '../src/hidden/crypto.js'
 import { REFERENCE_BATCH, ReferenceBatcher } from '../src/hidden/referenceBatch.js'
@@ -112,7 +112,7 @@ interface World { a: Agent; call: Call; canonical: FakeRelay; mine: FakeRelay }
 const agents: Agent[] = []
 afterAll(async () => { for (const a of agents) await a.stop() })
 
-async function setup(): Promise<World> {
+async function setup(objectsPerSecond = 1000): Promise<World> {
   const network = new FakeNetwork()
   const canonical = network.add(CANONICAL)
   const mine = network.add(MINE)
@@ -122,7 +122,7 @@ async function setup(): Promise<World> {
   writeFileSync(join(dir, 'key'), JSON.stringify({ generatedBy: KEY_GENERATED_BY, secret: bytesToHex(sk), createdAt: 'test' }), { mode: 0o600 })
   const a = await Agent.start({
     stateDir: dir, kitsDir: KITS, relays: [CANONICAL, MINE], capCallSeconds: 60, capSessionSeconds: 600, maxSidestepHeight: 24, allowRespawn: false,
-    websocketImplementation: network.WebSocket, calibration: cal, relayMaxWaitMs: 1500, ordersPollMs: 0,
+    websocketImplementation: network.WebSocket, calibration: cal, relayMaxWaitMs: 1500, ordersPollMs: 0, objectsPerSecond,
   })
   agents.push(a)
   const server = createServer(a)
@@ -374,4 +374,152 @@ describe('reading a bag of many references (ONOSENDAI MAX_REFERENCES_PER_BAG 102
     expect(junk).toBeNull()
     expect(asked).toHaveLength(2)
   })
+})
+
+/**
+ * grain's limits (relay.onosendai.tech, deploy/onosendai/config.yml): for
+ * addressable kinds 3 a second with a burst of 8 per connection and 10 a
+ * second with a burst of 20 overall, refused as grain words it (no
+ * `rate-limited:` prefix). `scale` speeds the clock: 10 is ten times every
+ * rate, for a city-sized run inside a test's time.
+ */
+function grainLimits(relay: FakeRelay, scale = 1, perConn = { rate: 3, burst: 8 }): { refusals: () => number } {
+  type Bucket = { tokens: number; at: number }
+  const buckets = new Map<number, Bucket>()
+  const all: Bucket = { tokens: 20, at: Date.now() }
+  const take = (b: Bucket, rate: number, burst: number): boolean => {
+    const now = Date.now()
+    b.tokens = Math.min(burst, b.tokens + ((now - b.at) * rate * scale) / 1000)
+    b.at = now
+    return b.tokens >= 1
+  }
+  let refusals = 0
+  relay.policy.refuse = (ev, conn = 0) => {
+    if (ev.kind < 30000 || ev.kind >= 40000) return null
+    if (!buckets.has(conn)) buckets.set(conn, { tokens: perConn.burst, at: Date.now() })
+    const mine = buckets.get(conn)!
+    if (!take(mine, perConn.rate, perConn.burst) || !take(all, 10, 20)) { refusals++; return 'Rate limit exceeded for category: addressable' }
+    mine.tokens -= 1
+    all.tokens -= 1
+    return null
+  }
+  return { refusals: () => refusals }
+}
+
+/** A layout of `n` towers (14.6 kB each, under the 16,384 by themselves) on a grid: past the cap after about 16, the rest by reference. */
+const towers = (n: number): Array<Record<string, unknown>> =>
+  Array.from({ length: n }, (_, i) => ({ piece: piece('tower'), at: [(i % 20) * 6, 0, Math.floor(i / 20) * 6], turn: (i % 4) * 90 }))
+
+/** Every object on the relay is named by the newest bag: none orphaned. */
+async function orphansOn(relay: FakeRelay, a: Agent): Promise<string[]> {
+  const k = region(10)
+  const bag = bagOn(relay, a.pubkey, k.lookupId)
+  const entries = bag ? await bagEntries(bag, k.key) : []
+  const refs = new Set(entries.filter(isReference).map((r) => r[1]))
+  return relay.all().filter((e) => e.kind === OBJECT_KIND && e.pubkey === a.pubkey).map((e) => `${OBJECT_KIND}:${e.pubkey}:${e.tags.find((t) => t[0] === 'd')![1]}`).filter((addr) => !refs.has(addr))
+}
+
+describe('place_layout under the canonical relay\'s rate limit (grain: addressable 3/s burst 8 per connection, 10/s burst 20 overall)', () => {
+  it('paced at 2.5 a second on one connection, a layout of 30 objects goes out with no refusal, the bag once, nothing orphaned', async () => {
+    const s = await setup(2.5)
+    const limits = grainLimits(s.canonical)
+    const t0 = Date.now()
+    const r = await s.call('place_layout', { placements: towers(46), origin: ORIGIN, height: 10, build: 'paced' })
+    expect(r.isError, r.text).toBe(false)
+    const n = Number(r.data.byReference)
+    expect(n).toBeGreaterThanOrEqual(28)
+    // About n / 2.5 seconds: paced, never in a burst.
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(((n - 1) / 2.5) * 1000 - 50)
+    expect(limits.refusals()).toBe(0)
+    expect(bagWrites(s.canonical, s.a.pubkey, region(10).lookupId)).toBe(1)
+    expect(s.canonical.all().filter((e) => e.kind === OBJECT_KIND)).toHaveLength(n)
+    expect(await orphansOn(s.canonical, s.a)).toEqual([])
+    // One socket for everything: grain allows 30 new connections a minute.
+    expect(s.canonical.connectionsOpened.length).toBeLessThanOrEqual(2)
+    expect(r.text).toContain('Read back from the relays: all 46 entries open.')
+  }, 60_000)
+
+  it('a relay that rate-limits harder is waited out: the SAME signed event is sent again, never a new d, and the socket is kept', async () => {
+    const s = await setup(50)
+    const limits = grainLimits(s.canonical, 1, { rate: 4, burst: 3 })
+    const r = await s.call('place_layout', { placements: towers(26), origin: ORIGIN, height: 10, build: 'limited' })
+    expect(r.isError, r.text).toBe(false)
+    expect(limits.refusals()).toBeGreaterThan(0)
+    const n = Number(r.data.byReference)
+    // Every d was signed once: each object the relay was asked to take, refused or not, is one event per d.
+    const sentObjects = s.canonical.received.filter((m) => m[0] === 'EVENT' && (m[1] as NostrEvent).kind === OBJECT_KIND).map((m) => m[1] as NostrEvent)
+    const idsByD = new Map<string, Set<string>>()
+    for (const e of sentObjects) { const d = e.tags.find((t) => t[0] === 'd')![1]; if (!idsByD.has(d)) idsByD.set(d, new Set()); idsByD.get(d)!.add(e.id) }
+    expect(idsByD.size).toBe(n)
+    for (const ids of idsByD.values()) expect(ids.size).toBe(1)
+    expect(sentObjects.length).toBeGreaterThan(n)
+    expect(s.canonical.connectionsOpened.length).toBeLessThanOrEqual(2)
+    expect(await orphansOn(s.canonical, s.a)).toEqual([])
+    expect(bagWrites(s.canonical, s.a.pubkey, region(10).lookupId)).toBe(1)
+  }, 60_000)
+
+  it('a city-sized layout (about 390 objects) completes under grain\'s limits, ten times faster on both sides: the bag once, nothing orphaned', async () => {
+    const s = await setup(25)
+    const limits = grainLimits(s.canonical, 10)
+    const r = await s.call('place_layout', { placements: towers(406), origin: ORIGIN, height: 10, build: 'city' })
+    expect(r.isError, r.text).toBe(false)
+    const n = Number(r.data.byReference)
+    expect(n).toBeGreaterThanOrEqual(385)
+    expect(limits.refusals()).toBe(0)
+    expect(bagWrites(s.canonical, s.a.pubkey, region(10).lookupId)).toBe(1)
+    expect(s.canonical.all().filter((e) => e.kind === OBJECT_KIND)).toHaveLength(n)
+    expect(await orphansOn(s.canonical, s.a)).toEqual([])
+    expect(s.canonical.connectionsOpened.length).toBeLessThanOrEqual(2)
+    expect(r.text).toContain('Read back from the relays: all 406 entries open.')
+  }, 120_000)
+
+  it('resumes: a call stopped by a refusal names every object out by its full address, and the same layout again reuses them all; once placed, a third call places nothing', async () => {
+    const s = await setup(1000)
+    // Every relay stops taking objects after the 7th (any one relay taking an object is enough).
+    let taken = 0
+    const full = (ev: NostrEvent): string | null => (ev.kind === OBJECT_KIND && ++taken > 7 ? 'blocked: storage full' : null)
+    s.canonical.policy.refuse = full
+    s.mine.policy.refuse = (ev) => (ev.kind === OBJECT_KIND ? 'blocked: storage full' : null)
+    const layout = towers(30)
+    const first = await s.call('place_layout', { placements: layout, origin: ORIGIN, height: 10, build: 'resume' })
+    expect(first.isError, first.text).toBe(true)
+    const out = s.canonical.all().filter((e) => e.kind === OBJECT_KIND)
+    expect(out).toHaveLength(7)
+    for (const e of out) expect(first.text).toContain(`${OBJECT_KIND}:${e.pubkey}:${e.tags.find((t) => t[0] === 'd')![1]}`)
+    expect(first.text).toContain('calling place_layout again with the same layout reuses every one of them')
+    expect(bagOn(s.canonical, s.a.pubkey, region(10).lookupId)).toBeUndefined()
+    // The relay takes events again: the same layout reuses the 7 and sends only the rest.
+    s.canonical.policy.refuse = () => null
+    s.mine.policy.refuse = () => null
+    const second = await s.call('place_layout', { placements: layout, origin: ORIGIN, height: 10, build: 'resume' })
+    expect(second.isError, second.text).toBe(false)
+    expect(second.data.reused).toBe(7)
+    const n = Number(second.data.byReference)
+    expect(s.canonical.all().filter((e) => e.kind === OBJECT_KIND)).toHaveLength(n)
+    expect(await orphansOn(s.canonical, s.a)).toEqual([])
+    expect(bagWrites(s.canonical, s.a.pubkey, region(10).lookupId)).toBe(1)
+    // A lost answer: the same call again places nothing twice.
+    const third = await s.call('place_layout', { placements: layout, origin: ORIGIN, height: 10, build: 'resume' })
+    expect(third.isError).toBe(false)
+    expect(third.data.alreadyPlaced).toBe(true)
+    expect(third.text).toContain('Already placed')
+    expect(bagWrites(s.canonical, s.a.pubkey, region(10).lookupId)).toBe(1)
+    expect(s.canonical.all().filter((e) => e.kind === OBJECT_KIND)).toHaveLength(n)
+  }, 60_000)
+
+  it('a lost lock part way names every object already out by its full address, and the error stays the lock\'s', async () => {
+    const s = await setup(1000)
+    const relays = s.a.relays as unknown as { beforePublish?: () => void }
+    let taken = 0
+    s.canonical.policy.refuse = (ev) => {
+      if (ev.kind === OBJECT_KIND && ++taken === 5) relays.beforePublish = () => { throw Object.assign(new Error('this server lost its lock on the state directory'), { name: 'LockLostError' }) }
+      return null
+    }
+    const r = await s.call('place_layout', { placements: towers(30), origin: ORIGIN, height: 10, build: 'lock' })
+    expect(r.isError).toBe(true)
+    expect(r.text).toContain('lost its lock')
+    const out = s.canonical.all().filter((e) => e.kind === OBJECT_KIND)
+    expect(out).toHaveLength(5)
+    for (const e of out) expect(r.text).toContain(`${OBJECT_KIND}:${e.pubkey}:${e.tags.find((t) => t[0] === 'd')![1]}`)
+  }, 60_000)
 })
