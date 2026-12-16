@@ -5,7 +5,7 @@
 // its author's edits, or ["e", id, relay, coord], which pins one version.
 // Every reference asked for in the same turn of the event loop is fetched
 // together: one query per kind for up to REFERENCE_AUTHORS authors and
-// REFERENCE_BATCH `d` values ({"kinds": [k], "authors": [pk, ...], "#d":
+// REFERENCE_BATCH `d` values, and at most REFERENCE_MATCHES addresses ({"kinds": [k], "authors": [pk, ...], "#d":
 // [d, ...]}) and one per set of ids, in chunks of REFERENCE_BATCH. A bag of
 // hidden objects, which share a kind and an author, opens with a handful of
 // queries rather than one per entry, so a full bag (some 850 references) is
@@ -28,6 +28,13 @@ import type { Reference } from './bags.js'
 export const REFERENCE_BATCH = 100
 /** The most authors one query names. */
 export const REFERENCE_AUTHORS = 50
+/**
+ * The most addresses one query can match: its authors times its `d` values.
+ * Each address is one event on a relay, so an answer has at most this many,
+ * under what a relay sends for one query: a full answer never cuts a real
+ * reference short (review of #115).
+ */
+export const REFERENCE_MATCHES = 400
 /** The most reference queries in flight at once, from every bag being opened. */
 export const REFERENCE_QUERIES = 4
 
@@ -71,17 +78,18 @@ export class ReferenceBatcher {
   private active = 0
   private readonly slots: Array<() => void> = []
 
-  constructor(private readonly query: (filter: Filter) => Promise<NostrEvent[]>, private readonly batch: number = REFERENCE_BATCH, private readonly authors: number = REFERENCE_AUTHORS, private readonly concurrent: number = REFERENCE_QUERIES) {}
+  constructor(private readonly query: (filter: Filter) => Promise<NostrEvent[]>, private readonly batch: number = REFERENCE_BATCH, private readonly authors: number = REFERENCE_AUTHORS, private readonly concurrent: number = REFERENCE_QUERIES, private readonly matches: number = REFERENCE_MATCHES) {}
 
-  /** One query, run when fewer than `concurrent` are in flight. */
+  /** One query, run when fewer than `concurrent` are in flight. A finished query hands its slot straight to the next waiting one, so no newcomer takes it between. */
   private async limited(filter: Filter): Promise<NostrEvent[]> {
     if (this.active >= this.concurrent) await new Promise<void>((go) => this.slots.push(go))
-    this.active++
+    else this.active++
     try {
       return await this.query(filter)
     } finally {
-      this.active--
-      this.slots.shift()?.()
+      const next = this.slots.shift()
+      if (next) next()
+      else this.active--
     }
   }
 
@@ -107,7 +115,7 @@ export class ReferenceBatcher {
     for (const [group, waiting] of groups) void this.fetchGroup(group, waiting).catch(() => { for (const w of waiting) w.done(null) })
   }
 
-  /** The waiting references cut into queries: at most `batch` ids or `d` values, and at most `authors` authors, each. */
+  /** The waiting references cut into queries: at most `batch` ids or `d` values, at most `authors` authors, and at most `matches` addresses (authors times `d` values), each. */
   private chunks(group: string, waiting: Waiting[]): Waiting[][] {
     const out: Waiting[][] = []
     let chunk: Waiting[] = []
@@ -118,7 +126,9 @@ export class ReferenceBatcher {
       const author = group === 'e' ? '' : authorOf(w.ref)
       const grows = (keys.has(key) ? 0 : 1)
       const more = group !== 'e' && !authors.has(author) ? 1 : 0
-      if (chunk.length && (keys.size + grows > this.batch || authors.size + more > this.authors)) {
+      const a = authors.size + more
+      const k = keys.size + grows
+      if (chunk.length && (k > this.batch || a > this.authors || (group !== 'e' && a * k > this.matches))) {
         out.push(chunk)
         chunk = []
         authors.clear()

@@ -38,7 +38,7 @@ export const SCAN_MIN_HEIGHT = 0
 export const MAX_COMPUTE_HEIGHT = 20
 /** How many keys and opened bags are kept; the least recently used go first. */
 const KEYS_KEPT = 4000
-/** The most key items held; past it the oldest found ones are let go (KeyStore trimItems). */
+/** The most key items held; past it a found item is not held (KeyStore holdItem). Forged and taken ones always are. */
 export const ITEMS_KEPT = 200
 
 export type KeySource = 'scan' | 'hop' | 'hide' | 'find' | 'hint'
@@ -359,49 +359,36 @@ export class KeyStore {
    * motions they name) the next time the item is read, and nothing else of
    * it changes.
    */
-  holdItem(item: HeldItem): boolean {
+  holdItem(item: HeldItem, opts: { defer?: boolean } = {}): boolean {
     const had = this.items.get(item.itemPubkey)
     if (had) {
-      if (had.carried === undefined && item.carried !== undefined) {
-        this.items.set(item.itemPubkey, { ...had, ...(had.model ? {} : lookOf(item)), carried: item.carried })
-        this.saveItems()
+      let row = had
+      if (had.carried === undefined && item.carried !== undefined) row = { ...row, ...(had.model ? {} : lookOf(item)), carried: item.carried }
+      // Taken or forged since it was found: the row says so, and is never refused or let go as a found one (review of #115).
+      if ((item.source === 'taken' || item.source === 'forged') && had.source !== item.source && had.source !== 'forged') row = { ...row, source: item.source }
+      if (row !== had) {
+        this.items.set(item.itemPubkey, row)
+        this.saveItems(opts.defer)
       }
       return false
     }
+    // Full: a found item is not held (look and find say so); one the agent forged or took always is. Nothing held is ever let go.
+    if (item.source === 'found' && this.items.size >= ITEMS_KEPT) return false
     this.items.set(item.itemPubkey, item)
-    this.trimItems()
-    this.saveItems()
-    return this.items.has(item.itemPubkey)
+    this.saveItems(opts.defer)
+    return true
   }
 
-  /**
-   * At most ITEMS_KEPT items held: past that, the oldest found ones go first
-   * (look holds what it reads, as find does, so a busy place could grow the
-   * list without end; review of #115). Pinned, never dropped: an item the
-   * agent forged or took out of a chest, and one held before items said
-   * how they came.
-   */
-  private trimItems(): void {
-    if (this.items.size <= ITEMS_KEPT) return
-    const droppable = [...this.items.values()].filter((i) => i.source === 'found').sort((a, b) => a.at - b.at)
-    for (const i of droppable.slice(0, this.items.size - ITEMS_KEPT)) this.items.delete(i.itemPubkey)
-  }
-
-  private itemBatch = 0
   private itemsDirty = false
 
-  /** Hold items without writing items.json for each: it is written once when the last batch ends (one bag-opening pass). */
-  beginItems(): void {
-    this.itemBatch++
+  /** Write items.json now, when a deferred hold (a bag-opening pass) left it unwritten. */
+  flushItems(): void {
+    if (this.itemsDirty) this.saveItems()
   }
 
-  endItems(): void {
-    this.itemBatch = Math.max(0, this.itemBatch - 1)
-    if (this.itemBatch === 0 && this.itemsDirty) this.saveItems()
-  }
-
-  private saveItems(): void {
-    if (this.itemBatch > 0) { this.itemsDirty = true; return }
+  /** items.json written, or only marked to be written at the end of a bag-opening pass (`defer`). */
+  private saveItems(defer = false): void {
+    if (defer) { this.itemsDirty = true; return }
     this.itemsDirty = false
     this.dir.writeJson(ITEMS_FILE, { version: 1, items: [...this.items.values()] } satisfies ItemsFile)
   }
@@ -527,6 +514,19 @@ export class KeyStore {
   /** An author's noted bag in a cube. */
   bag(lookupId: string, author: string): OpenedBag | undefined {
     return this.bags.get(bagKey(lookupId, author))
+  }
+
+  /**
+   * After a whole read of the cubes `lookupIds`: forget every noted bag in
+   * them that the read did not return (`kept`), every author's. A bag its
+   * author deleted, or that no relay holds any more, stops being listed.
+   */
+  forgetGone(lookupIds: readonly string[], kept: readonly OpenedBag[]): void {
+    const cubes = new Set(lookupIds)
+    const still = new Set(kept.map((b) => bagKey(b.lookupId, b.author)))
+    let gone = false
+    for (const [k, b] of this.bags) if (cubes.has(b.lookupId) && !still.has(k)) { this.bags.delete(k); gone = true }
+    if (gone) this.saveBags()
   }
 
   forgetBag(lookupId: string, author: string): void {

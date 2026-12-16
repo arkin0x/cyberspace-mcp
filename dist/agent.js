@@ -99,6 +99,8 @@ export const LOOK_FLARES_MS = 5_000;
 /** How many bags one relay answer is asked for, and how many such pages a bag read follows. */
 export const BAG_PAGE = 500;
 export const BAG_PAGES = 10;
+/** The most event JSON one bag read keeps, in bytes, before it stops paging. */
+export const BAG_BYTES = 32_000_000;
 /**
  * The bags look reports: those it just opened and those noted earlier that
  * contain where you stand, the newest version of each author's bag in each
@@ -1017,6 +1019,9 @@ export class Agent {
             blind.push(`Bags found but not read: ${scan.unreadable.slice(0, 5).join('; ')}${scan.unreadable.length > 5 ? `; and ${scan.unreadable.length - 5} more` : ''}.`);
         if (flares === null)
             blind.push('Flares: the relays did not answer for them in time.');
+        // A whole answer from every relay that serves: a bag noted in these cubes that it no longer holds was deleted or replaced away, and is forgotten (review of #115).
+        if (scan.finished && scan.complete)
+            this.keys.forgetGone(scan.lookupIds, scan.bags);
         const people = this.presence.others().filter((p) => sectorsApart(p.place.position, place.position) <= 1n);
         const unchecked = people.filter((p) => p.verdictAt !== p.actionId).length;
         if (unchecked > 0)
@@ -1056,7 +1061,7 @@ export class Agent {
         const passKey = `${place.plane}|${keys.map((k) => k.lookupId).sort().join(',')}`;
         let opening = this.scanPasses.get(passKey);
         if (!opening) {
-            const started = this.openBags(new Map(keys.map((k) => [k.lookupId, k])), place.plane).then((r) => ({ ...r, finished: true }));
+            const started = this.openBags(new Map(keys.map((k) => [k.lookupId, k])), place.plane).then((r) => ({ ...r, finished: true, lookupIds: keys.map((k) => k.lookupId) }));
             opening = started;
             this.scanPasses.set(passKey, started);
             const done = () => { if (this.scanPasses.get(passKey) === started)
@@ -1066,10 +1071,10 @@ export class Agent {
         let timer;
         const late = new Promise((res) => { timer = setTimeout(() => res(null), LOOK_SCAN_MS); });
         try {
-            return (await Promise.race([opening, late])) ?? { bags: [], unreadable: [], finished: false };
+            return (await Promise.race([opening, late])) ?? { bags: [], unreadable: [], finished: false, complete: false, lookupIds: [] };
         }
         catch (err) {
-            return { bags: [], unreadable: [`the relays failed: ${err instanceof Error ? err.message : String(err)}`], finished: false };
+            return { bags: [], unreadable: [`the relays failed: ${err instanceof Error ? err.message : String(err)}`], finished: false, complete: false, lookupIds: [] };
         }
         finally {
             clearTimeout(timer);
@@ -2007,7 +2012,8 @@ export class Agent {
             return contents;
         return contents.map((c) => (c.verified && this.listener.hears(c.event.pubkey) ? c : { ...c, body: withholdWords(c.body) }));
     }
-    summarize(given, foundIn) {
+    /** `defer`: inside a bag-opening pass, whose holds write items.json once when it ends (openBags). */
+    summarize(given, foundIn, defer = false) {
         // Every bag read anywhere (find, hide, place, placed) is summarized here: another author's words are withheld first.
         const h = this.quietHidden(given);
         const label = h.type === 'message' ? messagePreview(h.text ?? '', 80) : h.type === 'shard' ? (h.shard?.name ?? 'shard') : h.type === 'key' ? (h.key?.name ?? 'key') : h.type === 'audio' ? (h.audio ? audioLabel(h.audio) : 'audio') : (h.chest?.name ?? 'chest');
@@ -2027,7 +2033,7 @@ export class Agent {
             this.keys.holdItem({
                 itemPubkey: h.key.itemPubkey, secretHex: h.key.secretHex, name: h.key.name, about: h.key.about, foundIn, at: nowSeconds(),
                 source: h.inner.pubkey === this.pubkey ? 'forged' : 'found', hider: h.inner.pubkey, eventId: h.eventId, place, ...lookOf(h.key), carried: this.listener.hears(h.inner.pubkey) ? carriedTags(h.inner.tags) : [],
-            });
+            }, { defer });
             summary.key = { itemPubkey: h.key.itemPubkey, about: h.key.about };
         }
         if (h.chest) {
@@ -2050,7 +2056,7 @@ export class Agent {
                             author: c.event.pubkey, verified: c.verified,
                         })),
                     };
-                    this.reveal(seen, contents);
+                    this.reveal(seen, contents, defer);
                 }
                 catch (err) {
                     summary.chest = { lock: h.chest.lockPubkey, requires: requiresLabel(h.chest), opened: false };
@@ -2065,7 +2071,7 @@ export class Agent {
      * are held (reading an item is holding it, B1 2.1), and a chest inside it
      * is remembered so it can be opened in turn.
      */
-    reveal(chest, contents) {
+    reveal(chest, contents, defer = false) {
         const from = { chestId: chest.id, chestName: chest.name };
         this.keys.noteChestContents(chest.id, contents.map((c) => ({ id: c.id, type: c.body.type })));
         for (const c of contents) {
@@ -2075,7 +2081,7 @@ export class Agent {
                 this.keys.holdItem({
                     itemPubkey: c.body.key.itemPubkey, secretHex: c.body.key.secretHex, name: c.body.key.name, about: c.body.key.about, foundIn: chest.place.lookupId, at: nowSeconds(),
                     source: 'found', hider: c.event.pubkey, eventId: c.id, place: chest.place, from, ...lookOf(c.body.key), carried: !this.listener.operatorOnly || (c.verified && this.listener.hears(c.event.pubkey)) ? carriedTags(c.event.tags) : [],
-                });
+                }, { defer });
             }
             if (c.body.chest) {
                 this.keys.noteChest({ id: c.id, name: c.body.chest.name, lockPubkey: c.body.chest.lockPubkey, senderPubkey: c.body.chest.senderPubkey, requires: c.body.chest.requires, payload: c.body.chest.payload, author: c.event.pubkey, ...(c.verified ? { vouches: true } : {}), bagAuthor: chest.bagAuthor ?? chest.author, place: chest.place, inChest: chest.id, seenAt: nowSeconds() });
@@ -2085,34 +2091,49 @@ export class Agent {
     /** Fetch the bags whose lookup ids are these, open each with its key, and note what was found. */
     async openBags(keysById, plane) {
         // The items a pass holds are written to items.json once, when it ends (review of #115).
-        this.keys.beginItems();
         try {
             return await this.openBagsNow(keysById, plane);
         }
         finally {
-            this.keys.endItems();
+            this.keys.flushItems();
         }
     }
     /**
      * Every bag sealed to these lookup ids, each author's newest, asked in
-     * pages of BAG_PAGE: a cube many authors use may hold more bags than one
-     * answer carries, so a full page is followed by the next, older one
-     * (`until`), up to BAG_PAGES pages.
+     * pages: a cube many authors use may hold more bags than one answer
+     * carries, and a relay may cap an answer below BAG_PAGE, so the next,
+     * older page (`until`) is asked while a page brings anything new, up to
+     * BAG_PAGES pages and BAG_BYTES of events (review of #115). `complete`
+     * when every relay that serves answered every page and nothing was cut:
+     * only then may a bag missing from the answer be taken as gone.
      */
     async bagEvents(ids) {
         const byId = new Map();
         let until;
+        let bytes = 0;
+        let complete = true;
+        let cut = false;
         for (let page = 0; page < BAG_PAGES; page++) {
-            const events = await this.relays.query({ kinds: [HIDDEN_KIND], '#d': ids, limit: BAG_PAGE, ...(until !== undefined ? { until } : {}) });
+            const answers = await this.relays.queryEach({ kinds: [HIDDEN_KIND], '#d': ids, limit: BAG_PAGE, ...(until !== undefined ? { until } : {}) });
+            if (answers.some((a) => a.outcome === 'unreachable') || !answers.some((a) => a.outcome === 'answered'))
+                complete = false;
+            const events = answers.flatMap((a) => a.events);
             let fresh = 0;
-            for (const ev of events)
-                if (!byId.has(ev.id)) {
-                    byId.set(ev.id, ev);
-                    fresh++;
+            for (const ev of events) {
+                if (byId.has(ev.id))
+                    continue;
+                bytes += JSON.stringify(ev).length;
+                if (bytes > BAG_BYTES) {
+                    cut = true;
+                    break;
                 }
-            // Fewer than a page from the relays together means fewer from each: nothing older is left.
-            if (events.length < BAG_PAGE || fresh === 0)
+                byId.set(ev.id, ev);
+                fresh++;
+            }
+            if (cut || fresh === 0)
                 break;
+            if (page === BAG_PAGES - 1)
+                cut = true;
             until = Math.min(...events.map((e) => e.created_at));
         }
         // Two relays (or two pages) may hold two versions of one author's bag: the newest (NIP-01).
@@ -2123,15 +2144,21 @@ export class Agent {
             if (!had || ev.created_at > had.created_at || (ev.created_at === had.created_at && ev.id < had.id))
                 newest.set(k, ev);
         }
-        return [...newest.values()];
+        return { events: [...newest.values()], complete: complete && !cut, cut };
     }
     async openBagsNow(keysById, plane) {
         const ids = [...keysById.keys()];
         const bags = [];
         const unreadable = [];
+        let complete = true;
         for (let i = 0; i < ids.length; i += 50) {
             const chunk = ids.slice(i, i + 50);
-            const events = await this.bagEvents(chunk);
+            const read = await this.bagEvents(chunk);
+            if (!read.complete)
+                complete = false;
+            if (read.cut)
+                unreadable.push(`more bags than one read holds (${BAG_PAGES} pages, ${BAG_BYTES / 1_000_000} MB): the oldest were not read`);
+            const events = read.events;
             for (const ev of events) {
                 const d = tagValue(ev, 'd');
                 const key = d ? keysById.get(d) : undefined;
@@ -2158,14 +2185,14 @@ export class Agent {
                 const missingHere = Math.max(0, refsHere - here.filter((h) => h.ref).length);
                 const bag = {
                     lookupId: key.lookupId, bagId: ev.id, author: ev.pubkey, createdAt: ev.created_at, height: key.height, base: key.base,
-                    entries: here.map((h) => this.summarize(h, key.lookupId)), missing: missingHere, riddle: this.listener.text(ev.pubkey, settings.riddle), hint: settings.hint, at: nowSeconds(),
+                    entries: here.map((h) => this.summarize(h, key.lookupId, true)), missing: missingHere, riddle: this.listener.text(ev.pubkey, settings.riddle), hint: settings.hint, at: nowSeconds(),
                     plane, elsewhere: items.length - here.length,
                 };
                 this.keys.noteBag(bag);
                 bags.push(bag);
             }
         }
-        return { bags, unreadable };
+        return { bags, unreadable, complete };
     }
     describeBags(bags, here) {
         const out = [];
@@ -2185,7 +2212,7 @@ export class Agent {
                 if (e.chest)
                     more = e.chest.opened
                         ? ` (chest ${handle(e.eventId)}, opened with your ${e.chest.openedWith}: ${e.chest.contents.length} thing(s): ${e.chest.contents.map((c) => `${c.type} ${quoted(c.label, 80)}${c.verified ? '' : ' (unsigned)'}`).join(', ')}; open_chest ${handle(e.eventId)} for all of it and what each is for, take to keep it)`
-                        : ` (chest ${handle(e.eventId)}, sealed to ${e.chest.lock.slice(0, 8)}...; needs ${e.chest.requires}; remembered: open_chest works once you hold that item)`;
+                        : ` (chest ${handle(e.eventId)}, sealed to ${e.chest.lock.slice(0, 8)}...; needs ${quoted(e.chest.requires, 80)}; remembered: open_chest works once you hold that item)`;
                 // An object's id is what render takes to draw it.
                 if (e.shard)
                     more = ` (id ${objectHandle(e.eventId).slice(0, 12)}, ${e.shard.vertices} vertices, ${e.shard.faces} faces)`;
