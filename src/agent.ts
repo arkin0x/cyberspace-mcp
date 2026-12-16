@@ -92,6 +92,8 @@ import type { Progress } from './progress.js'
 import { DeleteApprovals, deleteRequestWords, type DeleteApproval, type PaymentApproval } from './approvals.js'
 import { Listener, WITHHELD, publishable, scrubSaved, withholdWords } from './listenTo.js'
 import type { ListenTo } from './config.js'
+import { geometryOf, NEARBY_SHARDS_SHOWN } from './nearby.js'
+import { FLARE_BITS, FLARE_KIND, FLARE_LIFE_S, liveFlares, type Flare } from './flares.js'
 
 export { Refusal, type ToolResult } from './tool.js'
 
@@ -185,6 +187,8 @@ export interface AgentConfig {
   releasePubkey?: string
   /** Tests only: the version this copy claims to run, in place of package.json's. */
   runningVersion?: string
+  /** Tests only: the NIP-13 work a flare must carry to be read (flares.ts FLARE_BITS, 20). Never read from a flag or config.json. */
+  flareBits?: number
   /** Where update notices are asked for; default the configured relays and wss://relay.onosendai.tech. */
   noticeRelays?: string[]
 }
@@ -198,6 +202,27 @@ const AVATARS_FILE = 'avatars-set.json'
 
 /** The highest cube a key is derived for on request (hide, find, look): a key at h16 is about a second. */
 export const MAX_KEY_HEIGHT = 16
+/** How long look waits for the bags around it to open, in ms; the rest finish on their own and show at the next look. */
+export const LOOK_SCAN_MS = 12_000
+/** How long look waits for the relays' flares, in ms. */
+export const LOOK_FLARES_MS = 5_000
+
+/**
+ * The bags look reports: those it just opened, every author's (the store
+ * keeps one bag per cube, so a second author's would be missing from it),
+ * then any noted earlier that contain where you stand and were not just
+ * opened. One per bag id.
+ */
+export function lookBags(fresh: readonly OpenedBag[], noted: readonly OpenedBag[]): OpenedBag[] {
+  const seen = new Set<string>()
+  const out: OpenedBag[] = []
+  for (const b of [...fresh, ...noted]) {
+    if (seen.has(b.bagId) || fresh.some((f) => f !== b && f.lookupId === b.lookupId && f.author === b.author)) continue
+    seen.add(b.bagId)
+    out.push(b)
+  }
+  return out.sort((a, b) => a.height - b.height || (a.author < b.author ? -1 : 1))
+}
 /** How long a ride's arrival waits for the relays to say who stands at the stop. */
 const FIXED_POINT_LOOK_MS = 2000
 /** The most candidate regions a hinted sweep will try. */
@@ -432,6 +457,8 @@ export class Agent {
    * contents (arkinox, 2026-10-11).
    */
   private readonly objectsSeen = new Map<string, ShardModel>()
+  /** The work a flare must carry to be read (flares.ts). */
+  private get flareBits(): number { return this.config.flareBits ?? FLARE_BITS }
   /** Who carries out the operator's STOP on the jobs (the waker, under serve); the ride is paused here whatever it says. */
   onStop: ((targets: string[]) => string[]) | null = null
   /** Unsent chain events dropped because a version 1 hop ahead of them was (dropVersion1Hop): event id to that hop's id, so the outbox can say why. */
@@ -1112,7 +1139,7 @@ export class Agent {
 
   // ---- look -----------------------------------------------------------------
 
-  async look(input: { radius_sectors?: number; heights?: number[] } = {}): Promise<ToolResult> {
+  async look(input: { radius_sectors?: number; heights?: number[]; max_shards?: number } = {}): Promise<ToolResult> {
     await this.refreshChain()
     const place = this.keeper.place()
     const blind: string[] = []
@@ -1120,10 +1147,20 @@ export class Agent {
     const heights = (input.heights ?? []).filter((h) => Number.isInteger(h) && h >= 1 && h <= MAX_KEY_HEIGHT)
     const priced = this.keysRefusal(heights)
     if (priced) throw new Refusal(priced)
-    const { ms: keyMs } = this.deriveKeys(heights, () => { for (const h of heights) this.keys.keyAt(place.position, h, 'scan') })
-    await this.presence.refresh()
-    await this.presence.fetchProfiles()
-    await this.presence.verdicts(12)
+    // The passive scan's cubes (h0 to h12, free, as ONOSENDAI's) and any asked for above it.
+    const { ms: keyMs } = this.deriveKeys(heights, () => {
+      this.keys.scanAround(place.position, SCAN_MAX_HEIGHT, 'scan')
+      for (const h of heights) this.keys.keyAt(place.position, h, 'scan')
+    })
+    // The bags around you, every author's, and the flares burning, read beside presence and each bounded in time.
+    const [scan, flares] = await Promise.all([
+      this.scanNear(place),
+      this.readFlares(),
+      (async () => { await this.presence.refresh(); await this.presence.fetchProfiles(); await this.presence.verdicts(12) })(),
+    ])
+    if (!scan.finished) blind.push(`The bags around you did not all open within ${LOOK_SCAN_MS / 1000} s; the shards listed are those opened so far and earlier. Look again, or use find.`)
+    if (scan.unreadable.length) blind.push(`Bags found but not read: ${scan.unreadable.slice(0, 5).join('; ')}${scan.unreadable.length > 5 ? `; and ${scan.unreadable.length - 5} more` : ''}.`)
+    if (flares === null) blind.push('Flares: the relays did not answer for them in time.')
     const people = this.presence.others().filter((p) => sectorsApart(p.place.position, place.position) <= 1n)
     const unchecked = people.filter((p) => p.verdictAt !== p.actionId).length
     if (unchecked > 0) blind.push(`${unchecked} of the people here have chains this server has not read yet; their position is where their newest action says.`)
@@ -1136,7 +1173,7 @@ export class Agent {
       place,
       chain: this.chainFacts(nowSeconds()),
       keys: this.keys.keysContaining(place.position),
-      bags: this.keys.bagsContaining(place.position),
+      bags: lookBags(scan.bags, this.keys.bagsContaining(place.position)),
       people,
       // Below the update notice's min_safe only the operator's lines and the agent's own are shown (updates.ts GATED_FEATURES).
       lines: this.strangersOff() ? this.chat.linesHere().filter((l) => l.mine || l.from === this.chat.operator()) : this.chat.linesHere(),
@@ -1144,8 +1181,42 @@ export class Agent {
       relays: { canonical: this.relays.canonical, others: this.relays.others },
       blind,
       scanHeight: SCAN_MAX_HEIGHT,
+      maxShards: input.max_shards ?? NEARBY_SHARDS_SHOWN,
+      flares,
     }, nowSeconds())
     return { text: report.text, data: { ...report.data, keyMs: Math.round(keyMs) } }
+  }
+
+  /**
+   * Open the bags of every cube held around `place` (the passive scan's and
+   * any derived before), as find does, but bounded: what has not opened in
+   * LOOK_SCAN_MS is left to finish on its own and is noted when it does.
+   */
+  private async scanNear(place: Place): Promise<{ bags: OpenedBag[]; unreadable: string[]; finished: boolean }> {
+    const keys = this.keys.keysContaining(place.position)
+    const opening = this.openBags(new Map(keys.map((k) => [k.lookupId, k])), place.plane).then((r) => ({ ...r, finished: true }))
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const late = new Promise<null>((res) => { timer = setTimeout(() => res(null), LOOK_SCAN_MS) })
+    try {
+      return (await Promise.race([opening, late])) ?? { bags: [], unreadable: [], finished: false }
+    } catch (err) {
+      return { bags: [], unreadable: [`the relays failed: ${err instanceof Error ? err.message : String(err)}`], finished: false }
+    } finally {
+      clearTimeout(timer)
+      opening.catch(() => {})
+    }
+  }
+
+  /** The beacon flares burning now (flares.ts), from the configured relays; null when none answered in time. */
+  private async readFlares(): Promise<Flare[] | null> {
+    const now = nowSeconds()
+    try {
+      const answers = await this.relays.queryEach({ kinds: [FLARE_KIND], since: now - FLARE_LIFE_S, limit: 500 }, LOOK_FLARES_MS)
+      if (!answers.some((a) => a.outcome === 'answered')) return null
+      return liveFlares(answers.flatMap((a) => a.events), nowSeconds(), this.flareBits)
+    } catch {
+      return null
+    }
   }
 
   // ---- nobody's space (arkinox, 2026-10-11) ---------------------------------
@@ -2062,7 +2133,8 @@ export class Agent {
       ...(h.type === 'message' && CASHU_TOKEN.test(h.text ?? '') ? { coin: true } : {}),
       ...(h.ref ? { byReference: true } : {}),
       ...(!h.ref && itemLineage(h.inner) !== h.eventId ? { lineage: itemLineage(h.inner)! } : {}),
-      ...(h.shard ? { shard: { unit: h.shard.unit, vertices: h.shard.vertices.length, faces: h.shard.faces.length, extent: h.shard.extent, mode: h.shard.mode } } : {}),
+      // Where it stands and whether it holds a walker, measured once here so look can say it of every shard nearby (nearby.ts).
+      ...(h.shard ? { shard: { unit: h.shard.unit, vertices: h.shard.vertices.length, faces: h.shard.faces.length, extent: h.shard.extent, mode: h.shard.mode, geometry: geometryOf(h.shard, h.at, h.plane) } } : {}),
     }
     if (h.shard) this.rememberObject(objectHandle(h.eventId), h.shard)
     const place = Agent.placeOfHidden(h)

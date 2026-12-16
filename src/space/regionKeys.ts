@@ -28,6 +28,7 @@ import type { HiddenType, KeyItem } from '../hidden/bags.js'
 import { lookOf, type ItemAnimation, type ItemModelRef } from '../hidden/itemModel.js'
 import type { HintHeights } from '../hidden/hint.js'
 import type { Position } from './coords.js'
+import type { ShardGeometry } from '../nearby.js'
 
 /** The widest cube the passive scan reaches, and the cube chat is sealed to (ONOSENDAI SCAN_MAX_HEIGHT). */
 export const SCAN_MAX_HEIGHT = 12
@@ -69,7 +70,7 @@ export interface EntrySummary {
   /** What comments and reactions name an inline item by: its first version's id, which a move carries in `d` (ONOSENDAI #369). Absent when it is the item's own id, and for a reference. */
   lineage?: string
   /** A shard's bounds in gibsons at its unit, and its vertex and face counts. */
-  shard?: { unit: number; vertices: number; faces: number; extent: number; mode: string }
+  shard?: { unit: number; vertices: number; faces: number; extent: number; mode: string; geometry?: ShardGeometry }
   /** A key item: its public half and sentence. The secret is held in keys/items.json and never reported. */
   key?: { itemPubkey: string; about: string }
   /** A chest: whether this server could open it, and what it holds when it could. */

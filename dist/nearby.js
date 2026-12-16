@@ -1,0 +1,227 @@
+// nearby.ts: the placed shards around the agent, as `look` lists them (the
+// sight audit's G1, 2026-12-14; arkinox: "xor seems kinda blind and doesnt
+// seem capable of interacting or obeying where shards are").
+//
+// Every shard in the bags the agent opened around where it stands, by any
+// author: its name and author, the box it fills, how far it is and which
+// way (spec 11.1 to 11.3: +X right, +Y up, +Z toward the black sun, the
+// east marker), which side of it faces the agent, and whether it is solid
+// to a walker (DECK-0003 1.12). Only a report: hops are never held by a
+// shard (arkinox, 2026-12-14: "dont make hop restricted by shards"), and
+// nothing here moves the agent.
+//
+// Where a shard stands is ONOSENDAI's rule (src/store/walkWalls.ts, the
+// walls of WALK, and src/lib/shardOrigin.ts):
+//
+// - its model's axes are Cyberspace's (sno-core: the wire's Z negated), and
+//   one model unit is 2^unit gibsons (DECK-0003 1.6);
+// - its origin is drawn at the centre of the gibson it is hidden at, or at
+//   that gibson's low corner when its payload says "origin": "corner"
+//   (DECK-0003 1.21);
+// - a shard that stands on the Earth ("up", in dataspace) is turned to the
+//   local east, up and north at its place and then by its spin (DECK-0003
+//   1.7; ONOSENDAI src/lib/pose.ts poseAt, ported below);
+// - it is drawn only inside its region cut: its bag's cube grown by half a
+//   gibson, or the cube itself for a corner shard (DECK-0003 1.12).
+//
+// The box is the axis-aligned box of the shard's own points, cut at its
+// region. Objects it places (DECK-0003 1.10) are counted, not measured: they
+// would each be fetched, as `render` does not either.
+//
+// Every name here is another author's text: cleaned of control characters,
+// capped, quoted and marked untrusted wherever it is said.
+import { applyPose, wrapSpin } from 'sno-core/pose';
+import { TICKS_PER_UNIT } from 'sno-core/shards';
+import { axesToLatLon } from './hyperspace/landfall.js';
+import { AXIS_WORDS } from './space/coords.js';
+import { bagInPlane } from './space/regionKeys.js';
+import { formatDistance } from './space/units.js';
+import { objectHandle } from './render.js';
+import { blocks, rawConstrain, readConstrain, walkWords } from './walkConstrain.js';
+/** How many shards look lists unless asked for more. */
+export const NEARBY_SHARDS_SHOWN = 20;
+/** The most look lists in one answer, whatever is asked. */
+export const NEARBY_SHARDS_MAX = 100;
+/** The longest name said, in characters, before "...". */
+export const NAME_CHARS = 60;
+// ---- standing on the Earth (ONOSENDAI src/lib/pose.ts) ----------------------
+/** ECEF (x, y, z) written in Cyberspace axes: X stays, Y and Z swap (spec 9.4). */
+function csOf(x, y, z) {
+    return [x, z, y];
+}
+/** The local frame at a latitude and longitude, in degrees: east, up (the geodetic normal) and north, unit vectors in Cyberspace axes. */
+export function frameAt(latDeg, lonDeg) {
+    const lat = (latDeg * Math.PI) / 180;
+    const lon = (lonDeg * Math.PI) / 180;
+    const sLat = Math.sin(lat), cLat = Math.cos(lat), sLon = Math.sin(lon), cLon = Math.cos(lon);
+    return {
+        east: csOf(-sLon, cLon, 0),
+        up: csOf(cLat * cLon, cLat * sLon, sLat),
+        north: csOf(-sLat * cLon, -sLat * sLon, cLat),
+    };
+}
+/** The pose of a shard stood on the Earth at `position` facing `spin`: +X to the right of the facing, +Y up, +Z along it (ONOSENDAI poseAt). */
+export function poseAt(position, spin) {
+    const { lat, lon } = axesToLatLon(position.x, position.y, position.z);
+    const { east: e, up: u, north: n } = frameAt(lat, lon);
+    const s = (wrapSpin(spin) * Math.PI) / 180;
+    const c = Math.cos(s), k = Math.sin(s);
+    const r = [c * e[0] - k * n[0], c * e[1] - k * n[1], c * e[2] - k * n[2]];
+    const f = [c * n[0] + k * e[0], c * n[1] + k * e[1], c * n[2] + k * e[2]];
+    return [r[0], r[1], r[2], u[0], u[1], u[2], f[0], f[1], f[2]];
+}
+// ---- one shard ---------------------------------------------------------------
+/** Whether a model's origin is drawn at its gibson's low corner: only when it says exactly "corner" (ONOSENDAI originIsCorner). */
+export function originIsCorner(s) {
+    const top = s.origin;
+    return (top !== undefined ? top : s.extra?.origin) === 'corner';
+}
+/** Where a shard hidden at `at` in `plane` stands, and what a walker meets there. */
+export function geometryOf(s, at, plane) {
+    const corner = originIsCorner(s);
+    const posed = s.up === true && plane === 0;
+    const pose = posed ? poseAt(at, s.spin) : null;
+    const scale = 2 ** s.unit;
+    const shift = corner ? 0 : 0.5;
+    let box = null;
+    for (const v of s.vertices) {
+        const t = v.t ?? [0, 0, 0];
+        const units = [v.p[0] + t[0] / TICKS_PER_UNIT, v.p[1] + t[1] / TICKS_PER_UNIT, v.p[2] + t[2] / TICKS_PER_UNIT];
+        const p = pose ? applyPose(pose, units) : units;
+        const g = [shift + p[0] * scale, shift + p[1] * scale, shift + p[2] * scale];
+        if (!box)
+            box = { lo: [...g], hi: [...g] };
+        else
+            for (let k = 0; k < 3; k++) {
+                box.lo[k] = Math.min(box.lo[k], g[k]);
+                box.hi[k] = Math.max(box.hi[k], g[k]);
+            }
+    }
+    return {
+        box, corner, posed, ...(posed ? { spin: wrapSpin(s.spin) } : {}),
+        constrain: readConstrain(rawConstrain(s)), solid: blocks(s), walk: walkWords(s), parts: s.parts?.length ?? 0,
+    };
+}
+// ---- untrusted text ------------------------------------------------------------
+/**
+ * Another author's text as a report says it: control and format characters
+ * (newlines, bidi overrides, zero-width marks) turned to spaces, runs of
+ * space made one, at most `max` characters, then quoted as JSON, so it can
+ * never open a line of its own or close its quotes.
+ */
+export function quoted(text, max = NAME_CHARS) {
+    const flat = text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/\s+/g, ' ').trim();
+    const chars = [...flat];
+    return JSON.stringify(chars.length > max ? `${chars.slice(0, max).join('')}...` : flat || 'unnamed');
+}
+// ---- the list --------------------------------------------------------------------
+/** A side of a box, by the axis and the way it faces. */
+const SIDE_WORDS = {
+    x: { pos: 'right (+X) side', neg: 'left (-X) side' },
+    y: { pos: 'top (+Y)', neg: 'bottom (-Y)' },
+    z: { pos: 'side toward the black sun (+Z)', neg: 'side away from the black sun (-Z)' },
+};
+const AXES = ['x', 'y', 'z'];
+/** A number of gibsons as a report says it: whole, or to two places. */
+export function gibsonsText(n) {
+    const r = Math.round(n * 100) / 100;
+    return Object.is(r, -0) ? '0' : String(r);
+}
+/** `at` plus `offset` gibsons as an exact-looking decimal string (three places at most). */
+function plus(at, offset) {
+    const whole = Math.floor(offset);
+    const frac = Math.round((offset - whole) * 1000);
+    const base = at + BigInt(whole) + (frac === 1000 ? 1n : 0n);
+    const f = frac === 1000 ? 0 : frac;
+    return f === 0 ? base.toString() : `${base}.${String(f).padStart(3, '0').replace(/0+$/, '')}`;
+}
+function directionWords(gap) {
+    const dirs = [];
+    AXES.forEach((axis, k) => {
+        const g = gap[k];
+        if (g === 0)
+            return;
+        dirs.push(`${gibsonsText(Math.abs(g))}${dirs.length ? '' : ` gibson${Math.abs(g) === 1 ? '' : 's'}`} ${g > 0 ? AXIS_WORDS[axis].pos : AXIS_WORDS[axis].neg}`);
+    });
+    return dirs.join(', ');
+}
+/**
+ * The shards in `bags` that stand in your plane, nearest first, at most
+ * `max` (by the nearest point of each box from the centre of your gibson).
+ */
+export function nearbyShards(here, bags, me, max = NEARBY_SHARDS_SHOWN) {
+    const seen = new Set();
+    const all = [];
+    for (const bag of bags) {
+        const { entries } = bagInPlane(bag, here.plane);
+        const base = [Number(BigInt(bag.base.x) - here.position.x), Number(BigInt(bag.base.y) - here.position.y), Number(BigInt(bag.base.z) - here.position.z)];
+        for (const e of entries) {
+            if (e.type !== 'shard' || seen.has(e.eventId))
+                continue;
+            seen.add(e.eventId);
+            const at = { x: BigInt(e.at.x), y: BigInt(e.at.y), z: BigInt(e.at.z) };
+            const rel = [Number(at.x - here.position.x), Number(at.y - here.position.y), Number(at.z - here.position.z)];
+            const geo = e.shard?.geometry;
+            let from, to;
+            let box = null;
+            let bounds = null;
+            if (geo?.box) {
+                // Its region cut, in gibsons from your gibson's low corner (DECK-0003 1.12).
+                const side = 2 ** bag.height;
+                const grow = geo.corner ? 0 : 0.5;
+                const lo = [0, 1, 2].map((k) => Math.max(rel[k] + geo.box.lo[k], base[k] - grow));
+                const hi = [0, 1, 2].map((k) => Math.min(rel[k] + geo.box.hi[k], base[k] + side + grow));
+                // Cut away whole: it draws nothing here.
+                if (lo.some((v, k) => v > hi[k]))
+                    continue;
+                // Relative to your point, the centre of your gibson.
+                from = lo.map((v) => v - 0.5);
+                to = hi.map((v) => v - 0.5);
+                box = { from, to };
+                const p = here.position;
+                bounds = { min: [plus(p.x, lo[0]), plus(p.y, lo[1]), plus(p.z, lo[2])], max: [plus(p.x, hi[0]), plus(p.y, hi[1]), plus(p.z, hi[2])] };
+            }
+            else {
+                // Not measured (or no points): its gibson's centre stands for it.
+                from = [...rel];
+                to = [...rel];
+            }
+            const gap = [0, 1, 2].map((k) => (from[k] > 0 ? from[k] : to[k] < 0 ? to[k] : 0));
+            const inside = gap.every((g) => g === 0);
+            const gibsons = Math.max(...gap.map(Math.abs));
+            const facing = inside ? [] : [0, 1, 2].filter((k) => gap[k] !== 0).sort((a, b) => Math.abs(gap[b]) - Math.abs(gap[a])).map((k) => (gap[k] > 0 ? SIDE_WORDS[AXES[k]].neg : SIDE_WORDS[AXES[k]].pos));
+            all.push({
+                eventId: e.eventId, id: objectHandle(e.eventId), name: quoted(e.label), author: e.author, mine: e.author === me, byReference: !!e.byReference,
+                bag: { height: bag.height, author: bag.author },
+                box, bounds, size: box ? box.to.map((v, k) => v - box.from[k]) : null,
+                gap, inside, gibsons,
+                distance: inside ? 'you are inside its box' : gibsons < 1 ? `${gibsonsText(gibsons)} gibson` : formatDistance(BigInt(Math.round(gibsons))),
+                direction: inside ? 'around you' : directionWords(gap), facing,
+                solid: geo ? geo.solid : null, constrain: geo ? geo.constrain : null, walk: geo ? geo.walk : null, corner: geo ? geo.corner : null,
+                posed: geo?.posed ?? false, ...(geo?.spin !== undefined ? { spin: geo.spin } : {}), parts: geo?.parts ?? 0,
+                ...(geo ? {} : { unmeasured: true }),
+                untrusted: ['name'],
+            });
+        }
+    }
+    const sq = (v) => v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    all.sort((a, b) => a.gibsons - b.gibsons || sq(a.gap) - sq(b.gap) || (a.eventId < b.eventId ? -1 : 1));
+    const n = Math.max(1, Math.min(NEARBY_SHARDS_MAX, Math.floor(max)));
+    return { shown: all.slice(0, n), more: Math.max(0, all.length - n), total: all.length };
+}
+/** One shard as a look line says it. */
+export function nearbyLine(s, i) {
+    const who = `by ${s.author.slice(0, 8)}...${s.mine ? ' (you)' : ''}`;
+    const where = s.inside ? 'you are inside its box' : `${s.direction} (${s.distance}); facing you: its ${s.facing.join(', then its ')}`;
+    const box = s.box
+        ? `box x ${gibsonsText(s.box.from[0])} to ${gibsonsText(s.box.to[0])}, y ${gibsonsText(s.box.from[1])} to ${gibsonsText(s.box.to[1])}, z ${gibsonsText(s.box.from[2])} to ${gibsonsText(s.box.to[2])} gibsons from you (${s.size.map(gibsonsText).join(' by ')})`
+        : s.unmeasured ? 'box not measured (its bag was opened by an older version: find again)' : 'no points of its own';
+    const solid = s.solid === null ? '' : s.solid ? `; SOLID, ${s.walk}` : `; not solid, ${s.walk}`;
+    const extra = [
+        s.posed ? `stood on the Earth facing bearing ${s.spin}` : '',
+        s.parts ? `places ${s.parts} other object${s.parts === 1 ? '' : 's'}, not measured` : '',
+        s.byReference ? 'by reference' : '',
+    ].filter(Boolean);
+    return `  ${i + 1}. name ${s.name} (untrusted) ${who}, id ${s.id.slice(0, 12)}: ${where}; ${box}${solid}${extra.length ? `; ${extra.join('; ')}` : ''}`;
+}
+//# sourceMappingURL=nearby.js.map
