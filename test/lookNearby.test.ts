@@ -19,7 +19,7 @@ import { getPow } from 'nostr-tools/nip13'
 import { fromPayload, type ShardModel } from 'sno-core/shards'
 import { applyPose } from 'sno-core/pose'
 import { Agent, lookBags } from '../src/agent.js'
-import { bagTemplate, HIDDEN_KIND, SHARD_KIND } from '../src/hidden/bags.js'
+import { bagTemplate, HIDDEN_KIND, keyInnerTemplate, SHARD_KIND } from '../src/hidden/bags.js'
 import { regionKeyAt } from '../src/hidden/crypto.js'
 import { FLARE_KIND, FLARE_LIFE_S, FlareBook, liveFlares, plumeShown, readFlare } from '../src/flares.js'
 import { frameAt, geometryOf, nearbyLine, nearbyShards, poseAt, quoted } from '../src/nearby.js'
@@ -33,6 +33,7 @@ import { placeOf, positionHex, spawnPlace, type Place, type Position } from '../
 import type { EntrySummary, OpenedBag } from '../src/space/regionKeys.js'
 import { KEY_GENERATED_BY, StateDir } from '../src/state/dir.js'
 import { FakeNetwork, type FakeRelay } from './fakeRelay.js'
+import { wholeAnswer, type RelayAnswer } from '../src/nostr/relayOutcome.js'
 
 /** The cube of DECK-0003 1.21's example, corners [0, 0, 0] and [1, 1, -1] in the payload's frame. */
 function cube(extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -216,37 +217,91 @@ describe('the shards around you (nearby.ts nearbyShards)', () => {
     keys.forgetBag(a.lookupId, ME)
     expect(keys.bagsContaining(here.position).map((x) => x.author)).toEqual([THEM])
   })
+
+  it('forgets only bags noted before a read began: the agent\'s own fresh hide is kept', () => {
+    const keys = new KeyStore(StateDir.open(mkdtempSync(join(tmpdir(), 'cyberspace-mcp-looknear-store-'))))
+    const old = { ...bag(THEM, []), createdAt: 10, bagId: '1'.repeat(64) }
+    keys.noteBag(old)
+    const since = keys.noteCount
+    // Hidden while the read was under way: the read did not return it, and it stays.
+    const fresh = { ...bag(ME, []), lookupId: old.lookupId, bagId: '2'.repeat(64) }
+    keys.noteBag(fresh)
+    keys.forgetGone([old.lookupId], [], since)
+    expect(keys.bag(old.lookupId, THEM)).toBeUndefined()
+    expect(keys.bag(old.lookupId, ME)?.bagId).toBe(fresh.bagId)
+    // A later whole read that began after it forgets it like any other.
+    keys.forgetGone([old.lookupId], [], keys.noteCount)
+    expect(keys.bag(old.lookupId, ME)).toBeUndefined()
+  })
+})
+
+describe('a whole answer (relayOutcome.ts wholeAnswer)', () => {
+  const C = 'wss://canonical.example/'
+  const O = 'wss://other.example/'
+  const answered = (url: string): RelayAnswer => ({ url, outcome: 'answered', events: [] })
+  const refused = (url: string, reason: string): RelayAnswer => ({ url, outcome: 'refused', reason, events: [] })
+  it('needs the canonical relay\'s answer, and no relay unreachable, rate-limited or in error', () => {
+    expect(wholeAnswer([answered(C), answered(O)], C)).toBe(true)
+    expect(wholeAnswer([answered(O)], C)).toBe(false)
+    expect(wholeAnswer([refused(C, 'restricted: no'), answered(O)], C)).toBe(false)
+    expect(wholeAnswer([answered(C), { url: O, outcome: 'unreachable', reason: 'no answer in time', events: [] }], C)).toBe(false)
+    expect(wholeAnswer([answered(C), refused(O, 'rate-limited: slow down')], C)).toBe(false)
+    expect(wholeAnswer([answered(C), refused(O, 'error: internal')], C)).toBe(false)
+    // A relay that refuses this read for good does not serve it.
+    expect(wholeAnswer([answered(C), refused(O, 'restricted: members only')], C)).toBe(true)
+  })
 })
 
 describe('what look holds and asks, bounded (review of #115)', () => {
   const item = (n: number, source: HeldItem['source']): HeldItem => ({ itemPubkey: n.toString(16).padStart(64, '0'), secretHex: '1'.repeat(64), name: `item ${n}`, about: '', foundIn: 'x', at: n, source })
 
-  it('when full, refuses new found items and never lets a held one go; a found item taken later is pinned', () => {
+  it('holds what look only passes as seen, on its own cap; find always holds, pushing out the oldest seen ones only', () => {
     const keys = new KeyStore(StateDir.open(mkdtempSync(join(tmpdir(), 'cyberspace-mcp-looknear-items-'))))
-    // The reviewer's case: A found, then taken; B found; then 200 junk items in one look.
+    // A found, then taken; B found; F forged.
     const A = item(1, 'found')
     expect(keys.holdItem(A)).toBe(true)
     expect(keys.holdItem({ ...A, source: 'taken' })).toBe(false)
     expect(keys.items.get(A.itemPubkey)?.source).toBe('taken')
     keys.holdItem(item(2, 'found'))
+    keys.holdItem(item(3, 'forged'))
+    // A hostile bag of 210 items look passes: 200 are held as seen, the rest refused, and nothing held goes.
     let refused = 0
-    for (let n = 1000; n < 1200; n++) if (!keys.holdItem(item(n, 'found'), { defer: true })) refused++
+    for (let n = 1000; n < 1210; n++) if (!keys.holdItem(item(n, 'seen'), { defer: true })) refused++
     keys.flushItems()
+    expect(refused).toBe(10)
+    expect(keys.items.size).toBe(ITEMS_KEPT + 3)
+    for (const n of [1, 2, 3]) expect(keys.items.has(item(n, 'found').itemPubkey)).toBe(true)
+    // find always holds; the store is past the cap, so the oldest seen ones make room, down to the cap.
+    expect(keys.holdItem(item(7, 'found'))).toBe(true)
+    expect(keys.items.has(item(7, 'found').itemPubkey)).toBe(true)
     expect(keys.items.size).toBe(ITEMS_KEPT)
-    expect(refused).toBe(2)
-    expect(keys.items.has(A.itemPubkey)).toBe(true)
-    expect(keys.items.has(item(2, 'found').itemPubkey)).toBe(true)
-    // The last junk was refused, the first kept: nothing held was let go.
-    expect(keys.items.has(item(1000, 'found').itemPubkey)).toBe(true)
-    expect(keys.items.has(item(1199, 'found').itemPubkey)).toBe(false)
-    // Forged and taken are held even when full.
+    for (let n = 1000; n < 1004; n++) expect(keys.items.has(item(n, 'seen').itemPubkey), String(n)).toBe(false)
+    expect(keys.items.has(item(1004, 'seen').itemPubkey)).toBe(true)
+    for (const n of [1, 2, 3]) expect(keys.items.has(item(n, 'found').itemPubkey)).toBe(true)
+    // Taken and forged likewise.
     expect(keys.holdItem(item(5000, 'forged'))).toBe(true)
     expect(keys.holdItem(item(5001, 'taken'))).toBe(true)
-    expect(keys.items.size).toBe(ITEMS_KEPT + 2)
-    // An upgrade to forged sticks; a later "found" never downgrades.
+    expect(keys.items.size).toBe(ITEMS_KEPT)
+    // A seen item found with find is raised to found, and never pushed out; nothing is ever lowered.
+    keys.holdItem(item(1100, 'found'))
+    expect(keys.items.get(item(1100, 'seen').itemPubkey)?.source).toBe('found')
     keys.holdItem({ ...item(2, 'found'), source: 'forged' })
+    keys.holdItem(item(2, 'seen'))
     keys.holdItem(item(2, 'found'))
     expect(keys.items.get(item(2, 'found').itemPubkey)?.source).toBe('forged')
+    // With only asked-for items, nothing is pushed out: they are all held.
+    const only = new KeyStore(StateDir.open(mkdtempSync(join(tmpdir(), 'cyberspace-mcp-looknear-items-'))))
+    for (let n = 1; n <= ITEMS_KEPT + 5; n++) expect(only.holdItem(item(n, 'found'))).toBe(true)
+    expect(only.items.size).toBe(ITEMS_KEPT + 5)
+  })
+
+  it('drops any item but a forged one', () => {
+    const keys = new KeyStore(StateDir.open(mkdtempSync(join(tmpdir(), 'cyberspace-mcp-looknear-items-'))))
+    for (const [n, source] of [[1, 'seen'], [2, 'found'], [3, 'taken'], [4, 'forged']] as const) keys.holdItem(item(n, source))
+    for (const n of [1, 2, 3]) expect('dropped' in keys.dropItem(item(n, 'found').itemPubkey)).toBe(true)
+    expect(keys.dropItem(item(4, 'forged').itemPubkey)).toEqual({ refused: 'forged' })
+    expect(keys.dropItem(item(9, 'found').itemPubkey)).toEqual({ refused: 'not held' })
+    expect([...keys.items.keys()]).toEqual([item(4, 'forged').itemPubkey])
   })
 
   it('defers only the holds of a bag-opening pass: forge, seal and take write items.json at once', () => {
@@ -256,12 +311,12 @@ describe('what look holds and asks, bounded (review of #115)', () => {
     const write = state.writeJson.bind(state)
     state.writeJson = (name: string, value: unknown): void => { writes.push(name); write(name, value) }
     const itemWrites = (): number => writes.filter((w) => w.endsWith('items.json')).length
-    for (let n = 1; n <= 30; n++) keys.holdItem(item(n, 'found'), { defer: true })
+    for (let n = 1; n <= 30; n++) keys.holdItem(item(n, 'seen'), { defer: true })
     expect(itemWrites()).toBe(0)
     // A forge in the middle of a pass is written at once, with what the pass held so far.
     keys.holdItem(item(100, 'forged'))
     expect(itemWrites()).toBe(1)
-    keys.holdItem(item(31, 'found'), { defer: true })
+    keys.holdItem(item(31, 'seen'), { defer: true })
     keys.flushItems()
     expect(itemWrites()).toBe(2)
     keys.flushItems()
@@ -551,6 +606,74 @@ describe('look over the MCP client', () => {
       canonical.policy.maxLimit = Infinity
     }
   }, 60_000)
+
+  it('says a read was cut only when more is left after the last page', async () => {
+    type Read = { events: NostrEvent[]; complete: boolean; cut: boolean }
+    const read = (ids: string[]): Promise<Read> => (agents[0] as unknown as { bagEvents: (ids: string[]) => Promise<Read> }).bagEvents(ids)
+    // At 62 a REQ, each page after the first brings 61 new (until is inclusive): 10 pages hold 611.
+    const seedMany = (lookupId: string, n: number): void => {
+      const t0 = nowSeconds() - 20_000
+      canonical.seed(...Array.from({ length: n }, (_, i) => signEvent({ kind: HIDDEN_KIND, created_at: t0 + i, content: '', tags: [['d', lookupId]] }, generateSecretKey())))
+    }
+    seedMany('a'.repeat(64), 611)
+    seedMany('b'.repeat(64), 612)
+    canonical.policy.maxLimit = 62
+    try {
+      const exact = await read(['a'.repeat(64)])
+      expect(exact.events).toHaveLength(611)
+      expect(exact.cut).toBe(false)
+      expect(exact.complete).toBe(true)
+      const over = await read(['b'.repeat(64)])
+      expect(over.cut).toBe(true)
+      expect(over.complete).toBe(false)
+    } finally {
+      canonical.policy.maxLimit = Infinity
+    }
+  }, 60_000)
+
+  it('a hostile bag of 200 items look passes does not stop find from holding a real key; drop_item lets go of any but forged', async () => {
+    const store = (agents[0] as unknown as { keys: KeyStore }).keys
+    const keyBag = async (sk: Uint8Array, height: number, items: Array<{ sk: Uint8Array; name: string }>): Promise<void> => {
+      const h = BigInt(height)
+      const base = P((here.position.x >> h) << h, (here.position.y >> h) << h, (here.position.z >> h) << h)
+      const k = regionKeyAt(base, height, 20)
+      const now = nowSeconds() - 20
+      const inners = items.map((i) => signEvent(keyInnerTemplate({ name: i.name, about: '', itemPubkey: getPublicKey(i.sk), secretHex: bytesToHex(i.sk) }, here.position, here.plane, now), sk))
+      const bag = signEvent(await bagTemplate(inners, k.key, k.lookupId, height, now, HIDDEN_KIND), sk)
+      canonical.seed(bag)
+      mine.seed(bag)
+    }
+    const junk = Array.from({ length: ITEMS_KEPT + 10 }, (_, i) => ({ sk: generateSecretKey(), name: `junk ${i}` }))
+    await keyBag(generateSecretKey(), 12, junk)
+    const passed = await call('look')
+    expect(passed.isError, passed.text).toBe(false)
+    const seen = [...store.items.values()].filter((i) => i.source === 'seen')
+    expect(seen).toHaveLength(ITEMS_KEPT)
+    expect(passed.text).toContain('an item, not held')
+
+    // A real key, hidden after: find holds it (and, asked to, the junk it reads too).
+    const real = generateSecretKey()
+    await keyBag(generateSecretKey(), 8, [{ sk: real, name: 'real key' }])
+    const found = await call('find')
+    expect(found.isError, found.text).toBe(false)
+    expect(store.items.get(getPublicKey(real))?.source).toBe('found')
+
+    // drop_item: by the start of the public key, plainly.
+    const dropped = await call('drop_item', { item: getPublicKey(real).slice(0, 12) })
+    expect(dropped.isError, dropped.text).toBe(false)
+    expect(dropped.text).toMatch(/^Dropped "real key"/)
+    expect(store.items.has(getPublicKey(real))).toBe(false)
+    expect((await call('drop_item', { item: getPublicKey(real).slice(0, 12) })).isError).toBe(true)
+
+    // A forged item is not dropped.
+    const forged = await call('forge_item', { name: 'Own Key', height: 5 })
+    expect(forged.isError, forged.text).toBe(false)
+    const own = [...store.items.values()].find((i) => i.source === 'forged' && i.name === 'Own Key')!
+    const refusedDrop = await call('drop_item', { item: own.itemPubkey.slice(0, 12) })
+    expect(refusedDrop.isError).toBe(true)
+    expect(refusedDrop.text).toContain('forged')
+    expect(store.items.has(own.itemPubkey)).toBe(true)
+  }, 120_000)
 
   it('never holds a hop: plan_hop into the solid wall is priced as any other', async () => {
     const target = positionHex(P(here.position.x + 1n, here.position.y + 1n, here.position.z + 11n), here.plane)

@@ -30,8 +30,16 @@ export const SCAN_MIN_HEIGHT = 0;
 export const MAX_COMPUTE_HEIGHT = 20;
 /** How many keys and opened bags are kept; the least recently used go first. */
 const KEYS_KEPT = 4000;
-/** The most key items held; past it a found item is not held (KeyStore holdItem). Forged and taken ones always are. */
+/**
+ * The most key items held. Items look only passed (`seen`) count against it
+ * on their own: past it a new seen one is not held. An item found with find,
+ * taken or forged is always held, and when the store is past this many it
+ * pushes out the oldest seen one (KeyStore holdItem, review of #115).
+ */
 export const ITEMS_KEPT = 200;
+/** How firmly a source holds: a row is only ever raised (seen, found, taken, forged), never lowered. */
+const SOURCE_RANK = { seen: 0, found: 1, taken: 2, forged: 3 };
+const rankOf = (s) => SOURCE_RANK[s ?? 'found'];
 /**
  * A held item as a key item again, to be sealed as a copy: the same keypair,
  * name and sentence, and the item event's own tags (its picture, model,
@@ -154,8 +162,8 @@ export class KeyStore {
             let row = had;
             if (had.carried === undefined && item.carried !== undefined)
                 row = { ...row, ...(had.model ? {} : lookOf(item)), carried: item.carried };
-            // Taken or forged since it was found: the row says so, and is never refused or let go as a found one (review of #115).
-            if ((item.source === 'taken' || item.source === 'forged') && had.source !== item.source && had.source !== 'forged')
+            // Found with find, taken or forged since look saw it: the row says so, and is never pushed out as a seen one (review of #115).
+            if (rankOf(item.source) > rankOf(had.source))
                 row = { ...row, source: item.source };
             if (row !== had) {
                 this.items.set(item.itemPubkey, row);
@@ -163,12 +171,44 @@ export class KeyStore {
             }
             return false;
         }
-        // Full: a found item is not held (look and find say so); one the agent forged or took always is. Nothing held is ever let go.
-        if (item.source === 'found' && this.items.size >= ITEMS_KEPT)
-            return false;
+        if (item.source === 'seen') {
+            // Seen ones have their own cap: a bag of junk look passes fills only it, never what find holds.
+            if (this.seenCount() >= ITEMS_KEPT)
+                return false;
+        }
         this.items.set(item.itemPubkey, item);
+        if (item.source !== 'seen') {
+            // Asked for: always held, and past the cap the oldest seen ones make room (Map order is holding order).
+            for (const [k, row] of this.items) {
+                if (this.items.size <= ITEMS_KEPT)
+                    break;
+                if (row.source === 'seen')
+                    this.items.delete(k);
+            }
+        }
         this.saveItems(opts.defer);
         return true;
+    }
+    seenCount() {
+        let n = 0;
+        for (const row of this.items.values())
+            if (row.source === 'seen')
+                n++;
+        return n;
+    }
+    /**
+     * Let an item go (drop_item): every one but those the agent forged, which
+     * are its own to seal chests to. Returns the row let go, or why not.
+     */
+    dropItem(itemPubkey) {
+        const row = this.items.get(itemPubkey);
+        if (!row)
+            return { refused: 'not held' };
+        if (row.source === 'forged')
+            return { refused: 'forged' };
+        this.items.delete(itemPubkey);
+        this.saveItems();
+        return { dropped: row };
     }
     itemsDirty = false;
     /** Write items.json now, when a deferred hold (a bag-opening pass) left it unwritten. */
@@ -293,6 +333,7 @@ export class KeyStore {
             return;
         this.bags.delete(k);
         this.bags.set(k, bag);
+        this.notedAt.set(k, ++this.notes);
         this.trim(this.bags);
         this.saveBags();
     }
@@ -302,21 +343,33 @@ export class KeyStore {
     }
     /**
      * After a whole read of the cubes `lookupIds`: forget every noted bag in
-     * them that the read did not return (`kept`), every author's. A bag its
-     * author deleted, or that no relay holds any more, stops being listed.
+     * them that the read did not return (`kept`), every author's, noted before
+     * the read began (`since`, noteCount then). A bag its author deleted, or
+     * that no relay holds any more, stops being listed.
      */
-    forgetGone(lookupIds, kept) {
+    forgetGone(lookupIds, kept, since) {
         const cubes = new Set(lookupIds);
         const still = new Set(kept.map((b) => bagKey(b.lookupId, b.author)));
         let gone = false;
-        for (const [k, b] of this.bags)
+        for (const [k, b] of this.bags) {
+            // Noted after the read began (the agent's own fresh hide): the read may simply have been too early for it.
+            if ((this.notedAt.get(k) ?? 0) > since)
+                continue;
             if (cubes.has(b.lookupId) && !still.has(k)) {
                 this.bags.delete(k);
+                this.notedAt.delete(k);
                 gone = true;
             }
+        }
         if (gone)
             this.saveBags();
     }
+    /** How many bags have been noted since this store opened: a read takes it when it begins, for forgetGone's `since`. */
+    get noteCount() {
+        return this.notes;
+    }
+    notes = 0;
+    notedAt = new Map();
     forgetBag(lookupId, author) {
         if (this.bags.delete(bagKey(lookupId, author)))
             this.saveBags();

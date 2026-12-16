@@ -10,7 +10,7 @@
 // the report says so: cleaned, capped and quoted (nearby.ts quoted).
 import { describePlace, distanceBetween, distanceWords, placeOf, sameCube } from './space/coords.js';
 import { distanceData } from './space/units.js';
-import { bagInPlane, planeName } from './space/regionKeys.js';
+import { bagInPlane, ITEMS_KEPT, planeName } from './space/regionKeys.js';
 import { sectorsApart } from './presence.js';
 import { objectHandle } from './render.js';
 import { NEARBY_SHARDS_SHOWN, nearbyLine, nearbyShards, quoted } from './nearby.js';
@@ -56,8 +56,8 @@ export function lookReport(input, now) {
                 const at = placeOf({ x: BigInt(e.at.x), y: BigInt(e.at.y), z: BigInt(e.at.z) }, e.plane);
                 const d = distanceBetween(here, at);
                 const what = e.type === 'message' ? (e.coin ? 'coins (a Cashu token in a message)' : 'message') : e.type === 'shard' ? `object${e.shard ? ` (id ${objectHandle(e.eventId).slice(0, 12)}, ${e.shard.vertices} vertices, ${e.shard.faces} faces, unit 2^${e.shard.unit}, extent ${e.shard.extent}, ${e.shard.mode})` : ''}` : e.type;
-                // A key item read is held, as find says (B1 2.1); one the store let go (ITEMS_KEPT) is not claimed.
-                const item = e.key ? (input.holds?.(e.key.itemPubkey) ?? true) ? ` (an item: you hold it now; public key ${e.key.itemPubkey}${e.key.about ? `; ${quoted(e.key.about, 120)}` : ''}; items lists what it opens)` : ` (an item, not held: you hold the most items kept; public key ${e.key.itemPubkey})` : '';
+                // A key item read is held, as find says (B1 2.1); one look could not hold (its own cap, ITEMS_KEPT) is not claimed.
+                const item = e.key ? (input.holds?.(e.key.itemPubkey) ?? true) ? ` (an item: you hold it now; public key ${e.key.itemPubkey}${e.key.about ? `; ${quoted(e.key.about, 120)}` : ''}; items lists what it opens)` : ` (an item, not held: ${ITEMS_KEPT} items look only passed are held already, so find here to hold it, or drop_item one you do not want; public key ${e.key.itemPubkey})` : '';
                 lines.push(`    ${what}${e.byReference ? ' [by reference]' : ''} by ${e.author.slice(0, 8)}...: ${quoted(e.label, 80)}, ${fromYou(d)}${item}`);
             }
         }
