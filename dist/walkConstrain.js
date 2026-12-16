@@ -103,8 +103,9 @@ export function walkWords(s) {
     const raw = rawConstrain(s);
     if (raw === undefined)
         return 'no constrain written (WALK passes through)';
+    // Another author's value, never echoed: it can be any length and any text (review of #115).
     if (!chosenConstrain(raw))
-        return `constrain ${JSON.stringify(raw)}, not one of the three words (WALK passes through)`;
+        return 'a constrain that is not one of the three words (WALK passes through)';
     if (c === 'opaque' && seeThrough(s))
         return `constrain "opaque", but it is see-through (${s.mode !== 'solid' ? `mode ${s.mode}` : `opacity ${readOpacity(s.opacity)}`}), so WALK passes through until it is solid and fully opaque`;
     return `constrain "${raw}" (${CONSTRAIN_WORDS[raw]})`;

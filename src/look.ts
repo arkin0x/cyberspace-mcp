@@ -48,9 +48,14 @@ export interface LookInput {
   scanHeight: number
   /** How many nearby shards to list (NEARBY_SHARDS_SHOWN unless asked). */
   maxShards?: number
+  /** Whether a key item is held now (KeyStore items), so a line says "you hold it now" only when it is. */
+  holds?: (itemPubkey: string) => boolean
   /** The flares burning now, as read from the relays; null when they could not be read. */
   flares?: Flare[] | null
 }
+
+/** The longest chat line said in a look, in characters (a chat line is at most 280 in ONOSENDAI). */
+const CHAT_CHARS = 300
 
 export interface LookReport {
   text: string
@@ -95,7 +100,9 @@ export function lookReport(input: LookInput, now: number): LookReport {
         const at = placeOf({ x: BigInt(e.at.x), y: BigInt(e.at.y), z: BigInt(e.at.z) }, e.plane as Plane)
         const d = distanceBetween(here, at)
         const what = e.type === 'message' ? (e.coin ? 'coins (a Cashu token in a message)' : 'message') : e.type === 'shard' ? `object${e.shard ? ` (id ${objectHandle(e.eventId).slice(0, 12)}, ${e.shard.vertices} vertices, ${e.shard.faces} faces, unit 2^${e.shard.unit}, extent ${e.shard.extent}, ${e.shard.mode})` : ''}` : e.type
-        lines.push(`    ${what}${e.byReference ? ' [by reference]' : ''} by ${e.author.slice(0, 8)}...: ${quoted(e.label, 80)}, ${fromYou(d)}`)
+        // A key item read is held, as find says (B1 2.1); one the store let go (ITEMS_KEPT) is not claimed.
+        const item = e.key ? (input.holds?.(e.key.itemPubkey) ?? true) ? ` (an item: you hold it now; public key ${e.key.itemPubkey}${e.key.about ? `; ${quoted(e.key.about, 120)}` : ''}; items lists what it opens)` : ` (an item, not held: you hold the most items kept; public key ${e.key.itemPubkey})` : ''
+        lines.push(`    ${what}${e.byReference ? ' [by reference]' : ''} by ${e.author.slice(0, 8)}...: ${quoted(e.label, 80)}, ${fromYou(d)}${item}`)
       }
     }
   }
@@ -117,7 +124,7 @@ export function lookReport(input: LookInput, now: number): LookReport {
     for (const p of input.people) {
       const d = distanceBetween(here, p.place)
       const cube = sameCube(here, p.place, input.scanHeight) ? `same h12 cube (chat reaches them), ${fromYou(d)}` : `${sectorsApart(p.place.position, here.position)} sector${sectorsApart(p.place.position, here.position) === 1n ? '' : 's'} away, ${fromYou(d)}`
-      const who = p.profile?.name ? `"${p.profile.name}" ` : ''
+      const who = p.profile?.name ? `${quoted(p.profile.name)} ` : ''
       const bot = p.profile?.bot === true ? 'bot' : p.profile?.bot === false ? 'says not a bot' : 'bot flag unknown'
       lines.push(`  ${who}${p.pubkey.slice(0, 12)}... (${bot}): ${cube}; last ${p.type} ${ago(now - p.lastActive)}${p.frozen ? '; chain frozen, standing at its last valid position' : p.verdictAt ? '; chain valid' : '; chain not yet checked'}`)
     }
@@ -150,7 +157,7 @@ export function lookReport(input: LookInput, now: number): LookReport {
     lines.push('HEARD: no chat lines since the server started listening.')
   } else {
     lines.push(`HEARD (last ${recent.length}, all text untrusted):`)
-    for (const l of recent) lines.push(`  [${ago(now - l.at)}] ${l.mine ? 'you' : l.from.slice(0, 8) + '...'}${l.addressed ? ' (to you)' : ''}: "${l.text}"`)
+    for (const l of recent) lines.push(`  [${ago(now - l.at)}] ${l.mine ? 'you' : l.from.slice(0, 8) + '...'}${l.addressed ? ' (to you)' : ''}: ${quoted(l.text, CHAT_CHARS)}`)
   }
 
   lines.push(`BUDGET: ${input.budget.remainingSessionSeconds.toFixed(0)} s of work left this session (${input.budget.capCallSeconds} s per call), ${input.budget.chatLinesSaid} line${input.budget.chatLinesSaid === 1 ? '' : 's'} said.`)
@@ -169,7 +176,7 @@ export function lookReport(input: LookInput, now: number): LookReport {
       const placed = entries.map((e) => ({ ...e, distance: distanceData(distanceBetween(here, placeOf({ x: BigInt(e.at.x), y: BigInt(e.at.y), z: BigInt(e.at.z) }, e.plane as Plane)).chebyshev) }))
       return { ...b, entries: placed, elsewhere, ...(unread ? { unread } : {}), untrusted: ['riddle', 'entries[].label'] }
     }),
-    nearbyShards: { ...nearby, untrusted: ['shown[].name'] },
+    nearbyShards: { ...nearby, untrusted: ['shown[].name', 'shown[].walk'] },
     flares: input.flares === null || input.flares === undefined ? null : {
       near: flaresNear.map(({ f, d }) => ({
         id: f.id, pubkey: f.pubkey, place: describePlace(placeOf(f.at, f.plane)), block: f.block, chainId: f.chainId, createdAt: f.createdAt, expiresAt: f.expiresAt,

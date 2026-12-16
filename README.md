@@ -515,7 +515,7 @@ These are pure functions copied from ONOSENDAI (`arkin0x/onosendai-v2`, branch `
 
 - Region keys above h12 (`find`, `look`, `hide` up to h16), a hinted sweep, and the line sync still compute on the server's thread; the caps bound them. The movement proofs (hop, sidestep, boarding) and a ride each run on threads of their own.
 - `look` sees exactly the 27 sectors around the agent, and `wait_for` an arrival within them.
-- `look` lists the shards of the bags around the agent, the cubes up to h12 that hold its gibson (higher with `heights`), as ONOSENDAI's passive scan sees them: a shard in a neighbouring cube is not seen until the agent stands in it. Shards never stop a hop or a planned route (arkinox, 2026-12-14); WALK, which would obey them, is not built yet.
+- `look` lists the shards of the bags around the agent, the cubes up to h12 that hold its gibson (higher with `heights`), as ONOSENDAI's passive scan sees them: a shard in a neighbouring cube is not seen until the agent stands in it. Shards never stop a hop or a planned route (arkinox, 2026-12-14); WALK, which would obey them, is not built yet. Like `find`, `look` holds the key items it reads: at most 200 are held, and past that the oldest found ones are let go (never one the agent forged or took out of a chest).
 - Chat said before the server started listening is gone: the relay keeps none of it.
 - Keys are derived on request up to h16 (`hide`, `find`, `look`); the passive scan reaches h12, as ONOSENDAI's does. Every key above h12 is priced against the caps before it is derived and its time is spent from the session budget.
 - Chain status follows the link and tag rules; proofs are not recomputed (the server's own ride proofs are verified at Level 1 before they are signed).

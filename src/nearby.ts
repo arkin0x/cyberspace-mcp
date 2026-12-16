@@ -142,9 +142,14 @@ export function geometryOf(s: ShardModel, at: Position, plane: Plane): ShardGeom
  * never open a line of its own or close its quotes.
  */
 export function quoted(text: string, max = NAME_CHARS): string {
-  const flat = text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/\s+/g, ' ').trim()
-  const chars = [...flat]
-  return JSON.stringify(chars.length > max ? `${chars.slice(0, max).join('')}...` : flat || 'unnamed')
+  return JSON.stringify(flat(text, max) || 'unnamed')
+}
+
+/** Text on one line, at most `max` characters: control and format characters made spaces, runs of space made one. */
+export function flat(text: string, max: number): string {
+  const one = String(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/\s+/g, ' ').trim()
+  const chars = [...one]
+  return chars.length > max ? `${chars.slice(0, max).join('')}...` : one
 }
 
 // ---- the list --------------------------------------------------------------------
@@ -192,7 +197,7 @@ export interface NearbyShard {
   parts: number
   /** Set when its bag was opened before this server measured shards: find again. */
   unmeasured?: true
-  untrusted: ['name']
+  untrusted: ['name', 'walk']
 }
 
 export interface NearbyList {
@@ -276,10 +281,10 @@ export function nearbyShards(here: Place, bags: readonly OpenedBag[], me: string
         gap, inside, gibsons,
         distance: inside ? 'you are inside its box' : gibsons < 1 ? `${gibsonsText(gibsons)} gibson` : formatDistance(BigInt(Math.round(gibsons))),
         direction: inside ? 'around you' : directionWords(gap), facing,
-        solid: geo ? geo.solid : null, constrain: geo ? geo.constrain : null, walk: geo ? geo.walk : null, corner: geo ? geo.corner : null,
+        solid: geo ? geo.solid : null, constrain: geo ? geo.constrain : null, walk: geo ? flat(geo.walk, 200) : null, corner: geo ? geo.corner : null,
         posed: geo?.posed ?? false, ...(geo?.spin !== undefined ? { spin: geo.spin } : {}), parts: geo?.parts ?? 0,
         ...(geo ? {} : { unmeasured: true as const }),
-        untrusted: ['name'],
+        untrusted: ['name', 'walk'],
       })
     }
   }

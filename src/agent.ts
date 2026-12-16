@@ -76,7 +76,7 @@ import { distanceData, distanceText, formatDistance } from './space/units.js'
 import { MAX_AVATAR_REACH, apartOnBestAxis, nearestClear, overlapping, spacingFor, type Body } from './space/personalSpace.js'
 import { AvatarSizes } from './avatarSizes.js'
 import { planSummary, priceNextStep, type Ceilings, type PricedStep } from './space/plan.js'
-import { bagInPlane, KeyStore, keyItemOfHeld, planeName, MAX_COMPUTE_HEIGHT, SCAN_MAX_HEIGHT, SCAN_MIN_HEIGHT, sealerOfSeen, type EntrySummary, type HeldItem, type HeldKey, type ItemPlace, type OpenedBag, type SeenChest } from './space/regionKeys.js'
+import { bagInPlane, bagKey, newerBag, KeyStore, keyItemOfHeld, planeName, MAX_COMPUTE_HEIGHT, SCAN_MAX_HEIGHT, SCAN_MIN_HEIGHT, sealerOfSeen, type EntrySummary, type HeldItem, type HeldKey, type ItemPlace, type OpenedBag, type SeenChest } from './space/regionKeys.js'
 import { StateDir, type HeldLock } from './state/dir.js'
 import { Refusal, type ToolResult } from './tool.js'
 import { Transit } from './transit.js'
@@ -92,7 +92,7 @@ import type { Progress } from './progress.js'
 import { DeleteApprovals, deleteRequestWords, type DeleteApproval, type PaymentApproval } from './approvals.js'
 import { Listener, WITHHELD, publishable, scrubSaved, withholdWords } from './listenTo.js'
 import type { ListenTo } from './config.js'
-import { geometryOf, NEARBY_SHARDS_SHOWN } from './nearby.js'
+import { geometryOf, NEARBY_SHARDS_SHOWN, quoted } from './nearby.js'
 import { FLARE_BITS, FLARE_KIND, FLARE_LIFE_S, liveFlares, type Flare } from './flares.js'
 
 export { Refusal, type ToolResult } from './tool.js'
@@ -206,22 +206,24 @@ export const MAX_KEY_HEIGHT = 16
 export const LOOK_SCAN_MS = 12_000
 /** How long look waits for the relays' flares, in ms. */
 export const LOOK_FLARES_MS = 5_000
+/** How many bags one relay answer is asked for, and how many such pages a bag read follows. */
+export const BAG_PAGE = 500
+export const BAG_PAGES = 10
 
 /**
- * The bags look reports: those it just opened, every author's (the store
- * keeps one bag per cube, so a second author's would be missing from it),
- * then any noted earlier that contain where you stand and were not just
- * opened. One per bag id.
+ * The bags look reports: those it just opened and those noted earlier that
+ * contain where you stand, the newest version of each author's bag in each
+ * cube (later created_at, then the lower id, NIP-01), so neither a second
+ * author nor an older version of one is lost or doubled.
  */
 export function lookBags(fresh: readonly OpenedBag[], noted: readonly OpenedBag[]): OpenedBag[] {
-  const seen = new Set<string>()
-  const out: OpenedBag[] = []
+  const best = new Map<string, OpenedBag>()
   for (const b of [...fresh, ...noted]) {
-    if (seen.has(b.bagId) || fresh.some((f) => f !== b && f.lookupId === b.lookupId && f.author === b.author)) continue
-    seen.add(b.bagId)
-    out.push(b)
+    const k = bagKey(b.lookupId, b.author)
+    const had = best.get(k)
+    if (!had || newerBag(b, had)) best.set(k, b)
   }
-  return out.sort((a, b) => a.height - b.height || (a.author < b.author ? -1 : 1))
+  return [...best.values()].sort((a, b) => a.height - b.height || (a.author < b.author ? -1 : 1))
 }
 /** How long a ride's arrival waits for the relays to say who stands at the stop. */
 const FIXED_POINT_LOOK_MS = 2000
@@ -457,6 +459,8 @@ export class Agent {
    * contents (arkinox, 2026-10-11).
    */
   private readonly objectsSeen = new Map<string, ShardModel>()
+  /** The bag-opening passes of look in flight, by plane and cube set (scanNear). */
+  private readonly scanPasses = new Map<string, Promise<{ bags: OpenedBag[]; unreadable: string[]; finished: true }>>()
   /** The work a flare must carry to be read (flares.ts). */
   private get flareBits(): number { return this.config.flareBits ?? FLARE_BITS }
   /** Who carries out the operator's STOP on the jobs (the waker, under serve); the ride is paused here whatever it says. */
@@ -1182,6 +1186,7 @@ export class Agent {
       blind,
       scanHeight: SCAN_MAX_HEIGHT,
       maxShards: input.max_shards ?? NEARBY_SHARDS_SHOWN,
+      holds: (itemPubkey) => this.keys.items.has(itemPubkey),
       flares,
     }, nowSeconds())
     return { text: report.text, data: { ...report.data, keyMs: Math.round(keyMs) } }
@@ -1194,7 +1199,16 @@ export class Agent {
    */
   private async scanNear(place: Place): Promise<{ bags: OpenedBag[]; unreadable: string[]; finished: boolean }> {
     const keys = this.keys.keysContaining(place.position)
-    const opening = this.openBags(new Map(keys.map((k) => [k.lookupId, k])), place.plane).then((r) => ({ ...r, finished: true }))
+    // One pass per set of cubes at a time: a look made while one is still opening waits on it rather than opening them again (review of #115).
+    const passKey = `${place.plane}|${keys.map((k) => k.lookupId).sort().join(',')}`
+    let opening = this.scanPasses.get(passKey)
+    if (!opening) {
+      const started = this.openBags(new Map(keys.map((k) => [k.lookupId, k])), place.plane).then((r) => ({ ...r, finished: true as const }))
+      opening = started
+      this.scanPasses.set(passKey, started)
+      const done = (): void => { if (this.scanPasses.get(passKey) === started) this.scanPasses.delete(passKey) }
+      started.then(done, done)
+    }
     let timer: ReturnType<typeof setTimeout> | undefined
     const late = new Promise<null>((res) => { timer = setTimeout(() => res(null), LOOK_SCAN_MS) })
     try {
@@ -2198,12 +2212,49 @@ export class Agent {
 
   /** Fetch the bags whose lookup ids are these, open each with its key, and note what was found. */
   private async openBags(keysById: Map<string, HeldKey>, plane: Plane): Promise<{ bags: OpenedBag[]; unreadable: string[] }> {
+    // The items a pass holds are written to items.json once, when it ends (review of #115).
+    this.keys.beginItems()
+    try {
+      return await this.openBagsNow(keysById, plane)
+    } finally {
+      this.keys.endItems()
+    }
+  }
+
+  /**
+   * Every bag sealed to these lookup ids, each author's newest, asked in
+   * pages of BAG_PAGE: a cube many authors use may hold more bags than one
+   * answer carries, so a full page is followed by the next, older one
+   * (`until`), up to BAG_PAGES pages.
+   */
+  private async bagEvents(ids: string[]): Promise<NostrEvent[]> {
+    const byId = new Map<string, NostrEvent>()
+    let until: number | undefined
+    for (let page = 0; page < BAG_PAGES; page++) {
+      const events = await this.relays.query({ kinds: [HIDDEN_KIND], '#d': ids, limit: BAG_PAGE, ...(until !== undefined ? { until } : {}) })
+      let fresh = 0
+      for (const ev of events) if (!byId.has(ev.id)) { byId.set(ev.id, ev); fresh++ }
+      // Fewer than a page from the relays together means fewer from each: nothing older is left.
+      if (events.length < BAG_PAGE || fresh === 0) break
+      until = Math.min(...events.map((e) => e.created_at))
+    }
+    // Two relays (or two pages) may hold two versions of one author's bag: the newest (NIP-01).
+    const newest = new Map<string, NostrEvent>()
+    for (const ev of byId.values()) {
+      const k = bagKey(tagValue(ev, 'd') ?? '', ev.pubkey)
+      const had = newest.get(k)
+      if (!had || ev.created_at > had.created_at || (ev.created_at === had.created_at && ev.id < had.id)) newest.set(k, ev)
+    }
+    return [...newest.values()]
+  }
+
+  private async openBagsNow(keysById: Map<string, HeldKey>, plane: Plane): Promise<{ bags: OpenedBag[]; unreadable: string[] }> {
     const ids = [...keysById.keys()]
     const bags: OpenedBag[] = []
     const unreadable: string[] = []
     for (let i = 0; i < ids.length; i += 50) {
       const chunk = ids.slice(i, i + 50)
-      const events = await this.relays.query({ kinds: [HIDDEN_KIND], '#d': chunk })
+      const events = await this.bagEvents(chunk)
       for (const ev of events) {
         const d = tagValue(ev, 'd')
         const key = d ? keysById.get(d) : undefined
@@ -2245,18 +2296,20 @@ export class Agent {
       const plane = b.plane ?? here.plane
       const { entries, elsewhere } = bagInPlane(b, plane)
       const other = elsewhere ? `, and ${elsewhere} more in ${planeName(plane === 0 ? 1 : 0)} (one bag holds both planes; they are not here)` : ''
-      out.push(`bag by ${b.author.slice(0, 8)}... in the h${b.height} cube (base x ${b.base.x} y ${b.base.y} z ${b.base.z}), ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'} in ${planeName(plane)}${other}${b.missing ? `, ${b.missing} reference(s) not retrieved` : ''}${b.riddle ? `, riddle (untrusted): "${b.riddle}"` : ''}${b.hint ? `, hinted at heights ${b.hint.join(',')}` : ''}`)
+      out.push(`bag by ${b.author.slice(0, 8)}... in the h${b.height} cube (base x ${b.base.x} y ${b.base.y} z ${b.base.z}), ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'} in ${planeName(plane)}${other}${b.missing ? `, ${b.missing} reference(s) not retrieved` : ''}${b.riddle ? `, riddle (untrusted): ${quoted(b.riddle, 120)}` : ''}${b.hint ? `, hinted at heights ${b.hint.join(',')}` : ''}`)
       for (const e of entries) {
         const at = placeOf({ x: BigInt(e.at.x), y: BigInt(e.at.y), z: BigInt(e.at.z) }, e.plane)
         const same = at.hex === here.hex ? 'right here' : `at x ${e.at.x} y ${e.at.y} z ${e.at.z}`
         let more = ''
-        if (e.key) more = ` (an item: you hold it now; public key ${e.key.itemPubkey}${e.key.about ? `; "${e.key.about}"` : ''}; items lists what it opens)`
+        if (e.key) more = this.keys.items.has(e.key.itemPubkey)
+          ? ` (an item: you hold it now; public key ${e.key.itemPubkey}${e.key.about ? `; ${quoted(e.key.about, 120)}` : ''}; items lists what it opens)`
+          : ` (an item, not held: you hold the most items kept; public key ${e.key.itemPubkey})`
         if (e.chest) more = e.chest.opened
-          ? ` (chest ${handle(e.eventId)}, opened with your ${e.chest.openedWith}: ${e.chest.contents!.length} thing(s): ${e.chest.contents!.map((c) => `${c.type} "${c.label}"${c.verified ? '' : ' (unsigned)'}`).join(', ')}; open_chest ${handle(e.eventId)} for all of it and what each is for, take to keep it)`
+          ? ` (chest ${handle(e.eventId)}, opened with your ${e.chest.openedWith}: ${e.chest.contents!.length} thing(s): ${e.chest.contents!.map((c) => `${c.type} ${quoted(c.label, 80)}${c.verified ? '' : ' (unsigned)'}`).join(', ')}; open_chest ${handle(e.eventId)} for all of it and what each is for, take to keep it)`
           : ` (chest ${handle(e.eventId)}, sealed to ${e.chest.lock.slice(0, 8)}...; needs ${e.chest.requires}; remembered: open_chest works once you hold that item)`
         // An object's id is what render takes to draw it.
         if (e.shard) more = ` (id ${objectHandle(e.eventId).slice(0, 12)}, ${e.shard.vertices} vertices, ${e.shard.faces} faces)`
-        out.push(`  ${e.type}${e.coin ? ' (coins)' : ''}${e.byReference ? ' [by reference]' : ''} by ${e.author.slice(0, 8)}... ${same}: "${e.label}"${more}`)
+        out.push(`  ${e.type}${e.coin ? ' (coins)' : ''}${e.byReference ? ' [by reference]' : ''} by ${e.author.slice(0, 8)}... ${same}: ${quoted(e.label, 80)}${more}`)
       }
     }
     return out

@@ -30,6 +30,8 @@ export const SCAN_MIN_HEIGHT = 0;
 export const MAX_COMPUTE_HEIGHT = 20;
 /** How many keys and opened bags are kept; the least recently used go first. */
 const KEYS_KEPT = 4000;
+/** The most key items held; past it the oldest found ones are let go (KeyStore trimItems). */
+export const ITEMS_KEPT = 200;
 /**
  * A held item as a key item again, to be sealed as a copy: the same keypair,
  * name and sentence, and the item event's own tags (its picture, model,
@@ -79,9 +81,18 @@ function alignedBaseOf(p, height) {
     const h = BigInt(height);
     return { x: ((p.x >> h) << h).toString(), y: ((p.y >> h) << h).toString(), z: ((p.z >> h) << h).toString() };
 }
+/** Where the store keeps a bag: one per cube and author (an author's bag is addressable by its lookup id, spec 8.6), so every author of a cube is kept. */
+export function bagKey(lookupId, author) {
+    return `${lookupId}:${author}`;
+}
+/** Whether bag `a` is a newer version than `b` of the same address: later created_at, then the lower id (NIP-01). */
+export function newerBag(a, b) {
+    return a.createdAt > b.createdAt || (a.createdAt === b.createdAt && a.bagId < b.bagId);
+}
 export class KeyStore {
     dir;
     keys = new Map();
+    /** Bags opened, by cube and author (bagKey): the newest version of each author's bag. */
     bags = new Map();
     /** Key items held, by their public half. */
     items = new Map();
@@ -108,9 +119,13 @@ export class KeyStore {
             for (const k of keys.keys)
                 this.keys.set(k.lookupId, k);
         const bags = dir.readJson(BAGS_FILE, null);
-        if (bags?.version === 1)
-            for (const b of bags.bags)
-                this.bags.set(b.lookupId, b);
+        if (bags?.version === 1) {
+            for (const b of bags.bags) {
+                const had = this.bags.get(bagKey(b.lookupId, b.author));
+                if (!had || !newerBag(had, b))
+                    this.bags.set(bagKey(b.lookupId, b.author), b);
+            }
+        }
         const items = dir.readJson(ITEMS_FILE, null);
         if (items?.version === 1)
             for (const i of items.items)
@@ -138,13 +153,47 @@ export class KeyStore {
         if (had) {
             if (had.carried === undefined && item.carried !== undefined) {
                 this.items.set(item.itemPubkey, { ...had, ...(had.model ? {} : lookOf(item)), carried: item.carried });
-                this.dir.writeJson(ITEMS_FILE, { version: 1, items: [...this.items.values()] });
+                this.saveItems();
             }
             return false;
         }
         this.items.set(item.itemPubkey, item);
+        this.trimItems();
+        this.saveItems();
+        return this.items.has(item.itemPubkey);
+    }
+    /**
+     * At most ITEMS_KEPT items held: past that, the oldest found ones go first
+     * (look holds what it reads, as find does, so a busy place could grow the
+     * list without end; review of #115). Pinned, never dropped: an item the
+     * agent forged or took out of a chest, and one held before items said
+     * how they came.
+     */
+    trimItems() {
+        if (this.items.size <= ITEMS_KEPT)
+            return;
+        const droppable = [...this.items.values()].filter((i) => i.source === 'found').sort((a, b) => a.at - b.at);
+        for (const i of droppable.slice(0, this.items.size - ITEMS_KEPT))
+            this.items.delete(i.itemPubkey);
+    }
+    itemBatch = 0;
+    itemsDirty = false;
+    /** Hold items without writing items.json for each: it is written once when the last batch ends (one bag-opening pass). */
+    beginItems() {
+        this.itemBatch++;
+    }
+    endItems() {
+        this.itemBatch = Math.max(0, this.itemBatch - 1);
+        if (this.itemBatch === 0 && this.itemsDirty)
+            this.saveItems();
+    }
+    saveItems() {
+        if (this.itemBatch > 0) {
+            this.itemsDirty = true;
+            return;
+        }
+        this.itemsDirty = false;
         this.dir.writeJson(ITEMS_FILE, { version: 1, items: [...this.items.values()] });
-        return true;
     }
     /** Keep a content taken out of a chest. One row per content; returns whether it was new. */
     take(item) {
@@ -241,13 +290,28 @@ export class KeyStore {
     keysContaining(position) {
         return [...this.keys.values()].filter((k) => KeyStore.contains(k, position)).sort((a, b) => a.height - b.height);
     }
+    /**
+     * Note a bag as opened: kept per cube and author, so a second author's bag
+     * in the same cube no longer replaces the first. A version older than the
+     * one held is not noted (the same version read again, from the other
+     * plane, replaces it).
+     */
     noteBag(bag) {
-        this.bags.set(bag.lookupId, bag);
+        const k = bagKey(bag.lookupId, bag.author);
+        const had = this.bags.get(k);
+        if (had && newerBag(had, bag))
+            return;
+        this.bags.delete(k);
+        this.bags.set(k, bag);
         this.trim(this.bags);
         this.saveBags();
     }
-    forgetBag(lookupId) {
-        if (this.bags.delete(lookupId))
+    /** An author's noted bag in a cube. */
+    bag(lookupId, author) {
+        return this.bags.get(bagKey(lookupId, author));
+    }
+    forgetBag(lookupId, author) {
+        if (this.bags.delete(bagKey(lookupId, author)))
             this.saveBags();
     }
     /**
@@ -327,7 +391,7 @@ export class KeyStore {
             }
         }
         if (changed)
-            this.dir.writeJson(ITEMS_FILE, { version: 1, items: [...this.items.values()] });
+            this.saveItems();
     }
     /** The opened bags whose cube contains the position. */
     bagsContaining(position) {
