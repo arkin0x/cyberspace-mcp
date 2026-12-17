@@ -650,6 +650,12 @@ describe('look over the MCP client', () => {
     const seen = [...store.items.values()].filter((i) => i.source === 'seen')
     expect(seen).toHaveLength(ITEMS_KEPT)
     expect(passed.text).toContain('an item, not held')
+    // items counts the seen ones and names only the newest few, quoted.
+    const listed = await call('items')
+    expect(listed.text).toContain(`${ITEMS_KEPT} seen by look`)
+    expect(listed.text.match(/"junk \d+"/g)?.length).toBe(5)
+    expect((listed.data.seen as { count: number; newest: unknown[] }).count).toBe(ITEMS_KEPT)
+    expect((listed.data.seen as { count: number; newest: unknown[] }).newest).toHaveLength(5)
 
     // A real key, hidden after: find holds it (and, asked to, the junk it reads too).
     const real = generateSecretKey()
@@ -664,6 +670,9 @@ describe('look over the MCP client', () => {
     expect(dropped.text).toMatch(/^Dropped "real key"/)
     expect(store.items.has(getPublicKey(real))).toBe(false)
     expect((await call('drop_item', { item: getPublicKey(real).slice(0, 12) })).isError).toBe(true)
+    // Fewer than 8 hex characters is too short, as for the other tools.
+    expect((await call('drop_item', { item: seen[0].itemPubkey.slice(0, 7) })).isError).toBe(true)
+    expect(store.items.has(seen[0].itemPubkey)).toBe(true)
 
     // A forged item is not dropped.
     const forged = await call('forge_item', { name: 'Own Key', height: 5 })

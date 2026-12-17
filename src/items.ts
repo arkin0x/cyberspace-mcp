@@ -15,6 +15,7 @@ import type { ChestEntry } from './hidden/chests.js'
 import { audioLabel, messagePreview, type HiddenType } from './hidden/bags.js'
 import { lookOf } from './hidden/itemModel.js'
 import { objectHandle } from './render.js'
+import { quoted } from './nearby.js'
 import type { HeldItem, ItemPlace, KeyStore, SeenChest, TakenItem } from './space/regionKeys.js'
 
 /** A Cashu token in a message: the coin check find and hide already use. */
@@ -127,8 +128,8 @@ export function takenRow(t: TakenItem): Record<string, unknown> {
 /** What opens a seen chest for the agent, in words, and whether it can. */
 export function chestStatus(c: SeenChest, keys: KeyStore, me: string): { canOpen: boolean; words: string } {
   const item = keys.items.get(c.lockPubkey)
-  if (item) return { canOpen: true, words: `sealed to your item "${item.name}": open_chest ${handle(c.id)}` }
+  if (item) return { canOpen: true, words: `sealed to your item ${quoted(item.name, 60)}: open_chest ${handle(c.id)}` }
   if (c.lockPubkey === me) return { canOpen: true, words: `sealed to you: open_chest ${handle(c.id)}` }
   if (c.author === me) return { canOpen: false, words: `you sealed it to ${c.lockPubkey.slice(0, 8)}..., which you do not hold (a chest is sealed with a key used once, so not even its hider can open it)` }
-  return { canOpen: false, words: `sealed to ${c.lockPubkey.slice(0, 8)}...; it needs ${c.requires || 'an item you have not found'}` }
+  return { canOpen: false, words: `sealed to ${c.lockPubkey.slice(0, 8)}...; it needs ${c.requires ? quoted(c.requires, 80) : 'an item you have not found'}` }
 }

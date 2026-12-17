@@ -13,6 +13,7 @@
 import { audioLabel, messagePreview } from './hidden/bags.js';
 import { lookOf } from './hidden/itemModel.js';
 import { objectHandle } from './render.js';
+import { quoted } from './nearby.js';
 /** A Cashu token in a message: the coin check find and hide already use. */
 export const CASHU_TOKEN = /\bcashu[AB][A-Za-z0-9_-]+/;
 /** Where something is, in words. */
@@ -90,11 +91,11 @@ export function takenRow(t) {
 export function chestStatus(c, keys, me) {
     const item = keys.items.get(c.lockPubkey);
     if (item)
-        return { canOpen: true, words: `sealed to your item "${item.name}": open_chest ${handle(c.id)}` };
+        return { canOpen: true, words: `sealed to your item ${quoted(item.name, 60)}: open_chest ${handle(c.id)}` };
     if (c.lockPubkey === me)
         return { canOpen: true, words: `sealed to you: open_chest ${handle(c.id)}` };
     if (c.author === me)
         return { canOpen: false, words: `you sealed it to ${c.lockPubkey.slice(0, 8)}..., which you do not hold (a chest is sealed with a key used once, so not even its hider can open it)` };
-    return { canOpen: false, words: `sealed to ${c.lockPubkey.slice(0, 8)}...; it needs ${c.requires || 'an item you have not found'}` };
+    return { canOpen: false, words: `sealed to ${c.lockPubkey.slice(0, 8)}...; it needs ${c.requires ? quoted(c.requires, 80) : 'an item you have not found'}` };
 }
 //# sourceMappingURL=items.js.map

@@ -497,9 +497,9 @@ export function createServer(agent, log = () => { }, hooks = {}, options = {}) {
     }, async () => call(() => agent.items()));
     server.registerTool('drop_item', {
         title: 'Drop an item',
-        description: ITEMS_WORDS + ` Let go of an item you hold, named by the start of its public key (as items lists it). Any item but one you forged. Items look only passed are held as "seen", at most ${ITEMS_KEPT} of them, and find pushes the oldest seen ones out when it needs room; drop one you do not want so look can hold others. Nothing on the relays changes, and find in the item's bag holds it again.`,
+        description: ITEMS_WORDS + ` Let go of an item you hold, named by the start of its public key (at least 8 hex characters, as items lists it). Any item but one you forged. Items look only passed are held as "seen", at most ${ITEMS_KEPT} of them, and find pushes the oldest seen ones out when it needs room; drop one you do not want so look can hold others. Nothing on the relays changes, and find in the item's bag holds it again.`,
         inputSchema: {
-            item: z.string().min(4).max(64).describe('The start of the item\'s public key, in hex (at least 4 characters).'),
+            item: z.string().min(8).max(64).describe('The start of the item\'s public key, in hex (at least 8 characters).'),
         },
         annotations: { readOnlyHint: false, destructiveHint: true },
     }, async (args) => call(() => agent.dropItem(args)));

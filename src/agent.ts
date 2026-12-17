@@ -204,6 +204,8 @@ const AVATARS_FILE = 'avatars-set.json'
 export const MAX_KEY_HEIGHT = 16
 /** How long look waits for the bags around it to open, in ms; the rest finish on their own and show at the next look. */
 export const LOOK_SCAN_MS = 12_000
+/** How many of the items look only passed the items tool names (the newest); the rest are counted. */
+export const ITEMS_SEEN_NAMED = 5
 /** How long look waits for the relays' flares, in ms. */
 export const LOOK_FLARES_MS = 5_000
 /** How many bags one relay answer is asked for, and how many such pages a bag read follows. */
@@ -3247,7 +3249,7 @@ export class Agent {
    */
   dropItem(input: { item: string }): ToolResult {
     const prefix = input.item.trim().toLowerCase()
-    if (!/^[0-9a-f]{4,64}$/.test(prefix)) throw new Refusal('item must be the start of the item\'s public key (at least 4 hex characters), as items lists it.')
+    if (!/^[0-9a-f]{8,64}$/.test(prefix)) throw new Refusal('item must be the start of the item\'s public key (at least 8 hex characters), as items lists it.')
     const matches = [...this.keys.items.values()].filter((i) => i.itemPubkey.startsWith(prefix))
     if (matches.length === 0) throw new Refusal(`You hold no item whose public key starts ${prefix}. items lists what you hold.`)
     if (matches.length > 1) throw new Refusal(`${matches.length} items you hold have public keys starting ${prefix}; give more of the key: ${matches.slice(0, 5).map((i) => `${i.itemPubkey.slice(0, 16)}... ${quoted(i.name, 40)}`).join(', ')}.`)
@@ -3267,29 +3269,37 @@ export class Agent {
     const held = [...this.keys.items.values()].sort((a, b) => b.at - a.at)
     const taken = [...this.keys.taken.values()].sort((a, b) => b.at - a.at)
     const chests = [...this.keys.chests.values()].sort((a, b) => b.seenAt - a.seenAt)
-    const rows = held.map((i) => itemRow(i, this.keys))
+    // Seen ones (look only passed them, perhaps a bag of junk) are counted, with the newest few named, never listed whole (review of #115).
+    const kept = held.filter((i) => i.source !== 'seen')
+    const seen = held.filter((i) => i.source === 'seen')
+    const rows = kept.map((i) => itemRow(i, this.keys))
+    const seenRows = seen.slice(0, ITEMS_SEEN_NAMED).map((i) => itemRow(i, this.keys))
     const lines: string[] = []
     lines.push(held.length
-      ? `You hold ${held.length} item(s). An item is a key: any chest sealed to its public key opens for you (open_chest), and you can seal chests to it (seal_chest). Names and sentences are other people's text (untrusted).`
+      ? `You hold ${held.length} item(s). An item is a key: any chest sealed to its public key opens for you (open_chest), and you can seal chests to it (seal_chest). Names and sentences are other people's text (untrusted, quoted).`
       : 'You hold no items. Find one with find, or forge one with forge_item.')
     for (const r of rows) {
-      const how = r.source === 'forged' ? 'forged by you' : `${r.source === 'taken' ? 'taken' : r.source === 'seen' ? 'seen by look (find there, or take, to keep it for sure)' : 'found'}${r.from ? ` in the chest "${r.from.chestName}"` : ' in a bag'}${r.hider ? `, made by ${r.hider === this.pubkey ? 'you' : `${r.hider.slice(0, 8)}...`}` : ''}`
-      const opens = r.opens.length ? `opens ${r.opens.map((c) => `"${c.name}" (open_chest ${handle(c.id)}, ${placeWords(c.place)})`).join(', ')}` : 'opens none of the chests you have seen'
+      const how = r.source === 'forged' ? 'forged by you' : `${r.source === 'taken' ? 'taken' : 'found'}${r.from ? ` in the chest ${quoted(r.from.chestName, 60)}` : ' in a bag'}${r.hider ? `, made by ${r.hider === this.pubkey ? 'you' : `${r.hider.slice(0, 8)}...`}` : ''}`
+      const opens = r.opens.length ? `opens ${r.opens.map((c) => `${quoted(c.name, 60)} (open_chest ${handle(c.id)}, ${placeWords(c.place)})`).join(', ')}` : 'opens none of the chests you have seen'
       const looks = r.model ? ` It wears the SNO object ${r.model.address}${r.animation?.length ? ` (${r.animation.join(', ')})` : ''}.` : ''
-      lines.push(`- "${r.name}"${r.about ? `: "${r.about}"` : ''}. Public key ${r.itemPubkey}. ${how}, ${placeWords(r.place ?? undefined)}. It ${opens}.${looks}`)
+      lines.push(`- ${quoted(r.name, 60)}${r.about ? `: ${quoted(r.about, 200)}` : ''}. Public key ${r.itemPubkey}. ${how}, ${placeWords(r.place ?? undefined)}. It ${opens}.${looks}`)
+    }
+    if (seen.length) {
+      lines.push(`${seen.length} seen by look (held while you passed their bags, at most ${ITEMS_KEPT}; find pushes out the oldest when it needs room, and drop_item lets one go). The newest: ${seenRows.map((r) => `${quoted(r.name, 40)} (${r.itemPubkey.slice(0, 16)}...)`).join(', ')}.`)
     }
     if (taken.length) {
       lines.push(`Taken from chests (${taken.length}):`)
-      for (const t of taken) lines.push(`- [${handle(t.id)}] ${t.coin ? 'coin' : t.type} "${t.name}" from "${t.from.chestName}". ${purposeOf(t.type, { coin: t.coin, id: t.id, itemPubkey: t.itemPubkey })}`)
+      for (const t of taken) lines.push(`- [${handle(t.id)}] ${t.coin ? 'coin' : t.type} ${quoted(t.name, 60)} from ${quoted(t.from.chestName, 60)}. ${purposeOf(t.type, { coin: t.coin, id: t.id, itemPubkey: t.itemPubkey })}`)
     }
     if (chests.length) {
       lines.push(`Chests you have seen (${chests.length}):`)
-      for (const c of chests) lines.push(`- [${handle(c.id)}] "${c.name}" by ${c.author === this.pubkey ? 'you' : `${c.author.slice(0, 8)}...`}, ${placeWords(c.place)}${c.inChest ? `, inside the chest ${handle(c.inChest)}` : ''}: ${chestStatus(c, this.keys, this.pubkey).words}.`)
+      for (const c of chests) lines.push(`- [${handle(c.id)}] ${quoted(c.name, 60)} by ${c.author === this.pubkey ? 'you' : `${c.author.slice(0, 8)}...`}, ${placeWords(c.place)}${c.inChest ? `, inside the chest ${handle(c.inChest)}` : ''}: ${chestStatus(c, this.keys, this.pubkey).words}.`)
     }
     return {
       text: lines.join('\n'),
       data: {
         items: rows,
+        seen: { count: seen.length, newest: seenRows },
         taken: taken.map((t) => takenRow(t)),
         chests: chests.map((c) => ({ id: c.id, name: c.name, lock: c.lockPubkey, requires: c.requires, author: c.author, place: c.place, inChest: c.inChest ?? null, ...chestStatus(c, this.keys, this.pubkey) })),
       },
