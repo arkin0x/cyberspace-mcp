@@ -179,7 +179,7 @@ describe('the tags a copy carries over (carriedTags)', () => {
     expect(keyInnerTemplate({ ...lantern, carried: [['p', 'ab'.repeat(32)], ['flavor', 'x']] }, at, 1, 1).tags.slice(5)).toEqual([['flavor', 'x']])
   })
 
-  it('a row held before the tags were kept gains them when the item is read again, and nothing else of it changes', () => {
+  it('a row held before the tags were kept gains them when the item is read again, and nothing else of it changes but a found row taken', () => {
     const state = StateDir.open(mkdtempSync(join(tmpdir(), 'cyberspace-mcp-item-backfill-')))
     const keys = new KeyStore(state)
     const old: HeldItem = { itemPubkey, secretHex, name: 'Lantern', about: 'First sentence.', foundIn: 'first', at: 1, source: 'found', hider: 'aa'.repeat(32), eventId: 'ee'.repeat(32) }
@@ -187,7 +187,8 @@ describe('the tags a copy carries over (carriedTags)', () => {
     const carried = [['model', ADDRESS], ['animate', 'bob'], ['flavor', 'x']]
     const again = { ...old, name: 'Renamed', about: 'Other.', foundIn: 'second', at: 2, source: 'taken' as const, eventId: 'ff'.repeat(32), model: { address: ADDRESS }, animation: ['bob' as const], carried }
     expect(keys.holdItem(again)).toBe(false)
-    expect(new KeyStore(state).items.get(itemPubkey)).toEqual({ ...old, model: { address: ADDRESS }, animation: ['bob'], carried })
+    // The one other change: read again as taken, a found row says taken, so the item cap never refuses or lets it go (review of #115).
+    expect(new KeyStore(state).items.get(itemPubkey)).toEqual({ ...old, source: 'taken', model: { address: ADDRESS }, animation: ['bob'], carried })
     // Once filled, a third reading changes nothing.
     expect(keys.holdItem({ ...again, carried: [['other', 'y']] })).toBe(false)
     expect(keys.items.get(itemPubkey)!.carried).toEqual(carried)

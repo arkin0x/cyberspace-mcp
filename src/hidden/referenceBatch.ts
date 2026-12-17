@@ -4,12 +4,17 @@
 // A reference is ["a", "<kind>:<pubkey>:<d>", relay, coord], which follows
 // its author's edits, or ["e", id, relay, coord], which pins one version.
 // Every reference asked for in the same turn of the event loop is fetched
-// together: one query per kind and author ({"kinds": [k], "authors": [pk],
-// "#d": [d, ...]}) and one per set of ids, in chunks of REFERENCE_BATCH. A bag
-// of hidden objects, which share a kind and an author, opens with a handful
-// of queries rather than one per entry, so a full bag (some 850 references)
-// is not 850 round trips. Each filter carries one tag filter at most, which
-// every relay takes (strfry allows three).
+// together: one query per kind for up to REFERENCE_AUTHORS authors and
+// REFERENCE_BATCH `d` values, and at most REFERENCE_MATCHES addresses ({"kinds": [k], "authors": [pk, ...], "#d":
+// [d, ...]}) and one per set of ids, in chunks of REFERENCE_BATCH. A bag of
+// hidden objects, which share a kind and an author, opens with a handful of
+// queries rather than one per entry, so a full bag (some 850 references) is
+// not 850 round trips; and the bags of many authors opened at once (look,
+// find) do not ask one query per author (review of #115). An event matching
+// another author's `d` is ignored: each reference takes only its own
+// address. At most REFERENCE_QUERIES queries are in flight at once. Each
+// filter carries one tag filter at most, which every relay takes (strfry
+// allows three).
 //
 // No cache: a reference may name a newer version next time, and the agent
 // reads seldom. Only the configured relays are asked, never a hinted one
@@ -21,6 +26,17 @@ import type { Reference } from './bags.js'
 
 /** The most `d` values or ids one query carries: small enough that a relay's own result limit never cuts an answer short. */
 export const REFERENCE_BATCH = 100
+/** The most authors one query names. */
+export const REFERENCE_AUTHORS = 50
+/**
+ * The most addresses one query can match: its authors times its `d` values.
+ * Each address is one event on a relay, so an answer has at most this many,
+ * under what a relay sends for one query: a full answer never cuts a real
+ * reference short (review of #115).
+ */
+export const REFERENCE_MATCHES = 400
+/** The most reference queries in flight at once, from every bag being opened. */
+export const REFERENCE_QUERIES = 4
 
 interface Waiting { ref: Reference; done: (ev: NostrEvent | null) => void }
 
@@ -39,14 +55,17 @@ function newestAt(found: NostrEvent[], ref: Reference): NostrEvent | null {
     .sort((a, b) => b.created_at - a.created_at)[0] ?? null
 }
 
-/** The query a reference joins: for an address, its kind and author; null for one that names nothing fetchable. */
+/** The query a reference joins: for an address, its kind; null for one that names nothing fetchable. */
 function groupOf(ref: Reference): string | null {
   if (ref[0] === 'e') return HEX_64.test(ref[1]) ? 'e' : null
   const [kind, pubkey] = ref[1].split(':')
   const k = Number(kind)
   if (!Number.isInteger(k) || k < 0 || !HEX_64.test(pubkey ?? '')) return null
-  return `a|${k}|${pubkey}`
+  return `a|${k}`
 }
+
+/** An address reference's author. */
+const authorOf = (ref: Reference): string => ref[1].split(':')[1]
 
 /**
  * A resolver that batches: `resolve` is what unbag takes. `query` asks the
@@ -56,8 +75,23 @@ function groupOf(ref: Reference): string | null {
 export class ReferenceBatcher {
   private pending = new Map<string, Waiting[]>()
   private scheduled = false
+  private active = 0
+  private readonly slots: Array<() => void> = []
 
-  constructor(private readonly query: (filter: Filter) => Promise<NostrEvent[]>, private readonly batch: number = REFERENCE_BATCH) {}
+  constructor(private readonly query: (filter: Filter) => Promise<NostrEvent[]>, private readonly batch: number = REFERENCE_BATCH, private readonly authors: number = REFERENCE_AUTHORS, private readonly concurrent: number = REFERENCE_QUERIES, private readonly matches: number = REFERENCE_MATCHES) {}
+
+  /** One query, run when fewer than `concurrent` are in flight. A finished query hands its slot straight to the next waiting one, so no newcomer takes it between. */
+  private async limited(filter: Filter): Promise<NostrEvent[]> {
+    if (this.active >= this.concurrent) await new Promise<void>((go) => this.slots.push(go))
+    else this.active++
+    try {
+      return await this.query(filter)
+    } finally {
+      const next = this.slots.shift()
+      if (next) next()
+      else this.active--
+    }
+  }
 
   /** The event a reference names, or null. */
   resolve(ref: Reference): Promise<NostrEvent | null> {
@@ -81,16 +115,42 @@ export class ReferenceBatcher {
     for (const [group, waiting] of groups) void this.fetchGroup(group, waiting).catch(() => { for (const w of waiting) w.done(null) })
   }
 
+  /** The waiting references cut into queries: at most `batch` ids or `d` values, at most `authors` authors, and at most `matches` addresses (authors times `d` values), each. */
+  private chunks(group: string, waiting: Waiting[]): Waiting[][] {
+    const out: Waiting[][] = []
+    let chunk: Waiting[] = []
+    const authors = new Set<string>()
+    const keys = new Set<string>()
+    for (const w of waiting) {
+      const key = group === 'e' ? w.ref[1] : dOf(w.ref)
+      const author = group === 'e' ? '' : authorOf(w.ref)
+      const grows = (keys.has(key) ? 0 : 1)
+      const more = group !== 'e' && !authors.has(author) ? 1 : 0
+      const a = authors.size + more
+      const k = keys.size + grows
+      if (chunk.length && (k > this.batch || a > this.authors || (group !== 'e' && a * k > this.matches))) {
+        out.push(chunk)
+        chunk = []
+        authors.clear()
+        keys.clear()
+      }
+      chunk.push(w)
+      keys.add(key)
+      if (group !== 'e') authors.add(author)
+    }
+    if (chunk.length) out.push(chunk)
+    return out
+  }
+
   private async fetchGroup(group: string, waiting: Waiting[]): Promise<void> {
-    for (let i = 0; i < waiting.length; i += this.batch) {
-      const chunk = waiting.slice(i, i + this.batch)
+    for (const chunk of this.chunks(group, waiting)) {
       let found: NostrEvent[] = []
       try {
         if (group === 'e') {
-          found = await this.query({ ids: [...new Set(chunk.map((w) => w.ref[1]))] })
+          found = await this.limited({ ids: [...new Set(chunk.map((w) => w.ref[1]))] })
         } else {
-          const [, kind, pubkey] = group.split('|')
-          found = await this.query({ kinds: [Number(kind)], authors: [pubkey], '#d': [...new Set(chunk.map((w) => dOf(w.ref)))] })
+          const [, kind] = group.split('|')
+          found = await this.limited({ kinds: [Number(kind)], authors: [...new Set(chunk.map((w) => authorOf(w.ref)))], '#d': [...new Set(chunk.map((w) => dOf(w.ref)))] })
         }
       } catch { found = [] }
       for (const w of chunk) w.done(w.ref[0] === 'e' ? found.find((e) => e.id === w.ref[1]) ?? null : newestAt(found, w.ref))

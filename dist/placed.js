@@ -572,9 +572,7 @@ export class Placements {
         // Recorded as done only once the canonical relay took it: one it refused leaves the bag listed, so it can be removed again (review of #32).
         if (key && entry.accepted.includes(this.canonical))
             this.host.keys.noteOwnBag(key, at, { deleted: true });
-        const noted = this.host.keys.bags.get(lookupId);
-        if (noted?.author === this.host.pubkey)
-            this.host.keys.forgetBag(lookupId);
+        this.host.keys.forgetBag(lookupId, this.host.pubkey);
         return { event, entry };
     }
     /** File a bag version as find files one, so find, comment and render see it as it is now. */

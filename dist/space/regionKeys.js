@@ -31,6 +31,16 @@ export const MAX_COMPUTE_HEIGHT = 20;
 /** How many keys and opened bags are kept; the least recently used go first. */
 const KEYS_KEPT = 4000;
 /**
+ * The most key items held. Items look only passed (`seen`) count against it
+ * on their own: past it a new seen one is not held. An item found with find,
+ * taken or forged is always held, and when the store is past this many it
+ * pushes out the oldest seen one (KeyStore holdItem, review of #115).
+ */
+export const ITEMS_KEPT = 200;
+/** How firmly a source holds: a row is only ever raised (seen, found, taken, forged), never lowered. */
+const SOURCE_RANK = { seen: 0, found: 1, taken: 2, forged: 3 };
+const rankOf = (s) => SOURCE_RANK[s ?? 'found'];
+/**
  * A held item as a key item again, to be sealed as a copy: the same keypair,
  * name and sentence, and the item event's own tags (its picture, model,
  * motions, and whatever else it carried), so a copy put in a chest is the
@@ -79,9 +89,18 @@ function alignedBaseOf(p, height) {
     const h = BigInt(height);
     return { x: ((p.x >> h) << h).toString(), y: ((p.y >> h) << h).toString(), z: ((p.z >> h) << h).toString() };
 }
+/** Where the store keeps a bag: one per cube and author (an author's bag is addressable by its lookup id, spec 8.6), so every author of a cube is kept. */
+export function bagKey(lookupId, author) {
+    return `${lookupId}:${author}`;
+}
+/** Whether bag `a` is a newer version than `b` of the same address: later created_at, then the lower id (NIP-01). */
+export function newerBag(a, b) {
+    return a.createdAt > b.createdAt || (a.createdAt === b.createdAt && a.bagId < b.bagId);
+}
 export class KeyStore {
     dir;
     keys = new Map();
+    /** Bags opened, by cube and author (bagKey): the newest version of each author's bag. */
     bags = new Map();
     /** Key items held, by their public half. */
     items = new Map();
@@ -108,9 +127,13 @@ export class KeyStore {
             for (const k of keys.keys)
                 this.keys.set(k.lookupId, k);
         const bags = dir.readJson(BAGS_FILE, null);
-        if (bags?.version === 1)
-            for (const b of bags.bags)
-                this.bags.set(b.lookupId, b);
+        if (bags?.version === 1) {
+            for (const b of bags.bags) {
+                const had = this.bags.get(bagKey(b.lookupId, b.author));
+                if (!had || !newerBag(had, b))
+                    this.bags.set(bagKey(b.lookupId, b.author), b);
+            }
+        }
         const items = dir.readJson(ITEMS_FILE, null);
         if (items?.version === 1)
             for (const i of items.items)
@@ -133,18 +156,74 @@ export class KeyStore {
      * motions they name) the next time the item is read, and nothing else of
      * it changes.
      */
-    holdItem(item) {
+    holdItem(item, opts = {}) {
         const had = this.items.get(item.itemPubkey);
         if (had) {
-            if (had.carried === undefined && item.carried !== undefined) {
-                this.items.set(item.itemPubkey, { ...had, ...(had.model ? {} : lookOf(item)), carried: item.carried });
-                this.dir.writeJson(ITEMS_FILE, { version: 1, items: [...this.items.values()] });
+            let row = had;
+            if (had.carried === undefined && item.carried !== undefined)
+                row = { ...row, ...(had.model ? {} : lookOf(item)), carried: item.carried };
+            // Found with find, taken or forged since look saw it: the row says so, and is never pushed out as a seen one (review of #115).
+            if (rankOf(item.source) > rankOf(had.source))
+                row = { ...row, source: item.source };
+            if (row !== had) {
+                this.items.set(item.itemPubkey, row);
+                this.saveItems(opts.defer);
             }
             return false;
         }
+        if (item.source === 'seen') {
+            // Seen ones have their own cap: a bag of junk look passes fills only it, never what find holds.
+            if (this.seenCount() >= ITEMS_KEPT)
+                return false;
+        }
         this.items.set(item.itemPubkey, item);
-        this.dir.writeJson(ITEMS_FILE, { version: 1, items: [...this.items.values()] });
+        if (item.source !== 'seen') {
+            // Asked for: always held, and past the cap the oldest seen ones make room (Map order is holding order).
+            for (const [k, row] of this.items) {
+                if (this.items.size <= ITEMS_KEPT)
+                    break;
+                if (row.source === 'seen')
+                    this.items.delete(k);
+            }
+        }
+        this.saveItems(opts.defer);
         return true;
+    }
+    seenCount() {
+        let n = 0;
+        for (const row of this.items.values())
+            if (row.source === 'seen')
+                n++;
+        return n;
+    }
+    /**
+     * Let an item go (drop_item): every one but those the agent forged, which
+     * are its own to seal chests to. Returns the row let go, or why not.
+     */
+    dropItem(itemPubkey) {
+        const row = this.items.get(itemPubkey);
+        if (!row)
+            return { refused: 'not held' };
+        if (row.source === 'forged')
+            return { refused: 'forged' };
+        this.items.delete(itemPubkey);
+        this.saveItems();
+        return { dropped: row };
+    }
+    itemsDirty = false;
+    /** Write items.json now, when a deferred hold (a bag-opening pass) left it unwritten. */
+    flushItems() {
+        if (this.itemsDirty)
+            this.saveItems();
+    }
+    /** items.json written, or only marked to be written at the end of a bag-opening pass (`defer`). */
+    saveItems(defer = false) {
+        if (defer) {
+            this.itemsDirty = true;
+            return;
+        }
+        this.itemsDirty = false;
+        this.dir.writeJson(ITEMS_FILE, { version: 1, items: [...this.items.values()] });
     }
     /** Keep a content taken out of a chest. One row per content; returns whether it was new. */
     take(item) {
@@ -241,13 +320,58 @@ export class KeyStore {
     keysContaining(position) {
         return [...this.keys.values()].filter((k) => KeyStore.contains(k, position)).sort((a, b) => a.height - b.height);
     }
+    /**
+     * Note a bag as opened: kept per cube and author, so a second author's bag
+     * in the same cube no longer replaces the first. A version older than the
+     * one held is not noted (the same version read again, from the other
+     * plane, replaces it).
+     */
     noteBag(bag) {
-        this.bags.set(bag.lookupId, bag);
+        const k = bagKey(bag.lookupId, bag.author);
+        const had = this.bags.get(k);
+        if (had && newerBag(had, bag))
+            return;
+        this.bags.delete(k);
+        this.bags.set(k, bag);
+        this.notedAt.set(k, ++this.notes);
         this.trim(this.bags);
         this.saveBags();
     }
-    forgetBag(lookupId) {
-        if (this.bags.delete(lookupId))
+    /** An author's noted bag in a cube. */
+    bag(lookupId, author) {
+        return this.bags.get(bagKey(lookupId, author));
+    }
+    /**
+     * After a whole read of the cubes `lookupIds`: forget every noted bag in
+     * them that the read did not return (`kept`), every author's, noted before
+     * the read began (`since`, noteCount then). A bag its author deleted, or
+     * that no relay holds any more, stops being listed.
+     */
+    forgetGone(lookupIds, kept, since) {
+        const cubes = new Set(lookupIds);
+        const still = new Set(kept.map((b) => bagKey(b.lookupId, b.author)));
+        let gone = false;
+        for (const [k, b] of this.bags) {
+            // Noted after the read began (the agent's own fresh hide): the read may simply have been too early for it.
+            if ((this.notedAt.get(k) ?? 0) > since)
+                continue;
+            if (cubes.has(b.lookupId) && !still.has(k)) {
+                this.bags.delete(k);
+                this.notedAt.delete(k);
+                gone = true;
+            }
+        }
+        if (gone)
+            this.saveBags();
+    }
+    /** How many bags have been noted since this store opened: a read takes it when it begins, for forgetGone's `since`. */
+    get noteCount() {
+        return this.notes;
+    }
+    notes = 0;
+    notedAt = new Map();
+    forgetBag(lookupId, author) {
+        if (this.bags.delete(bagKey(lookupId, author)))
             this.saveBags();
     }
     /**
@@ -327,7 +451,7 @@ export class KeyStore {
             }
         }
         if (changed)
-            this.dir.writeJson(ITEMS_FILE, { version: 1, items: [...this.items.values()] });
+            this.saveItems();
     }
     /** The opened bags whose cube contains the position. */
     bagsContaining(position) {

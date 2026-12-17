@@ -49,3 +49,18 @@ export function mergeAnswers(answers: RelayAnswer[]): NostrEvent[] {
   for (const a of answers) for (const e of a.events) if (!byId.has(e.id)) byId.set(e.id, e)
   return [...byId.values()]
 }
+
+/** Refusals that say the relay may hold more than it sent: asked again later, it could answer in full. */
+const PASSING_REFUSAL = /^(rate-limited|error):/i
+
+/**
+ * Whether these answers to one query are the whole of what the relays hold,
+ * so that something missing from them can be taken as gone: the canonical
+ * relay answered, none was unreachable, and none refused for a passing
+ * reason (rate-limited, error). A relay that refuses for good (restricted,
+ * blocked) is not one that serves this read.
+ */
+export function wholeAnswer(answers: RelayAnswer[], canonical: string): boolean {
+  if (!answers.some((a) => a.url === canonical && a.outcome === 'answered')) return false
+  return answers.every((a) => a.outcome === 'answered' || (a.outcome === 'refused' && !PASSING_REFUSAL.test(a.reason.trim())))
+}

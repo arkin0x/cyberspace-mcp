@@ -37,6 +37,8 @@ export interface FakePolicy {
   requireAuthToPublish: boolean
   /** An event it already holds is answered OK false "duplicate:", as grain (relay.onosendai.tech) does; strfry says OK true. */
   duplicateOkFalse: boolean
+  /** The most events it sends for one REQ, whatever limit is asked, as many relays cap an answer. */
+  maxLimit: number
 }
 
 const DEFAULT_POLICY: FakePolicy = {
@@ -52,6 +54,7 @@ const DEFAULT_POLICY: FakePolicy = {
   protectWraps: false,
   requireAuthToPublish: false,
   duplicateOkFalse: false,
+  maxLimit: Infinity,
 }
 
 interface Connection {
@@ -182,7 +185,7 @@ export class FakeRelay {
   }
 
   private stored(conn: Connection, filters: Filter[]): NostrEvent[] {
-    const limit = filters.reduce((m, f) => (f.limit !== undefined ? Math.min(m, f.limit) : m), Infinity)
+    const limit = filters.reduce((m, f) => (f.limit !== undefined ? Math.min(m, f.limit) : m), this.policy.maxLimit)
     const out = this.all().filter((ev) => matchFilters(filters, ev) && this.mayRead(conn, ev))
     return Number.isFinite(limit) ? out.slice(0, limit) : out
   }
