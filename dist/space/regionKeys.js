@@ -19,6 +19,7 @@
 // any knowledge of items or sealed chests or how to use them"). An item's
 // secret is kept here, mode 600 like the agent's own key, and never reported
 // by any tool.
+import { coordToXyz, hexToCoord } from 'cyberspace-core';
 import { bytesToHex } from '../nostr/event.js';
 import { regionKeyAt } from '../hidden/crypto.js';
 import { lookOf } from '../hidden/itemModel.js';
@@ -61,6 +62,33 @@ export function keyItemOfHeld(held) {
  */
 export function sealerOfSeen(c) {
     return !c.inChest || c.vouches ? c.author : undefined;
+}
+/** The entries placed by reference that `left` still names, by the object's author and where it stands: one entry for each reference. */
+function stillKnown(entries, bag, left) {
+    const wanted = new Map();
+    for (const ref of left) {
+        const author = ref[0] === 'a' ? ref[1].split(':')[1] : '*';
+        let at = `${bag.base.x},${bag.base.y},${bag.base.z},*`;
+        if (ref[3])
+            try {
+                const p = coordToXyz(hexToCoord(ref[3]));
+                at = `${p.x},${p.y},${p.z},${p.plane}`;
+            }
+            catch {
+                continue;
+            }
+        wanted.set(`${author}@${at}`, (wanted.get(`${author}@${at}`) ?? 0) + 1);
+    }
+    const now = new Set(bag.entries.map((e) => e.eventId));
+    return entries.filter((e) => {
+        if (!e.byReference || now.has(e.eventId))
+            return false;
+        const at = `${e.at.x},${e.at.y},${e.at.z},${e.anyPlane ? '*' : e.plane}`;
+        const k = [`${e.author}@${at}`, `*@${at}`].find((x) => (wanted.get(x) ?? 0) > 0);
+        if (k)
+            wanted.set(k, wanted.get(k) - 1);
+        return k !== undefined;
+    });
 }
 /**
  * The entries of a noted bag that stand in `plane` (spec §7.6 Planes), and
@@ -324,18 +352,24 @@ export class KeyStore {
      * Note a bag as opened: kept per cube and author, so a second author's bag
      * in the same cube no longer replaces the first. A version older than the
      * one held is not noted (the same version read again, from the other
-     * plane, replaces it).
+     * plane, replaces it). `left`: the references the read left out
+     * (objectReads.ts). One an earlier read had opened stays listed as it was
+     * then, so a read that was cut never takes away what is known; the rest are
+     * counted in `leftOut`. Answers the bag as it is listed.
      */
-    noteBag(bag) {
-        const k = bagKey(bag.lookupId, bag.author);
+    noteBag(read, left = []) {
+        const k = bagKey(read.lookupId, read.author);
         const had = this.bags.get(k);
+        const kept = left.length && had ? stillKnown(had.entries, read, left) : [];
+        const bag = left.length ? { ...read, entries: [...read.entries, ...kept], ...(left.length > kept.length ? { leftOut: left.length - kept.length } : {}), ...(kept.length ? { earlier: kept.length } : {}) } : read;
         if (had && newerBag(had, bag))
-            return;
+            return bag;
         this.bags.delete(k);
         this.bags.set(k, bag);
         this.notedAt.set(k, ++this.notes);
         this.trim(this.bags);
         this.saveBags();
+        return bag;
     }
     /** An author's noted bag in a cube. */
     bag(lookupId, author) {

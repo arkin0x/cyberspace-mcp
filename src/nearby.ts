@@ -113,15 +113,48 @@ export function originIsCorner(s: Pick<ShardModel, 'extra'>): boolean {
 
 /** Where a shard hidden at `at` in `plane` stands, and what a walker meets there. */
 export function geometryOf(s: ShardModel, at: Position, plane: Plane): ShardGeometry {
-  const corner = originIsCorner(s)
+  let known = measured.get(s)
+  if (!known) measured.set(s, known = { points: outermost(s), words: { constrain: readConstrain(rawConstrain(s)), solid: blocks(s), walk: walkWords(s), parts: s.parts?.length ?? 0 } })
   const posed = s.up === true && plane === 0
-  const pose = posed ? poseAt(at, s.spin) : null
+  // Only a shard stood upright on the Earth turns with where it is; any other is the same box everywhere.
+  return posed ? measure(s, known, poseAt(at, s.spin)) : (known.flat ??= measure(s, known, null))
+}
+
+/** What is worked out once for a model, however many entries place it: the points its box can touch, its words, and its box as it stands unturned. */
+interface Measured { points: V3[]; words: Pick<ShardGeometry, 'constrain' | 'solid' | 'walk' | 'parts'>; flat?: ShardGeometry }
+const measured = new WeakMap<ShardModel, Measured>()
+
+/**
+ * The vertices that can be outermost in some direction, in the model's own
+ * units: of those in one line along an axis only the two ends can be, however
+ * the model is turned.
+ */
+function outermost(s: ShardModel): V3[] {
+  let points = s.vertices.map((v): V3 => {
+    const t = v.t ?? [0, 0, 0]
+    return [v.p[0] + t[0] / TICKS_PER_UNIT, v.p[1] + t[1] / TICKS_PER_UNIT, v.p[2] + t[2] / TICKS_PER_UNIT]
+  })
+  for (const k of [0, 1, 2]) {
+    const ends = new Map<string, [V3, V3]>()
+    for (const p of points) {
+      const line = `${p[(k + 1) % 3]},${p[(k + 2) % 3]}`
+      const e = ends.get(line)
+      if (!e) ends.set(line, [p, p])
+      else if (p[k] < e[0][k]) e[0] = p
+      else if (p[k] > e[1][k]) e[1] = p
+    }
+    points = [...ends.values()].flatMap(([a, b]) => (a === b ? [a] : [a, b]))
+  }
+  return points
+}
+
+function measure(s: ShardModel, known: Measured, pose: Pose | null): ShardGeometry {
+  const corner = originIsCorner(s)
+  const posed = pose !== null
   const scale = 2 ** s.unit
   const shift = corner ? 0 : 0.5
   let box: ShardGeometry['box'] = null
-  for (const v of s.vertices) {
-    const t = v.t ?? [0, 0, 0]
-    const units: V3 = [v.p[0] + t[0] / TICKS_PER_UNIT, v.p[1] + t[1] / TICKS_PER_UNIT, v.p[2] + t[2] / TICKS_PER_UNIT]
+  for (const units of known.points) {
     const p = pose ? applyPose(pose, units) : units
     const g: V3 = [shift + p[0] * scale, shift + p[1] * scale, shift + p[2] * scale]
     if (!box) box = { lo: [...g], hi: [...g] }
@@ -129,7 +162,7 @@ export function geometryOf(s: ShardModel, at: Position, plane: Plane): ShardGeom
   }
   return {
     box, corner, posed, ...(posed ? { spin: wrapSpin(s.spin) } : {}),
-    constrain: readConstrain(rawConstrain(s)), solid: blocks(s), walk: walkWords(s), parts: s.parts?.length ?? 0,
+    ...known.words,
   }
 }
 

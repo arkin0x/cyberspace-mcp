@@ -171,6 +171,26 @@ export const DUPLICATE = /^duplicate:/i
 /** What nostr-tools is told to wait for an EOSE: far longer than any deadline of ours. */
 const NOSTR_TOOLS_EOSE_MS = 10 * 60_000
 
+/**
+ * The longest message holding an event that is read from a relay, in
+ * characters: above the canonical relay's own limit on one event, 262,200
+ * bytes. Other relays set other limits, or none; a longer one is not parsed.
+ */
+export const MAX_EVENT_MESSAGE = 300_000
+
+/** Drop a message holding an event past MAX_EVENT_MESSAGE before the nostr library parses it. */
+function dropOversized(relay: AbstractRelay, log: (line: string) => void): void {
+  const r = relay as unknown as { _onmessage(ev: { data?: unknown }): void }
+  const handle = r._onmessage.bind(relay)
+  r._onmessage = (ev) => {
+    if (typeof ev.data === 'string' && ev.data.length > MAX_EVENT_MESSAGE && /^\s*\[\s*"EVENT"/.test(ev.data)) {
+      log(`${relay.url} sent an event of ${ev.data.length} characters, over the ${MAX_EVENT_MESSAGE} this server reads: ignored`)
+      return
+    }
+    handle(ev)
+  }
+}
+
 interface OpenSub {
   close(reason?: string): void
   eoseTimeoutHandle?: ReturnType<typeof setTimeout>
@@ -247,6 +267,7 @@ export class Relays {
         enableReconnect: false,
       })
       relay.onnotice = (msg) => this.log(`NOTICE from ${norm}: ${msg}`)
+      dropOversized(relay, this.log)
       relay.publishTimeout = this.maxWaitMs
       const mine = relay
       relay.onclose = () => {
