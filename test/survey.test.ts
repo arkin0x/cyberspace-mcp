@@ -197,7 +197,7 @@ describe('survey', () => {
     expect(left).toBeGreaterThan(0)
     expect(bag.holds.shard).toBeGreaterThan(0)
     expect(bag.holds.shard! + left).toBe(80)
-    expect(r.text).toContain(`${left} object(s) placed by reference in other authors' bags were left out`)
+    expect(r.text).toContain(`${left} object(s) placed by reference were left out`)
   }, 60_000)
 
   it('withholds a stranger\'s words when only the operator is listened to, and keeps boxes and counts', async () => {
@@ -249,16 +249,21 @@ describe('a quiet read against relays that do not play fair', () => {
   })
 
   it('prints nothing about a message it cannot process', async () => {
-    const { at } = await site()
+    // Its own reader alone: the agent's ordinary connection is not silent.
+    const network = new FakeNetwork()
+    network.add(CANONICAL)
+    const odd = network.add(MINE)
+    odd.policy.onReq = (sub) => ['not json', JSON.stringify(['EVENT', sub, null]), JSON.stringify(['EVENT', 'no such sub', { id: 'x' }]), JSON.stringify(['EOSE', sub])]
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const reader = new QuietReader({ urls: [CANONICAL, MINE], websocketImplementation: network.WebSocket, maxWaitMs: 2000, deadlineMs: 20_000 })
     try {
-      w.relays[1].policy.onReq = (sub) => ['not json', JSON.stringify(['EVENT', sub, null]), JSON.stringify(['EVENT', 'no such sub', { id: 'x' }]), JSON.stringify(['EOSE', sub])]
-      const lines = w.log.length
-      const r = await w.call('survey', { at })
-      expect(r.data.verdict).toBe('empty')
+      await reader.read(await surveyKeys(SITE, 12), 0, () => {})
+      expect(odd.received.some((m) => m[0] === 'REQ')).toBe(true)
       expect(warn).not.toHaveBeenCalled()
-      expect(w.log).toHaveLength(lines)
-    } finally { warn.mockRestore() }
+    } finally {
+      reader.close()
+      warn.mockRestore()
+    }
   })
 
   it('runs one survey at a time, and so many a minute', async () => {

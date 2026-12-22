@@ -147,7 +147,7 @@ export class Stranger {
             if (outcome.cuts || outcome.unasked || outcome.unopened)
                 this.doubts.add(`not every bag was read at step ${this.route.length}: there were too many, or the time ran out`);
             if (outcome.leftOut)
-                this.doubts.add(`at step ${this.route.length}, ${leftOutWords(outcome.leftOut)}`);
+                this.doubts.add(`at step ${this.route.length}, ${leftOutWords(outcome.leftOut, 'the stranger did not see them')}`);
             return outcome;
         }
         finally {
