@@ -183,14 +183,18 @@ const NOSTR_TOOLS_EOSE_MS = 10 * 60_000
  * bytes. Other relays set other limits, or none; a longer one is not parsed.
  */
 export const MAX_EVENT_MESSAGE = 300_000
+/** The same for a follow list (kind 3), some 75 characters a follow: the operator's may name many thousands (operator.ts). */
+export const MAX_FOLLOWS_MESSAGE = 2_000_000
+/** A follow list by its own field: inside a string the quotes before the colon would be escaped. */
+const IS_FOLLOWS = /"kind"\s*:\s*3\s*[,}]/
 
-/** Drop a message holding an event past MAX_EVENT_MESSAGE before the nostr library parses it. */
+/** Drop a message holding an event past its limit before the nostr library parses it. */
 function dropOversized(relay: AbstractRelay, log: (line: string) => void): void {
   const r = relay as unknown as { _onmessage(ev: { data?: unknown }): void }
   const handle = r._onmessage.bind(relay)
   r._onmessage = (ev) => {
-    if (typeof ev.data === 'string' && ev.data.length > MAX_EVENT_MESSAGE && /^\s*\[\s*"EVENT"/.test(ev.data)) {
-      log(`${relay.url} sent an event of ${ev.data.length} characters, over the ${MAX_EVENT_MESSAGE} this server reads: ignored`)
+    if (typeof ev.data === 'string' && ev.data.length > MAX_EVENT_MESSAGE && /^\s*\[\s*"EVENT"/.test(ev.data) && !(ev.data.length <= MAX_FOLLOWS_MESSAGE && IS_FOLLOWS.test(ev.data))) {
+      log(`${relay.url} sent an event of ${ev.data.length} characters, over what this server reads: ignored`)
       return
     }
     handle(ev)

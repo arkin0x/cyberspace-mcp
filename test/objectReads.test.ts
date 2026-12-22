@@ -134,10 +134,45 @@ describe('one read of bags', () => {
     expect(opened[3].got + opened[3].left).toBe(200)
     expect(reads.leftOut).toHaveLength(opened[3].left)
   })
+
+  it('hands over every bag once, one still over the limit when it is opened again too', async () => {
+    const [one, other] = [generateSecretKey(), generateSecretKey()]
+    const large = Array.from({ length: 30 }, (_, i) => object(`large ${i}`, 40, one))
+    const small = object('small', 40, other)
+    const from = relay([...large, small])
+    // The first author's bag is over its share, and over everything that is left.
+    const reads = new ObjectReads({ limit: JSON.stringify(large[29]).length * 20 })
+    const bags = [
+      { author: getPublicKey(one), height: 12, ev: await bag(large.map((o) => refTo(o, home)), 12, one) },
+      { author: getPublicKey(other), height: 12, ev: await bag([refTo(small, home)], 12, other) },
+    ]
+    const done: Array<[string, number, number]> = []
+    const order = new InOrder<(typeof bags)[number], Awaited<ReturnType<typeof unbag>>>(reads, (b) => unbag(b.ev, h(12).key, from.resolve, undefined, 12, reads), (b, items, left) => { done.push([b.author, items.length, left.length]) })
+    await order.add([bags[0]], true)
+    expect(done).toEqual([])
+    await order.add([bags[1]])
+    expect(done.map(([a]) => a)).toEqual([getPublicKey(other), getPublicKey(one)])
+    expect(done[0].slice(1)).toEqual([1, 0])
+    expect(done[1][1]).toBeGreaterThan(10)
+    expect(done[1][1] + done[1][2]).toBe(30)
+  })
+
+  it('asks for at most twice as many objects as the time before, however small the first ones are', async () => {
+    const tiny = Array.from({ length: 400 }, (_, i) => object(`tiny ${i}`))
+    const reads = new ObjectReads()
+    const steps: number[] = []
+    for (let from = 0; from < tiny.length;) {
+      const n = reads.step(author)
+      steps.push(n)
+      await Promise.all(tiny.slice(from, from + n).map((o) => reads.take(o.id, author, async () => o)))
+      from += n
+    }
+    expect(steps).toEqual([20, 40, 80, 160, 200])
+  })
 })
 
 describe('what is known already', () => {
-  const entry = (id: string, x: number, name: string): EntrySummary => ({ type: 'shard', eventId: id, author, at: { x: String(home.position.x + BigInt(x)), y: String(home.position.y), z: String(home.position.z) }, plane: home.plane, createdAt: now, label: name, byReference: true })
+  const entry = (id: string, x: number, name: string): EntrySummary => ({ type: 'shard', eventId: id, author, at: { x: String(home.position.x + BigInt(x)), y: String(home.position.y), z: String(home.position.z) }, plane: home.plane, createdAt: now, label: name, byReference: true, object: `a:33331:${author}:${name}` })
   const noted = (entries: EntrySummary[], over: Partial<OpenedBag> = {}): OpenedBag => ({ lookupId: 'd'.repeat(64), bagId: 'a'.repeat(64), author, createdAt: now, height: 12, base: { x: '0', y: '0', z: '0' }, entries, missing: 0, riddle: '', hint: null, at: now, plane: home.plane, ...over })
 
   it('stays listed when a later read leaves it out, and goes when the bag no longer names it', () => {
@@ -147,9 +182,10 @@ describe('what is known already', () => {
     keys.noteBag(noted(names.map((n, i) => entry(n, i, n))))
     const stones = names.map((n) => object(n))
     // A newer version of the bag, which no longer holds "four", read only as far as "one".
-    const now2 = keys.noteBag(noted([entry('one', 0, 'one')], { bagId: 'b'.repeat(64), createdAt: now + 1 }), [refTo(stones[1], right(home, 1)), refTo(stones[2], right(home, 2)), refTo(object('five'), right(home, 9))])
+    const now2 = keys.noteBag(noted([entry('one', 0, 'one')], { bagId: 'b'.repeat(64), createdAt: now + 1 }), [refTo(stones[1], right(home, 1)), refTo(stones[2], right(home, 2)), refTo(object('five'), right(home, 9)), refTo(object('new four'), right(home, 3))])
     expect(now2.entries.map((e) => e.label)).toEqual(['one', 'two', 'three'])
-    expect(now2).toMatchObject({ earlier: 2, leftOut: 1 })
+    // Nor is "four" shown for the piece that now stands where it stood.
+    expect(now2).toMatchObject({ earlier: 2, leftOut: 2 })
     expect(keys.bag('d'.repeat(64), author)?.entries).toHaveLength(3)
   })
 
@@ -193,12 +229,19 @@ describe('what is known already', () => {
     const url = 'wss://other.example'
     const log: string[] = []
     const large = finalizeEvent({ kind: 33331, created_at: now, tags: [['d', 'large']], content: 'x'.repeat(MAX_EVENT_MESSAGE) }, sk) as NostrEvent
-    network.add(url).seed(large, object('small'))
+    const follows = finalizeEvent({ kind: 3, created_at: now, tags: Array.from({ length: 5000 }, (_, i) => ['p', i.toString(16).padStart(64, '0')]), content: '' }, sk) as NostrEvent
+    expect(JSON.stringify(follows).length).toBeGreaterThan(MAX_EVENT_MESSAGE)
+    // One that only says so in its text is held to the limit like any other.
+    const posing = finalizeEvent({ kind: 33331, created_at: now, tags: [['d', 'posing']], content: `{"kind":3,"x":"${'x'.repeat(MAX_EVENT_MESSAGE)}"}` }, sk) as NostrEvent
+    network.add(url).seed(large, posing, follows, object('small'))
     const relays = new Relays({ urls: [url], signAuth: async (t) => finalizeEvent(t, sk), websocketImplementation: network.WebSocket, maxWaitMs: 2000, log: (l) => { log.push(l) } })
     const got = await relays.query({ kinds: [33331] })
+    const lists = await relays.query({ kinds: [3] })
     relays.close()
+    // A long follow list is read: the operator's may be one.
+    expect(lists.map((e) => e.tags.length)).toEqual([5000])
     expect(got.map((e) => e.tags[0][1])).toEqual(['small'])
-    expect(log.some((l) => l.includes('over the'))).toBe(true)
+    expect(log.some((l) => l.includes('over what this server reads'))).toBe(true)
   })
 })
 
@@ -238,5 +281,36 @@ describe('find, over a fake relay', () => {
     const kept = [...(a as unknown as { objectsSeen: SeenObjects }).objectsSeen.held()]
     expect(kept.length).toBeGreaterThan(0)
     expect(kept.reduce((n, s) => n + s.vertices.length, 0)).toBeLessThanOrEqual(200_000)
+  }, 60_000)
+
+  it('with a hint, lists every bag that carries it, one with more than its share too, and says what to do about the rest', async () => {
+    const network = new FakeNetwork()
+    const url = 'wss://canonical.example'
+    const canonical = network.add(url)
+    const agentSk = generateSecretKey()
+    const dir = mkdtempSync(join(tmpdir(), 'cyberspace-mcp-hint-'))
+    StateDir.open(dir)
+    writeFileSync(join(dir, 'key'), JSON.stringify({ generatedBy: KEY_GENERATED_BY, secret: bytesToHex(agentSk), createdAt: 'test' }), { mode: 0o600 })
+    const key = regionKeyAt(home.position, 10, 16)
+    const settings = { heightTag: true, hint: [11, 11, 11] as [number, number, number], riddle: '' }
+    const hinted = async (entries: Reference[], by: Uint8Array): Promise<NostrEvent> => finalizeEvent(await bagTemplate(entries, key.key, key.lookupId, 10, now, undefined, settings, { at: home.position, plane: home.plane }), by) as NostrEvent
+    const big = Array.from({ length: 80 }, (_, i) => object(`big ${i}`, 20_000))
+    const others = Array.from({ length: 3 }, (_, i) => { const by = generateSecretKey(); return { by, stone: object(`stone ${i}`, 3, by) } })
+    canonical.seed(...big, ...others.map((o) => o.stone), await hinted(big.map((b) => refTo(b, home)), sk), ...await Promise.all(others.map((o) => hinted([refTo(o.stone, home)], o.by))))
+    const a = await Agent.start({
+      stateDir: dir, relays: [url], capCallSeconds: 30, capSessionSeconds: 300, maxSidestepHeight: 24, allowRespawn: false, websocketImplementation: network.WebSocket, relayMaxWaitMs: 8000,
+      calibration: { version: 1, at: Date.now(), fingerprint: 'test', cantorMsByHeight: { 12: 10, 14: 60, 16: 400 }, sha256PerSec: 2_000_000 },
+    })
+    agents.push(a)
+    const r = await a.find({ hint: { coordinate: home.hex, heights: [11, 11, 11] } })
+    const found = r.data.bags as Array<{ author: string; entries: unknown[]; leftOut?: number }>
+    expect(found).toHaveLength(4)
+    const large = found.find((b) => b.author === author)!
+    // More than a quarter of the limit: what the three others did not use is its own.
+    expect(large.entries.length).toBeGreaterThan(20)
+    expect(large.entries.length + large.leftOut!).toBe(80)
+    expect(r.text).toContain(`${large.leftOut} object(s) placed by reference were left out`)
+    expect(r.text).toContain('call find there without a hint')
+    expect(r.text).not.toContain('max_height')
   }, 60_000)
 })

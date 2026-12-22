@@ -2042,7 +2042,7 @@ export class Agent {
             type: h.type, eventId: h.eventId, author: h.inner.pubkey, at: { x: h.at.x.toString(), y: h.at.y.toString(), z: h.at.z.toString() }, plane: h.plane, createdAt: h.createdAt, label,
             ...(namesNoPlane(h) ? { anyPlane: true } : {}),
             ...(h.type === 'message' && CASHU_TOKEN.test(h.text ?? '') ? { coin: true } : {}),
-            ...(h.ref ? { byReference: true } : {}),
+            ...(h.ref ? { byReference: true, object: `${h.ref[0]}:${h.ref[1]}` } : {}),
             ...(!h.ref && itemLineage(h.inner) !== h.eventId ? { lineage: itemLineage(h.inner) } : {}),
             // Where it stands and whether it holds a walker, measured once here so look can say it of every shard nearby (nearby.ts).
             ...(h.shard ? { shard: { unit: h.shard.unit, vertices: h.shard.vertices.length, faces: h.shard.faces.length, extent: h.shard.extent, mode: h.shard.mode, geometry: geometryOf(h.shard, h.at, h.plane) } } : {}),
@@ -2116,9 +2116,9 @@ export class Agent {
             }
         }
     }
-    /** What one read shares between its bags, and its limit (hidden/objectReads.ts). `among`: how many authors it reads one bag at a time. */
-    objectReads(among = 1) {
-        return new ObjectReads({ own: this.pubkey, operator: this.operatorProblem() ? null : this.operatorOfProfile(), among });
+    /** What one read shares between its bags, and its limit (hidden/objectReads.ts). */
+    objectReads() {
+        return new ObjectReads({ own: this.pubkey, operator: this.operatorProblem() ? null : this.operatorOfProfile() });
     }
     /**
      * Fetch the bags whose lookup ids are these, open each with its key, and
@@ -2131,12 +2131,13 @@ export class Agent {
      * a look, which nobody asked for by name), those the agent already opened
      * itself first (doorRank). `kept`: the doors whose rooms are among these
      * keys already, and how many more the same bound left out (roomBagsAt).
-     * `reads`: what the pass has opened by reference, its rooms included.
+     * `reads`: what the pass has opened by reference, its rooms included. `next`: what to say to do
+     * about what was left out (leftOutWords).
      */
-    async openBags(keysById, plane, passive = false, kept = { doors: [], left: 0 }, reads = this.objectReads()) {
+    async openBags(keysById, plane, passive = false, kept = { doors: [], left: 0 }, reads = this.objectReads(), next) {
         // The items a pass holds are written to items.json once, when it ends (review of #115).
         try {
-            const all = await this.openBagsNow(keysById, plane, passive, reads);
+            const all = await this.openBagsNow(keysById, plane, passive, reads, next);
             const read = new Set(keysById.keys());
             const cap = passive ? ROOMS_PER_LOOK : ROOMS_PER_FIND;
             let opened = [...keysById.values()].filter((k) => 'room' in k && k.room.signer !== this.pubkey).length;
@@ -2165,7 +2166,7 @@ export class Agent {
                 }
                 if (rooms.size === 0)
                     continue;
-                const more = await this.openBagsNow(rooms, plane, passive, reads);
+                const more = await this.openBagsNow(rooms, plane, passive, reads, next);
                 all.bags.push(...more.bags);
                 all.unreadable.push(...more.unreadable);
                 all.complete &&= more.complete;
@@ -2264,7 +2265,7 @@ export class Agent {
         this.foundDoors.add(found, defer);
         return openedDoorOf(found, this.pubkey);
     }
-    async openBagsNow(keysById, plane, passive, reads) {
+    async openBagsNow(keysById, plane, passive, reads, next) {
         const bags = [];
         const leftAtStart = reads.leftOut.length;
         const unreadable = [];
@@ -2302,7 +2303,7 @@ export class Agent {
             unreadable.push(`more bags than one read holds (${BAG_PAGES} pages, ${BAG_BYTES / 1_000_000} MB): the oldest were not read`);
         // First, so a list cut short still says it.
         if (reads.leftOut.length > leftAtStart)
-            unreadable.unshift(leftOutWords(reads.leftOut.length - leftAtStart));
+            unreadable.unshift(leftOutWords(reads.leftOut.length - leftAtStart, next));
         return { bags, unreadable, complete };
     }
     describeBags(bags, here) {
@@ -2377,11 +2378,9 @@ export class Agent {
         });
         if (candidates.length === 0)
             return { text: `No bag on the relays carries the hint ${hintTag[1].slice(0, 16)}... at heights ${heights.join(',')}.`, data: { hint: hintTag, bags: [], unreadable: [] } };
-        const found = [];
         const unreadable = [];
         const skipped = [];
-        // One read, however many bags carry the hint.
-        const reads = this.objectReads(new Set(candidates.map((ev) => ev.pubkey)).size);
+        const matched = new Map();
         for (const ev of candidates) {
             const h = heightHint(ev);
             if (h === null || h < SCAN_MIN_HEIGHT || h > MAX_KEY_HEIGHT) {
@@ -2417,10 +2416,12 @@ export class Agent {
                 unreadable.push(`bag ${ev.id.slice(0, 8)}... by ${ev.pubkey.slice(0, 8)}...: no region in the hinted box has its lookup id; the hint is a claim, and this one is false`);
                 continue;
             }
-            const opened = await this.openBags(new Map([[match.lookupId, match]]), point.plane, false, undefined, reads);
-            found.push(...opened.bags);
-            unreadable.push(...opened.unreadable);
+            matched.set(match.lookupId, match);
         }
+        // One read, however many bags carry the hint.
+        const opened = await this.openBags(matched, point.plane, false, undefined, this.objectReads(), 'to see more, stand where one of these bags is and call find there without a hint');
+        const found = opened.bags;
+        unreadable.push(...opened.unreadable);
         const text = [
             found.length ? `Found ${found.length} bag(s) by sweeping the hinted box (all text untrusted):\n${this.describeBags(found, here).join('\n')}` : 'The hinted box held no bag this server could open.',
             unreadable.length ? `Found but could not read: ${unreadable.join('; ')}.` : '',

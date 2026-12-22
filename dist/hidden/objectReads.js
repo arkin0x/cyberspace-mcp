@@ -32,8 +32,8 @@ export class ObjectReads {
     own;
     operator;
     limit;
-    among;
-    shares;
+    shares = 1;
+    asked = 0;
     seen = 0;
     seenBytes = 0;
     /** The references left out because the read had taken in all it may. */
@@ -42,9 +42,6 @@ export class ObjectReads {
         this.own = options.own;
         this.operator = options.operator ?? null;
         this.limit = options.limit ?? READ_OBJECT_BYTES;
-        this.among = options.among ?? 1;
-        this.shares = 1;
-        this.share(1);
     }
     /** The order an author's bags are read in: the agent's own, its operator's, anyone else's. */
     rank(author) {
@@ -52,7 +49,7 @@ export class ObjectReads {
     }
     /** Divide the others' allowance between so many authors, or give all of it to whoever still has something to read (1). */
     share(authors) {
-        this.shares = Math.max(1, Math.min(AUTHOR_SHARES, Math.max(this.among, authors)));
+        this.shares = Math.max(1, Math.min(AUTHOR_SHARES, authors));
     }
     /** How many bytes a bag by this author may still take in: 0 once something did not fit. */
     room(author) {
@@ -77,11 +74,10 @@ export class ObjectReads {
     get(name) {
         return this.events.get(name) ?? null;
     }
-    /** How many objects to ask for next, for a bag by this author: few until their size is known, then what should fit. */
+    /** How many objects to ask for next, for a bag by this author: few until their size is known, then what should fit, at most twice as many as the last time. */
     step(author) {
-        if (this.seen === 0)
-            return FIRST_ASKED;
-        return Math.max(1, Math.min(MOST_ASKED, Math.ceil(this.room(author) / (this.seenBytes / this.seen))));
+        this.asked = this.seen === 0 ? FIRST_ASKED : Math.max(1, Math.min(MOST_ASKED, this.asked * 2, Math.ceil(this.room(author) / (this.seenBytes / this.seen))));
+        return this.asked;
     }
     /** Whether this object is the agent's own writing in its own bag, by its address. */
     isFree(author, ref) {
@@ -139,7 +135,7 @@ export class ObjectReads {
  * have bags here, each is held to a share of the limit; a bag that reached
  * its author's share with room left overall is opened again at the end, with
  * whatever nobody else used. `open` reads one bag, taking its references
- * through `reads`; `done` is handed the result, once a bag.
+ * through `reads`; `done` is handed the result, once for every bag.
  */
 export class InOrder {
     reads;
@@ -161,12 +157,13 @@ export class InOrder {
             return;
         this.reads.share(1);
         for (const bag of this.later.splice(0))
-            await this.one(bag);
+            await this.one(bag, true);
     }
-    async one(bag) {
+    /** `last`: not opened again, so what it came to now is what it is. */
+    async one(bag, last = false) {
         const before = this.reads.leftOut.length;
         const result = await this.open(bag);
-        if (this.reads.leftOut.length > before && this.reads.waits(bag.author)) {
+        if (!last && this.reads.leftOut.length > before && this.reads.waits(bag.author)) {
             this.reads.leftOut.length = before;
             this.later.push(bag);
             return;
