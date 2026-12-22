@@ -2,7 +2,7 @@
 // machine and not a tool for an agent, so the place never enters a chat. What
 // it prints can be passed on: pieces by number, heights, counts and sizes.
 // Anything more is written beside the plan.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { finalizeEvent, getPublicKey } from 'nostr-tools/pure';
 import { npubEncode } from 'nostr-tools/nip19';
@@ -23,16 +23,18 @@ export const PREPARED_USAGE = `Usage: cyberspace-mcp prepared <command>, a whole
          Dry run. Sends nothing, needs no key. Prints every bag and the plan's fingerprint.
   place  <plan> --state <dir> --as <npub> --confirm <fingerprint> [--allow <types>] [--beside <code>]
          Places the plan, or changes what is placed to match it. Run it again after a break.
-  status <plan> --state <dir>
-         What is placed, read back from the relays.
-  down   <plan> --state <dir> [--as <npub> --confirm <code>]
+  status <plan or its id> --state <dir>
+         What is placed, read back from the relays it went to.
+  down   <plan or its id> --state <dir> [--as <npub> --confirm <code>]
          Without --confirm, says what stands and its code. With it, takes it all down.
+         Only the plan's id is needed: the key's folder has the rest.
   seal-sound <file> --type <audio/...>
          Seals a sound on this machine, beside the file. Uploading it is yours to do.
 
 --state names a folder that already holds a key; none is ever made here.
+--edited <code>: go on though something else with this key changed the place (place and down print it).
 --allow wells,auroras,cards: off until the owner says so. --kits-dir <dir>: where kit pieces are.`;
-const VALUED = new Set(['--state', '--as', '--confirm', '--allow', '--beside', '--kits-dir', '--type']);
+const VALUED = new Set(['--state', '--as', '--confirm', '--allow', '--beside', '--edited', '--kits-dir', '--type']);
 function parse(argv) {
     const words = [];
     const flags = new Map();
@@ -73,6 +75,22 @@ function keyFolder(given) {
 function placedIn(state, planId) {
     return new Journal(StateDir.open(state), planId, '').placed;
 }
+/** The place's id: from its plan, which may be out of date or lack its files, or given in the plan's stead. */
+function idOf(file, given) {
+    if (!existsSync(file)) {
+        if (/^[\w.-]{8,64}$/.test(given))
+            return given;
+        throw new Refusal('There is no plan file there. The id the plan has does as well.');
+    }
+    let id;
+    try {
+        id = JSON.parse(readFileSync(file, 'utf8'))?.id;
+    }
+    catch { /* said below */ }
+    if (typeof id !== 'string')
+        throw new Refusal('No id can be read from that plan. Give the id itself in its stead, or a plan.json kept from before.');
+    return id;
+}
 /** Words that may name the place, kept beside the plan. Returns where, to be said. */
 function beside(file, name, text) {
     const folder = `${file}.check`;
@@ -97,6 +115,10 @@ export async function prepared(argv, io) {
         if (verb === 'seal-sound')
             return await seal(file, flags.get('--type'), io);
         const state = verb === 'check' && !flags.has('--state') ? null : keyFolder(flags.get('--state'));
+        if (existsSync(file) && statSync(file).mode & 0o077)
+            io.print('NOTE: others on this machine may be able to read the plan. chmod 600 keeps it to you.');
+        if (verb === 'status' || verb === 'down')
+            return await standing(verb, file, idOf(file, given), state, flags, io);
         const kitsDir = flags.get('--kits-dir');
         const kits = new KitLibrary(kitsDirCandidates(state ?? dirname(file), kitsDir ? expandHome(kitsDir) : undefined));
         const allowed = allowedOf(flags.get('--allow'));
@@ -106,51 +128,16 @@ export async function prepared(argv, io) {
             r.lines.forEach((l) => io.print(l));
             return r.good ? 0 : 1;
         }
-        const dir = StateDir.open(state);
-        const held = await dir.lock({ log: () => { } });
-        try {
-            const sk = dir.loadOrCreateKey();
-            const pubkey = getPublicKey(sk);
-            const relays = new Relays({ urls: plan.relays, signAuth: async (t) => finalizeEvent(t, sk), websocketImplementation: io.websocketImplementation ?? GuardedWebSocket, log: () => { }, silent: true, beforePublish: () => held.assert('publish') });
-            try {
-                const place = new PreparedPlace({ signer: { sk, pubkey }, dir, relays, websocketImplementation: io.websocketImplementation, fetch: io.fetch ?? fetch, say: io.print, perSecond: io.perSecond, now: io.now });
-                const signing = () => {
-                    const as = flags.get('--as');
-                    if (as !== npubEncode(pubkey))
-                        throw new Refusal(`Nothing was sent: ${as ? '--as is not the key in this folder' : 'say who signs with --as'}. It holds ${npubEncode(pubkey)}.`);
-                };
-                if (verb === 'status') {
-                    place.standing(plan.id).lines.forEach((l) => io.print(l));
-                    io.print(await place.check(plan, place.journal(plan.id)));
-                }
-                else if (verb === 'place') {
-                    signing();
-                    const confirm = flags.get('--confirm');
-                    if (confirm !== fingerprintOf(plan, allowed))
-                        throw new Refusal(`Nothing was sent: ${confirm ? 'the plan, its files, its relays or what is allowed changed since that fingerprint' : 'place needs --confirm with the fingerprint that check prints'}. Run check, look, and confirm what it prints.`);
-                    io.print(await place.place(plan, file, allowed, { beside: flags.get('--beside') }));
-                }
-                else {
-                    const { lines, code, pieces } = place.standing(plan.id);
-                    if (!flags.has('--confirm')) {
-                        lines.forEach((l) => io.print(l));
-                        if (pieces)
-                            io.print(`To take it all down: --as ${npubEncode(pubkey)} --confirm ${code}. What is there is kept beside the plan first.`);
-                    }
-                    else {
-                        signing();
-                        io.print(await place.down(plan.id, file, flags.get('--confirm')));
-                    }
-                }
-                return 0;
-            }
-            finally {
-                relays.close();
-            }
-        }
-        finally {
-            held.release();
-        }
+        return await withKey(state, async ({ dir, sk, pubkey, connect }) => {
+            signing(flags, pubkey);
+            const confirm = flags.get('--confirm');
+            if (confirm !== fingerprintOf(plan, allowed))
+                throw new Refusal(`Nothing was sent: ${confirm ? 'the plan, its files, its relays or what is allowed changed since that fingerprint' : 'place needs --confirm with the fingerprint that check prints'}. Run check, look, and confirm what it prints.`);
+            const place = new PreparedPlace(hostOf(file, io, { dir, sk, pubkey }, connect(plan.relays)));
+            const r = await place.place(plan, file, allowed, { beside: flags.get('--beside'), edited: flags.get('--edited') });
+            io.print(r.text);
+            return r.good ? 0 : 1;
+        }, io);
     }
     catch (err) {
         if (err instanceof PlanError) {
@@ -165,10 +152,74 @@ export async function prepared(argv, io) {
             return 1;
         }
         // Any other error's own words may name the place.
-        const kept = file ? beside(file, 'error.txt', err instanceof Error ? err.stack ?? err.message : String(err)) : null;
+        const kept = file && existsSync(file) ? beside(file, 'error.txt', err instanceof Error ? err.stack ?? err.message : String(err)) : null;
         io.print(`It stopped on something unexpected${kept ? `, written in ${kept}, beside the plan` : ''}. If it was sending, run the same command again: it goes on where it stopped.`);
         return 1;
     }
+}
+/** Run `fn` with the folder locked and its key open; the relays it connects to are closed after. */
+async function withKey(state, fn, io) {
+    const dir = StateDir.open(state);
+    const held = await dir.lock({ log: () => { } });
+    let relays;
+    try {
+        const sk = dir.loadOrCreateKey();
+        const connect = (urls) => {
+            relays = new Relays({
+                urls: [...urls],
+                signAuth: async (t) => finalizeEvent(t, sk),
+                websocketImplementation: io.websocketImplementation ?? GuardedWebSocket, log: () => { }, silent: true, beforePublish: () => held.assert('publish'),
+            });
+            return relays;
+        };
+        return await fn({ dir, sk, pubkey: getPublicKey(sk), connect });
+    }
+    finally {
+        relays?.close();
+        held.release();
+    }
+}
+function hostOf(file, io, { dir, sk, pubkey }, relays) {
+    return { signer: { sk, pubkey }, dir, relays, websocketImplementation: io.websocketImplementation, fetch: io.fetch ?? fetch, say: io.print, aside: (name, text) => beside(file, name, text), perSecond: io.perSecond, now: io.now };
+}
+function signing(flags, pubkey) {
+    const as = flags.get('--as');
+    if (as !== npubEncode(pubkey))
+        throw new Refusal(`Nothing was sent: ${as ? '--as is not the key in this folder' : 'say who signs with --as'}. It holds ${npubEncode(pubkey)}.`);
+}
+/** status and down: from what the key's folder has of the place, on the relays it went to, whatever the plan says now. */
+async function standing(verb, file, id, state, flags, io) {
+    return withKey(state, async ({ dir, sk, pubkey, connect }) => {
+        const journal = new Journal(dir, id, pubkey);
+        if (!journal.known)
+            throw new Refusal('This key\'s folder has no record of that place: it was never placed from here, or with another folder.');
+        // Given by its id: what is kept goes beside the plan it was first placed from.
+        if (!existsSync(file) && journal.savedIn)
+            file = journal.savedIn.replace(/\.saved$/, '');
+        const place = new PreparedPlace(hostOf(file, io, { dir, sk, pubkey }, connect(journal.relays)));
+        if (verb === 'down' && flags.has('--confirm')) {
+            signing(flags, pubkey);
+            const r = await place.down(id, file, flags.get('--confirm'), { edited: flags.get('--edited') });
+            io.print(r.text);
+            return r.good ? 0 : 1;
+        }
+        if (verb === 'down') {
+            const { lines, code, pieces } = place.standing(id);
+            lines.forEach((l) => io.print(l));
+            if (pieces)
+                io.print(`To take it all down: --as ${npubEncode(pubkey)} --confirm ${code}. What is there is kept beside the plan first.`);
+            return 0;
+        }
+        let plan = null;
+        // Only to say which pieces differ: a plan that cannot be used any more is no reason not to look.
+        try {
+            plan = existsSync(file) ? readPlan(file, new KitLibrary(kitsDirCandidates(state, flags.has('--kits-dir') ? expandHome(flags.get('--kits-dir')) : undefined))) : null;
+        }
+        catch { /* told without it */ }
+        const r = await place.status(id, plan);
+        io.print(r.text);
+        return r.good ? 0 : 1;
+    }, io);
 }
 async function seal(file, mime, io) {
     if (!mime || !/^audio\/[\w.+-]+$/.test(mime))

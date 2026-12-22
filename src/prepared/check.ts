@@ -22,7 +22,7 @@ import { objectHandle } from '../render.js'
 import { SCENE_SHOTS_MAX, scene, type SceneShotInput } from '../scene/tool.js'
 import { parseCoordinate, sameCube } from '../space/coords.js'
 import { Refusal } from '../tool.js'
-import { buildBag, inOrder, targetsOf, untouched, type BuiltBag, type PlacedPiece } from './bags.js'
+import { NO_BAG, buildBag, inOrder, targetsOf, untouched, type BuiltBag, type PlacedPiece } from './bags.js'
 import { readAurora, readWell, readsAsCard } from './gameItems.js'
 import { PER_SECOND, notAllowed, readBack } from './place.js'
 import { PIECE_WORDS, countWords, fingerprintOf, placeIn, type Piece, type PieceType, type Plan } from './plan.js'
@@ -46,7 +46,7 @@ async function build(plan: Plan): Promise<{ bags: BuiltBag[]; pubkey: string }> 
   const signer = { sk, pubkey: getPublicKey(sk) }
   const bags: BuiltBag[] = []
   for (const t of targetsOf(plan, new Map()).values()) {
-    bags.push(await buildBag(t, { event: null, entries: [] }, { signer, plane: plan.anchor.plane, now: nowSeconds(), relayHint: plan.relays[0], floor: 0, elsewhere: () => undefined }))
+    bags.push(await buildBag(t, NO_BAG, { signer, plane: plan.anchor.plane, now: nowSeconds(), relayHint: plan.relays[0], elsewhere: () => undefined }))
   }
   return { bags: inOrder(bags, false), pubkey: signer.pubkey }
 }
@@ -80,7 +80,7 @@ export async function checkPlan(plan: Plan, planFile: string, allowed: ReadonlyS
   // Read back by the rules a reader holds each kind to.
   const all = reader()
   let back
-  try { back = await readBack(all, targetsOf(plan, new Map()).values(), plan, pubkey) } finally { all.close() }
+  try { back = await readBack(all, targetsOf(plan, new Map()).values(), plan.anchor.plane, pubkey) } finally { all.close() }
   const placedNow = new Map(bags.flatMap((b) => [...b.places]))
   const opens = (p: Piece): boolean => {
     const at = placedNow.get(p.id)
@@ -150,7 +150,7 @@ export async function checkPlan(plan: Plan, planFile: string, allowed: ReadonlyS
   if (placed) {
     const plane = plan.anchor.plane
     const targets = [...targetsOf(plan, placed).values()]
-    const changed = targets.filter((t) => !untouched(t, { event: null, entries: [...t.was.values()].map((p) => p.entry) }, plane))
+    const changed = targets.filter((t) => !untouched(t, { ...NO_BAG, entries: [...t.was.values()].map((p) => p.entry) }, plane))
     lines.push(placed.size === 0 ? 'Nothing of this plan is placed with this key yet.' : `Against what this key placed: ${changed.length} of ${targets.length} bag(s) would be written, the others left alone.`)
   }
   const sounds = plan.pieces.filter((p) => p.body.type === 'sound').length
@@ -158,6 +158,7 @@ export async function checkPlan(plan: Plan, planFile: string, allowed: ReadonlyS
   const held = notAllowed(plan, allowed)
   if (held.length) lines.push(`Placing it will be refused for now: ${held.map((t) => PIECE_WORDS[t][1]).join(', ')} wait for the owner's word (--allow ${held.map((t) => `${t}s`).join(',')}).`)
   const fingerprint = fingerprintOf(plan, allowed)
-  lines.push(`Fingerprint: ${fingerprint}${allowed.size ? ` (with ${[...allowed].map((t) => PIECE_WORDS[t][1]).join(', ')} allowed)` : ''}`)
+  if (!good) lines.push('No fingerprint, because of the PROBLEM above. Change the plan and check again.')
+  else lines.push(`Fingerprint: ${fingerprint}${allowed.size ? ` (with ${[...allowed].map((t) => PIECE_WORDS[t][1]).join(', ')} allowed)` : ''}`)
   return { lines, good, fingerprint, events }
 }

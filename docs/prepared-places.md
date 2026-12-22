@@ -17,27 +17,43 @@ cyberspace-mcp prepared down   place.json --state <folder>
 
 - each bag in the order it would go out: its height, its pieces, its size;
 - pieces that do not read back or that nobody on the walk finds, and shards the app would cut at their cube's walls;
-- the plan's fingerprint.
+- the plan's fingerprint, unless a PROBLEM stands in the way.
 
 The pictures and the full words are in `place.json.check/`. With `--state` it also says how many bags would change against what that key has placed.
 
+A piece in a bag wider than h12 is such a problem: a player's scan reads no wider, so nobody would find it.
+
 **place** needs three things said: the folder that holds the key (`--state`), whose key that is (`--as`), and the fingerprint (`--confirm`). It never makes a key. A change to the plan, to a file it names, to its relays or to what is allowed changes the fingerprint, so what goes out is what was checked. Before anything is sent it:
 
-- looks at the rooms the plan enters for the first time. If somebody else has things there it stops and lists them by kind and number. `--beside <code>`, which it prints, goes on beside them; the code covers what is there now, so anything new stops it again;
+- looks at the rooms the plan enters for the first time, and the wider cubes around its pieces, to h16. If somebody else has things there it stops and lists them by kind and number. `--beside <code>`, which it prints, goes on beside them; the code covers what is there now, so anything new stops it again;
 - fetches each sound's file and opens it;
-- reads the key's own bags there, and carries every entry that is not the plan's forward;
+- reads the key's own bags there from every relay, and carries every entry that is not the plan's forward;
 - saves the exact events it will write over, beside the plan;
 - signs every event and keeps it in the key's folder.
 
-Then the events go out one at a time, each taken by the first relay before the next: the large shards' objects, which nobody can find without their bag; the bags, from the smallest cube to the widest; and the card's bag last.
+Then the events go out one at a time, each taken by the first relay itself before the next: the large shards' objects, which nobody can find without their bag; the bags, from the smallest cube to the widest; and the card's bag last.
 
-If it stops part way, run the same command again. It goes on with the same signed events, so nothing is placed twice.
+If it stops part way, run the same command again. It goes on with the same signed events, so nothing is placed twice. A piece that was moving between two bags is known to be in both until the old one is written without it.
+
+At the end every relay is asked for every bag. One that lacks a bag, or has an old version, is sent it once more, and named if that does not help. The command then fails, as it does when a piece does not read back.
 
 **To change the place**, edit the plan and run check and place again. Pieces are told apart by their `id`, and only bags whose pieces changed are written. A piece that moves keeps its name for comments, except a large shard that moves to another cube.
 
-**down** says what stands and prints a code. With `--as` and `--confirm <code>` it takes everything down: the card first, then from the widest bag in. Wells and Auroras are marked picked up and stay in their bag, as DECK-0010 asks, so an old copy cannot bring them back.
+**down** says what stands and prints a code. With `--as` and `--confirm <code>` it takes everything down: the card first, then from the widest bag in. It goes to the relays the place was sent to, whatever the plan names now, and says "taken down" only when none of them serves an old bag any more. It needs only the plan's `id`: a plan that has changed or lost its files will do, and so will the id itself in its stead. Wells and Auroras are marked picked up and stay in their bag, as DECK-0010 asks, so an old copy cannot bring them back.
 
 **To put a place back**: every change and every `down` first saves what was there in `place.json.saved/<time>/`. `events.json` holds the exact events. `plan.json` is the plan they came from, whole, needing no other file: check it and place it.
+
+## When it stops
+
+When something is unsure it stops, sends nothing more, and says why. It never takes a thing for gone because an answer did not name it.
+
+- **A relay does not answer.** Every relay the place is on has to, before a bag is written. A second relay that is gone for good therefore keeps the place as it is until it is back.
+- **The relays say a bag is not there, or give an older version** than the last one this key is known to have sent, by this command or by the server's own tools. Only the key's own request to delete it, held by a relay, counts as gone.
+- **Something else with the same key changed the place**, such as the app. It counts what was changed in its bag and what left it. `--edited <code>`, which it prints, goes on: what was changed is written over or taken down, and what left its bag is let go. If that was moved to another cube, it still stands there. When an old copy of a bag is written back while a run goes on, it says so, and the same command again puts it right.
+- **The plan names other relays** than the place is on. Take it down first, then place it anew. A place that had wells or Auroras stays on its relays: their rooms' bags are never deleted.
+- **The record in the key's folder is damaged.** Put the `prepared` folder back from a backup.
+
+A relay's own words go into `place.json.check/relay.txt`, not onto the screen.
 
 ## The plan
 
@@ -78,12 +94,12 @@ ONOSENDAI has a player mine the cores of a well, win an Aurora and find a card, 
 
 ## What it keeps quiet, and what it can't
 
-A bag says nothing in public of its height, its place or what is in it, and carries `no-broadcast`, which asks Cyberspace TV not to show it. Nobody moves, and no hop, hint, riddle or cairn is written. A relay still sees which key wrote how many bags and when, the address they came from, and the hashes that stand for the cubes. Someone who already suspects a place can check it against those. Use a key of its own.
+A bag it makes says nothing in public of its height, its place or what is in it, and carries `no-broadcast`, which asks Cyberspace TV not to show it. Nobody moves, and no hop, hint, riddle or cairn is written. A relay still sees which key wrote how many bags and when, the address they came from, and the hashes that stand for the cubes. Someone who already suspects a place can check it against those. Use a key of its own.
 
 ## What it does not do
 
 - Doors, chests, items and messages: place them with the server's tools.
 - Check a card's sheet beyond its signature, size and tags: open the card in the app.
 - Judge wells, Auroras and cards in the playtest or draw them in the pictures.
-- Notice every small thing of someone else's. It looks in every cube down to h9 of the rooms the plan enters, and in the smaller cubes its own pieces stand in, 4,096 cubes at most.
-- Wait for relays other than the first: each is sent every event once.
+- Notice every small thing of someone else's. It looks in every cube down to h9 of the rooms the plan enters, in the h13 to h16 cubes around its pieces, and in the smaller cubes they stand in, 4,096 of those at most.
+- Check a second relay for the objects of large shards: only for the bags.

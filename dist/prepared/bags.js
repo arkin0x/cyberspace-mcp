@@ -22,9 +22,13 @@ const SILENT = { heightTag: false, hint: null, riddle: '', contents: false, mone
 /** Asks Cyberspace TV and feeds not to show the bag (spec 8.13). */
 const NO_BROADCAST = ['no-broadcast'];
 const NO_BROADCAST_BYTES = JSON.stringify(NO_BROADCAST).length + 1;
+/** The tags every version of a bag is given anew. */
+const WRITTEN_TAGS = new Set(['d', 'encrypted', 'version', 'H', 'h', 'contents', 'client']);
+/** A bag nobody of this key's has written yet. */
+export const NO_BAG = { event: null, entries: [], first: null, floor: 0 };
 const addressOf = (e) => `${e.kind}:${e.pubkey}:${e.tags.find((t) => t[0] === 'd')?.[1] ?? ''}`;
-/** Every bag the plan wants something in, or has something in, by lookup id. */
-export function targetsOf(plan, placed) {
+/** Every bag the plan wants something in, or has something in, by lookup id; with `taken`, those that something was taken out of too. */
+export function targetsOf(plan, placed, taken = []) {
     const out = new Map();
     const byCube = new Map();
     const at = (p, height) => {
@@ -41,8 +45,10 @@ export function targetsOf(plan, placed) {
     };
     for (const p of plan?.pieces ?? [])
         at(p.at, p.height).want.push(p);
-    for (const [id, p] of placed)
-        at(placeFromHex(p.C).position, p.height).was.set(id, p);
+    for (const p of placed.values())
+        at(placeFromHex(p.C).position, p.height).was.set(p.id, p);
+    for (const p of taken)
+        at(placeFromHex(p.C).position, p.height);
     return out;
 }
 /** Whether nothing in this bag has to change. */
@@ -56,24 +62,60 @@ export function untouched(t, current, plane) {
     }
     return [...t.was.keys()].every((id) => want.has(id));
 }
+/** The tags of a standing entry that a change of strength or colour carries on: which placement it is. */
+const placementOf = (e) => (isReference(e) ? '' : JSON.stringify(['C', 'placed'].map((n) => e.tags.find((t) => t[0] === n)?.[1])));
+const isOut = (e) => !isReference(e) && e.tags.some((t) => t[0] === 'status');
+/**
+ * Where a piece is in its bag, or -1: its very entry, or the one that came of
+ * it when the same key moved or changed it in ONOSENDAI or with the tools. A
+ * reference is known by its object, an item by its lineage, a well by its
+ * placement; an Aurora is the key's only one there.
+ */
+export function findPiece(entries, p) {
+    const key = entryKey(p.entry);
+    const same = entries.findIndex((e) => !!e && entryKey(e) === key);
+    if (same >= 0)
+        return same;
+    const mine = p.entry;
+    return entries.findIndex((e) => {
+        if (!e || isReference(e) !== isReference(mine))
+            return false;
+        if (isReference(e) || isReference(mine))
+            return e[0] === mine[0] && e[1] === mine[1];
+        if (e.kind !== mine.kind || e.pubkey !== mine.pubkey)
+            return false;
+        if (p.type === 'aurora')
+            return !isOut(e);
+        if (p.type === 'well')
+            return !isOut(e) && placementOf(e) === placementOf(mine);
+        return itemLineage(e) === itemLineage(mine);
+    });
+}
+/** Pieces that something else with the key changed (their entry is another), or took out of their bag. */
+export function editedElsewhere(t, current) {
+    const have = new Set(current.entries.map(entryKey));
+    const other = [...t.was.values()].filter((p) => !have.has(entryKey(p.entry)));
+    return { changed: other.filter((p) => findPiece(current.entries, p) >= 0), gone: other.filter((p) => findPiece(current.entries, p) < 0) };
+}
 /** The bag's next version. Throws a Refusal, naming pieces by number, when it cannot be written. */
 export async function buildBag(t, current, o) {
     const { signer, plane, now } = o;
     const settings = current.event ? bagSettingsOf(current.event, t.height) : SILENT;
-    if (settings.heightTag || settings.hint || settings.riddle || settings.contents || settings.money) {
-        throw new Refusal(`The key already has an h${t.height} bag at this place that says something about itself in public. A prepared place is silent, so this one is not added to it: use a key of its own.`);
+    const loud = settings.heightTag || !!settings.hint || !!settings.riddle || !!settings.contents || !!settings.money;
+    // Taking pieces out of such a bag is always possible: it goes on saying what its author had it say.
+    if (loud && t.want.length > 0) {
+        throw new Refusal(`The key already has an h${t.height} bag at this place that says something about itself in public. A prepared place is silent, so this one is not written there. Turn those off for that bag in ONOSENDAI, or use a key of its own.`);
     }
-    const createdAt = Math.max(now, (current.event?.created_at ?? 0) + 1, o.floor + 1);
+    const createdAt = Math.max(now, (current.event?.created_at ?? 0) + 1, current.floor + 1);
     if (createdAt > now + FUTURE_SLACK_S)
         throw new Refusal(`The h${t.height} bag there is dated in the future, so readers would ignore a newer one. Check this machine's clock.`);
     const bag = { pubkey: signer.pubkey, createdAt, room: t.base };
     const entries = [...current.entries];
-    const where = new Map(current.entries.map((e, i) => [entryKey(e), i]));
     const places = new Map();
     const retired = [];
     const wanted = new Map(t.want.map((p) => [p.id, p]));
     /** Where a piece of ours is in the bag now, or -1. */
-    const indexOf = (p) => (p ? where.get(entryKey(p.entry)) ?? -1 : -1);
+    const indexOf = (p) => (p ? findPiece(entries, p) : -1);
     const roomChanged = () => {
         const wait = current.event ? current.event.created_at + CHANGE_GAP_S - now : 0;
         if (wait > 0)
@@ -103,12 +145,12 @@ export async function buildBag(t, current, o) {
             entries[i] = entry;
         else
             entries.push(entry);
-        places.set(p.id, { type: p.body.type, C: positionHex(p.at, plane), height: p.height, lookupId: t.lookupId, hash: pieceHash(p, plane), body: bodyHash(p), entry, ...(object ? { object } : {}) });
+        places.set(p.id, { id: p.id, type: p.body.type, C: positionHex(p.at, plane), height: p.height, lookupId: t.lookupId, hash: pieceHash(p, plane), body: bodyHash(p), entry, ...(object ? { object } : {}) });
     };
     for (const p of t.want) {
         const was = t.was.get(p.id)?.type === p.body.type ? t.was.get(p.id) : undefined;
         const i = indexOf(was);
-        if (was && i >= 0 && was.hash === pieceHash(p, plane))
+        if (was && i >= 0 && was.hash === pieceHash(p, plane) && entryKey(entries[i]) === entryKey(was.entry))
             continue;
         const b = p.body;
         if (b.type === 'well') {
@@ -161,7 +203,7 @@ export async function buildBag(t, current, o) {
     const candidates = fresh.map((f) => referenceFor(f.entry, signer.pubkey, randomBytes(16).toString('hex'), o.relayHint));
     const large = new Map(candidates.filter((c) => goesByReference(pieceOf.get(c.key))).map((c) => [c.key, c]));
     const fit = planFit(withReferences(list, large), candidates.filter((c) => !large.has(c.key)), (es) => bagSizeRefusal(bytesOf(es)));
-    if (fit.refusal)
+    if (fit.refusal && t.want.length > 0)
         throw new Refusal(`The h${t.height} bag of piece ${t.want[0]?.n ?? 0} does not hold all that is meant for it: ${bytesOf(withReferences(list, new Map([...large, ...fit.convert])))} of ${BAG_SAFE_BYTES} bytes with every shard by reference. Give some of its pieces another height.`);
     const convert = new Map([...large, ...fit.convert]);
     const objects = [];
@@ -185,8 +227,10 @@ export async function buildBag(t, current, o) {
         event = signEvent({ kind: 5, created_at: createdAt, content: '', tags: [['a', `${HIDDEN_KIND}:${signer.pubkey}:${t.lookupId}`], ...(current.event ? [['e', current.event.id]] : []), ['k', String(HIDDEN_KIND)]] }, signer.sk);
     }
     else {
-        const template = await bagTemplate(final, t.key.key, t.lookupId, t.height, createdAt, HIDDEN_KIND, SILENT);
-        event = signEvent({ ...template, tags: [...template.tags, NO_BROADCAST] }, signer.sk);
+        const template = await bagTemplate(final, t.key.key, t.lookupId, t.height, createdAt, HIDDEN_KIND, loud ? { ...settings, hint: null } : SILENT);
+        // A bag that speaks keeps its own hint and the rest of its public tags as they are; a silent one asks not to be broadcast.
+        const own = loud ? current.event.tags.filter((x) => !WRITTEN_TAGS.has(x[0])) : [NO_BROADCAST];
+        event = signEvent({ ...template, tags: [...template.tags, ...own] }, signer.sk);
     }
     return {
         target: t, event, deleted, bytes: deleted ? 0 : signedBytes(event), objects, places, retired,

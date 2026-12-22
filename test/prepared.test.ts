@@ -2,7 +2,7 @@
 // command a person types. Every relay is a pretend one in this process, every
 // key is made here and thrown away, and every place and shape is made up.
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { npubEncode } from 'nostr-tools/nip19'
@@ -138,6 +138,7 @@ describe('a dry run', () => {
     expect(r.code).toBe(1)
     expect(r.text).toContain('a stranger never finds 1 of 2 shards and sounds: piece 2')
     expect(r.text).toContain('so the app cuts them at its walls: piece 2')
+    expect(r.text).not.toMatch(/Fingerprint: /)
   })
 
   it('names what is wrong by number, and keeps the words beside the plan', async () => {
@@ -380,6 +381,369 @@ describe('changing and taking down', () => {
     write([{ id: 'a', type: 'shard', object: crate('A'), at: [0, 0, 0], height: 5 }])
     clock = Math.floor(Date.now() / 1000)
     expect((await place()).text).toContain('says something about itself in public')
+  })
+})
+
+// Review of #120: each of these left something behind, wrote over something, or said it was done when it was not.
+describe('when a run breaks, a relay is wrong, or somebody else writes', () => {
+  const shard = (id: string, d: number[], height: number): Raw => ({ id, type: 'shard', object: crate(id.toUpperCase()), at: d, height })
+  const OTHER = 'wss://second.example'
+  const as = (): string[] => ['--state', state, '--as', npubEncode(pubkey)]
+  const code = async (what = file): Promise<string> => /--confirm (\w+)/.exec((await run('down', what, '--state', state)).text)?.[1] ?? ''
+  const down = async (...more: string[]): Promise<{ code: number; text: string }> => run('down', file, ...as(), '--confirm', await code(), ...more)
+  const bagOn = (r: FakeRelay, d: number[], height: number): NostrEvent | undefined => {
+    const { lookupId } = regionKeyAt(plus(ANCHOR, d[0], d[1], d[2]), height, 20)
+    return r.all().find((e) => e.kind === HIDDEN_KIND && e.pubkey === pubkey && e.tags.some((t) => t[0] === 'd' && t[1] === lookupId))
+  }
+  /** Another program with the same key writes one of its bags again. */
+  async function rewrite(d: number[], height: number, change: (es: BagEntry[]) => BagEntry[], tags: string[][] = [], content = '', hold = false): Promise<NostrEvent> {
+    const key = regionKeyAt(plus(ANCHOR, d[0], d[1], d[2]), height, 20)
+    const bag = bagOn(relay, d, height)!
+    const sealed = await encryptForRegion(key.key, JSON.stringify(change(await entriesOf(bag, height, d))))
+    const made = signEvent({ kind: HIDDEN_KIND, created_at: Math.max(clock, bag.created_at + 1), content, tags: [['d', key.lookupId], ['encrypted', 'aes-256-gcm', sealed], ['version', '2'], ...tags] }, sk)
+    if (!hold) relay.seed(made)
+    return made
+  }
+  const own = (name: string): BagEntry => new Hider([relay], 1, sk).shard(crate(name), ANCHOR)
+  const nothing = (subid: string): string[] => [JSON.stringify(['EOSE', subid])]
+
+  it('1: a piece whose move stopped between its two bags is taken down from both', async () => {
+    write([shard('a', [0, 0, 0], 5)])
+    await place()
+    clock += 100
+    write([shard('a', [0, 0, 0], 9)])
+    relay.policy.refuse = (e) => (e.kind === 5 ? 'error: busy' : null)
+    expect((await place()).code).toBe(1)
+    expect([5, 9].map((h) => !!bagAt([0, 0, 0], h))).toEqual([true, true])
+    relay.policy.refuse = () => null
+    clock += 100
+    const r = await down()
+    expect(r.code, r.text).toBe(0)
+    expect([5, 9].map((h) => !!bagAt([0, 0, 0], h))).toEqual([false, false])
+  })
+
+  it('1: or left in the one place a plan edited after the stop has it', async () => {
+    write([shard('a', [0, 0, 0], 5)])
+    await place()
+    clock += 100
+    write([shard('a', [0, 0, 0], 9)])
+    relay.policy.refuse = (e) => (e.kind === 5 ? 'error: busy' : null)
+    await place()
+    relay.policy.refuse = () => null
+    clock += 100
+    write([shard('a', [0, 0, 0], 7)])
+    const r = await place()
+    expect(r.code, r.text).toBe(0)
+    expect([5, 7, 9].map((h) => !!bagAt([0, 0, 0], h))).toEqual([false, true, false])
+  })
+
+  it('1: and from its old bag when that is written again while the move runs', async () => {
+    write([shard('a', [0, 0, 0], 5)])
+    await place()
+    clock += 100
+    write([shard('a', [0, 0, 0], 9)])
+    const extra = own('Extra')
+    const again = await rewrite([0, 0, 0], 5, (es) => [...es, extra], [], '', true)
+    // The moment the new bag is taken, before the old one is looked at.
+    relay.onPublished.push((e) => { if (e.id === bagAt([0, 0, 0], 9)?.id) relay.seed(again) })
+    const r = await place()
+    expect(relay.published.at(-1)!.kind).toBe(HIDDEN_KIND)
+    expect(r.code, r.text).toBe(0)
+    expect((await entriesOf(bagAt([0, 0, 0], 5), 5) as NostrEvent[]).map((e) => e.id)).toEqual([(extra as NostrEvent).id])
+  })
+
+  it('1: and when another program with an old copy of the bag writes the piece back into it', async () => {
+    write([shard('a', [0, 0, 0], 5), shard('b', [1, 0, 0], 5)])
+    await place()
+    clock += 100
+    write([shard('a', [0, 0, 0], 9), shard('b', [1, 0, 0], 5)])
+    clock += 50
+    const again = await rewrite([0, 0, 0], 5, (es) => [...es, own('Extra')], [], '', true)
+    clock -= 50
+    // Right after the old bag is written without it.
+    let written = false
+    relay.onPublished.push(() => { if (!written) { written = true; relay.seed(again) } })
+    const r = await place()
+    expect(r.code).toBe(1)
+    expect(r.text).toContain('wrote 1 bag(s) again while this ran')
+    clock += 100
+    const put = await place()
+    expect(put.code, put.text).toBe(0)
+    expect((await entriesOf(bagAt([0, 0, 0], 5), 5)).length).toBe(2)
+    expect((await entriesOf(bagAt([0, 0, 0], 9), 9)).length).toBe(1)
+  })
+
+  it('2: an empty answer for a bag that stands stops both down and place', async () => {
+    write([shard('a', [0, 0, 0], 9), shard('b', [0, 0, 0], 5)])
+    await place()
+    await rewrite([0, 0, 0], 9, (es) => [...es, own('Mine')])
+    const before = sent().length
+    const taking = await code()
+    clock += 100
+    relay.policy.onReq = nothing
+    const r = await run('down', file, ...as(), '--confirm', taking)
+    expect(r.code).toBe(1)
+    expect(r.text).toContain('there is nothing where this key has an h')
+    write([shard('a', [1, 0, 0], 9), shard('b', [0, 0, 0], 5)])
+    expect((await place()).code).toBe(1)
+    expect(sent().length).toBe(before)
+    relay.policy.onReq = null
+    expect((await entriesOf(bagAt([0, 0, 0], 9), 9)).length).toBe(2)
+  })
+
+  it('2: every relay must answer, and an older version is not written over', async () => {
+    const second = network.add(OTHER)
+    write([shard('a', [0, 0, 0], 9)], { relays: [RELAY, OTHER] })
+    await place()
+    const first = bagAt([0, 0, 0], 9)!
+    second.policy.reachable = false
+    clock += 100
+    write([shard('a', [1, 0, 0], 9)], { relays: [RELAY, OTHER] })
+    const r = await place()
+    expect(r.code).toBe(1)
+    expect(r.text).toContain('second.example')
+    expect(sent().length).toBe(1)
+    second.policy.reachable = true
+    expect((await place()).code).toBe(0)
+    for (const x of [relay, second]) { x.events.clear(); x.seed(first) }
+    clock += 100
+    write([shard('a', [2, 0, 0], 9)], { relays: [RELAY, OTHER] })
+    const old = await place()
+    expect(old.code).toBe(1)
+    expect(old.text).toContain('older version')
+    expect(sent().length).toBe(2)
+  })
+
+  it('2: a version the server\'s own tools signed there counts too', async () => {
+    write([shard('a', [0, 0, 0], 9)])
+    await place()
+    const file2 = join(state, 'keys', 'mine.json')
+    const mine = JSON.parse(readFileSync(file2, 'utf8')) as { bags: Array<{ lastAt: number; lastBagId: string }> }
+    expect(mine.bags.map((b) => b.lastBagId)).toEqual([bagAt([0, 0, 0], 9)!.id])
+    mine.bags[0].lastAt += 50
+    mine.bags[0].lastBagId = 'f'.repeat(64)
+    writeFileSync(file2, JSON.stringify(mine))
+    clock += 100
+    const r = await down()
+    expect(r.code).toBe(1)
+    expect(r.text).toContain('older version')
+    expect(bagAt([0, 0, 0], 9)).toBeDefined()
+  })
+
+  it('3: down goes to the relays the place is on, whatever the plan says now, and names one that still serves it', async () => {
+    const second = network.add(OTHER)
+    network.add('wss://third.example')
+    write([shard('a', [0, 0, 0], 9), shard('b', [0, 0, 0], 5)], { relays: [RELAY, OTHER] })
+    expect((await place()).code).toBe(0)
+    write([shard('a', [0, 0, 0], 9)], { relays: ['wss://third.example'] })
+    clock += 100
+    const moved = await place()
+    expect(moved.code).toBe(1)
+    expect(moved.text).toContain('on other relays than the plan names now')
+    second.policy.refuse = (e) => (e.kind === 5 ? 'blocked: kept for ever' : null)
+    const r = await down()
+    expect(r.code).toBe(1)
+    expect(r.text).toContain('Not all of it is down.')
+    expect(r.text).not.toContain('Taken down')
+    expect(r.text).toContain(`${OTHER}/ still serves an old version of 2 bag(s)`)
+    expect(r.text).not.toContain('kept for ever')
+    expect(relay.all().filter((e) => e.kind === HIDDEN_KIND)).toEqual([])
+    second.policy.refuse = () => null
+    const again = await down()
+    expect(again.code, again.text).toBe(0)
+    expect(second.all().filter((e) => e.kind === HIDDEN_KIND)).toEqual([])
+  })
+
+  it('4: a copy on the second relay is not taken for the first one\'s', async () => {
+    const second = network.add(OTHER)
+    write([shard('a', [0, 0, 0], 5), shard('b', [0, 0, 0], 9)], { relays: [RELAY, OTHER] })
+    relay.policy.refuse = (e) => (e.kind === HIDDEN_KIND ? 'error: disk' : null)
+    expect((await place()).code).toBe(1)
+    expect([!!bagOn(relay, [0, 0, 0], 5), !!bagOn(second, [0, 0, 0], 5)]).toEqual([false, true])
+    // The same plan, still refused: it must not go on to the next bag.
+    expect((await place()).code).toBe(1)
+    expect(bagOn(second, [0, 0, 0], 9)).toBeUndefined()
+    relay.policy.refuse = () => null
+    clock += 100
+    // Another plan: the bag only the second relay has goes to the first as well.
+    write([shard('a', [0, 0, 0], 5), shard('b', [1, 0, 0], 9)], { relays: [RELAY, OTHER] })
+    const r = await place()
+    expect(r.code, r.text).toBe(0)
+    for (const h of [5, 9]) expect(bagOn(relay, [0, 0, 0], h)!.id).toBe(bagOn(second, [0, 0, 0], h)!.id)
+    expect(second.published.filter((e) => e.kind === HIDDEN_KIND).length).toBeGreaterThan(0)
+    expect((await entriesOf(bagAt([0, 0, 0], 5), 5)).length).toBe(1)
+  })
+
+  it('takes pieces out of a bag that says something in public, and leaves it saying it', async () => {
+    write([shard('a', [0, 0, 0], 9), shard('b', [0, 0, 0], 5)])
+    await place()
+    clock += 100
+    const mine = own('Mine')
+    await rewrite([0, 0, 0], 9, (es) => [...es, mine], [['H', '9'], ['made-up', 'x']], 'Under the lamp')
+    clock += 100
+    const r = await down()
+    expect(r.code, r.text).toBe(0)
+    const bag = bagAt([0, 0, 0], 9)!
+    expect((await entriesOf(bag, 9) as NostrEvent[]).map((e) => e.id)).toEqual([(mine as NostrEvent).id])
+    expect(bag.content).toBe('Under the lamp')
+    expect(bag.tags).toContainEqual(['H', '9'])
+    expect(bag.tags).toContainEqual(['made-up', 'x'])
+    expect(bagAt([0, 0, 0], 5)).toBeUndefined()
+  })
+
+  it('down needs no more of the plan than its id, or only that', async () => {
+    write([shard('a', [0, 0, 0], 9), shard('b', [0, 0, 0], 5)])
+    await place()
+    clock += 100
+    writeFileSync(file, JSON.stringify({ id: 'made-up-place', pieces: [{ type: 'shard', file: 'lost.json' }] }))
+    expect((await run('status', file, '--state', state)).text).toContain('all 2 pieces are there and open')
+    writeFileSync(file, 'not a plan')
+    expect((await run('down', file, '--state', state)).text).toContain('Give the id itself')
+    expect((await run('down', 'some-other-place', '--state', state)).text).toContain('no record of that place')
+    const r = await run('down', 'made-up-place', ...as(), '--confirm', await code('made-up-place'))
+    expect(r.code, r.text).toBe(0)
+    expect(relay.all().filter((e) => e.kind === HIDDEN_KIND)).toEqual([])
+    expect(readdirSync(`${file}.saved`).length).toBe(1)
+  })
+
+  it('stops when a piece was changed or moved with the same key, and goes on when told', async () => {
+    write([shard('a', [0, 0, 0], 9), shard('b', [1, 0, 0], 9)])
+    await place()
+    clock += 100
+    // As the app moves a thing in its bag: signed again, with its first version as its lineage.
+    await rewrite([0, 0, 0], 9, ([a, b]) => { const e = a as NostrEvent; return [signEvent({ kind: e.kind, created_at: clock, content: e.content, tags: [new Hider([], 1, sk).shard({}, plus(ANCHOR, 7)) as NostrEvent].map((x) => x.tags[0]).concat([['d', e.id], ['-']]) }, sk), b] })
+    clock += 100
+    const r = await down()
+    expect(r.code).toBe(1)
+    expect(r.text).toContain('moved or changed in its bag: 1 shard')
+    expect((await entriesOf(bagAt([0, 0, 0], 9), 9)).length).toBe(2)
+    // Put back as the plan has it: one of each, no second copy.
+    const edited = /--edited (\w+)/.exec(r.text)![1]
+    const put = await place('--edited', edited)
+    expect(put.code, put.text).toBe(0)
+    const now = await entriesOf(bagAt([0, 0, 0], 9), 9) as NostrEvent[]
+    expect(now.length).toBe(2)
+    expect(placeFromHex(now[0].tags[0][1]).position.x).toBe(ANCHOR.x)
+
+    clock += 100
+    await rewrite([0, 0, 0], 9, ([, b]) => [b])
+    const gone = await down()
+    expect(gone.text).toContain('no longer in its bag: 1 shard')
+    expect((await down('--edited', '0'.repeat(12))).code).toBe(1)
+    const go = await down('--edited', /--edited (\w+)/.exec(gone.text)![1])
+    expect(go.code, go.text).toBe(0)
+    expect(bagAt([0, 0, 0], 9)).toBeUndefined()
+  })
+
+  it('knows its pieces in a bag whose answer was lost and that was written again since', async () => {
+    write([shard('a', [0, 0, 0], 9)])
+    relay.policy.refuse = (e) => { if (e.kind === HIDDEN_KIND) { relay.seed(e); return 'error: disk' } return null }
+    expect((await place()).code).toBe(1)
+    relay.policy.refuse = () => null
+    clock += 100
+    const mine = own('Mine')
+    await rewrite([0, 0, 0], 9, (es) => [...es, mine])
+    clock += 100
+    write([shard('a', [0, 0, 0], 9), shard('b', [0, 0, 0], 5)])
+    const r = await place()
+    expect(r.code, r.text).toBe(0)
+    expect((await entriesOf(bagAt([0, 0, 0], 9), 9)).length).toBe(2)
+    clock += 100
+    expect((await down()).code).toBe(0)
+    expect((await entriesOf(bagAt([0, 0, 0], 9), 9) as NostrEvent[]).map((e) => e.id)).toEqual([(mine as NostrEvent).id])
+  })
+
+  it('goes on after the answer to a deletion was lost', async () => {
+    write([shard('a', [0, 0, 0], 9), shard('b', [0, 0, 0], 5)])
+    await place()
+    clock += 100
+    relay.policy.refuse = (e) => { if (e.kind === 5) { relay.seed(e); return 'error: disk' } return null }
+    const taking = await code()
+    expect((await run('down', file, ...as(), '--confirm', taking)).code).toBe(1)
+    relay.policy.refuse = () => null
+    // The same command, or down with the code of what stands now: both end in the same.
+    const r = await run('down', file, ...as(), '--confirm', taking)
+    expect(r.code, r.text).toBe(0)
+    expect(r.text).toContain('Taken down')
+    expect(relay.all().filter((e) => e.kind === HIDDEN_KIND)).toEqual([])
+
+    clock += 100
+    expect((await place()).code).toBe(0)
+    clock += 100
+    relay.policy.refuse = (e) => { if (e.kind === 5) { relay.seed(e); return 'error: disk' } return null }
+    expect((await down()).code).toBe(1)
+    relay.policy.refuse = () => null
+    write([shard('a', [0, 0, 0], 9)])
+    clock += 100
+    const back = await place()
+    expect(back.code, back.text).toBe(0)
+    expect([5, 9].map((h) => !!bagAt([0, 0, 0], h))).toEqual([false, true])
+  })
+
+  it('takes a bag for gone when the key\'s own request to delete it is there to see', async () => {
+    write([shard('a', [0, 0, 0], 9), shard('b', [0, 0, 0], 5)])
+    await place()
+    clock += 100
+    const bag = bagAt([0, 0, 0], 9)!
+    relay.seed(signEvent({ kind: 5, created_at: clock, content: '', tags: [['a', `${HIDDEN_KIND}:${pubkey}:${bag.tags[0][1]}`]] }, sk))
+    clock += 100
+    const r = await down()
+    expect(r.text).toContain('no longer in its bag: 1 shard')
+    const go = await down('--edited', /--edited (\w+)/.exec(r.text)![1])
+    expect(go.code, go.text).toBe(0)
+    expect(relay.all().filter((e) => e.kind === HIDDEN_KIND)).toEqual([])
+  })
+
+  it('refuses a damaged record instead of taking it for an empty one', async () => {
+    write([shard('a', [0, 0, 0], 9)])
+    await place()
+    const folder = join(state, 'prepared', readdirSync(join(state, 'prepared'))[0])
+    const kept = readFileSync(join(folder, 'state.json'), 'utf8')
+    for (const bad of ['', kept.slice(0, 40), '{}']) {
+      writeFileSync(join(folder, 'state.json'), bad)
+      const r = await place()
+      expect(r.code).toBe(1)
+      expect((await run('down', file, '--state', state)).text).toContain('is damaged')
+      expect((await check('--state', state)).text).toContain('is damaged')
+    }
+    expect(sent().length).toBe(1)
+  })
+
+  it('sees what others have in wide bags around a piece, and in the piece\'s own room', async () => {
+    const stranger = new Hider([relay], 1)
+    // Far into its h16 cube, so the cube's corner is in another room.
+    const d = [40000, 0, 0]
+    const at = plus(ANCHOR, ...d as [number, number, number])
+    write([shard('a', d, 9)])
+    await stranger.bag(at, 16, [stranger.message('wide', at)])
+    await stranger.bag(plus(at, 60), 10, [stranger.message('near', plus(at, 60))])
+    const r = await place()
+    expect(r.code).toBe(1)
+    expect(r.text).toContain('1 x message, in an h16 bag')
+    expect(r.text).toContain('1 x message, in an h10 bag')
+    expect(sent()).toEqual([])
+  })
+
+  it('fails when a relay does not have what it took, and keeps a relay\'s words off the screen', async () => {
+    write([shard('a', [0, 0, 0], 9), shard('b', [0, 0, 0], 5)])
+    relay.policy.refuse = (e) => (e.kind === HIDDEN_KIND ? 'error: <words a relay chose>' : null)
+    const r = await place()
+    expect(r.text).not.toContain('words a relay chose')
+    expect(readFileSync(join(`${file}.check`, 'relay.txt'), 'utf8')).toContain('words a relay chose')
+    relay.policy.refuse = () => null
+    relay.onPublished.push((e) => { if (e.kind === HIDDEN_KIND) relay.events.delete(`${e.kind}:${e.pubkey}:${e.tags[0][1]}`) })
+    const lost = await place()
+    expect(lost.code).toBe(1)
+    expect(lost.text).toContain('Sent, but not all as it should be')
+    expect(lost.text).toContain('is missing 2 bag(s)')
+  })
+
+  it('warns of a plan others can read', async () => {
+    write([shard('a', [0, 0, 0], 9)])
+    chmodSync(file, 0o644)
+    expect((await check()).text).toContain('chmod 600')
+    chmodSync(file, 0o600)
+    expect((await check()).text).not.toContain('chmod 600')
   })
 })
 
