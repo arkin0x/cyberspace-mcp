@@ -19,6 +19,7 @@ import { getPow } from 'nostr-tools/nip13'
 import { fromPayload, type ShardModel } from 'sno-core/shards'
 import { applyPose } from 'sno-core/pose'
 import { Agent, lookBags } from '../src/agent.js'
+import { bagEvents } from '../src/hidden/bagReader.js'
 import { bagTemplate, HIDDEN_KIND, keyInnerTemplate, SHARD_KIND } from '../src/hidden/bags.js'
 import { regionKeyAt } from '../src/hidden/crypto.js'
 import { FLARE_KIND, FLARE_LIFE_S, FlareBook, liveFlares, plumeShown, readFlare } from '../src/flares.js'
@@ -599,7 +600,7 @@ describe('look over the MCP client', () => {
     // A relay that sends at most 100 a REQ: pages go on while each brings something new.
     canonical.policy.maxLimit = 100
     try {
-      const read = await (agents[0] as unknown as { bagEvents: (ids: string[]) => Promise<{ events: NostrEvent[]; complete: boolean }> }).bagEvents([lookupId])
+      const read = await bagEvents({ ask: (f) => agents[0].relays.queryEach(f), canonical: agents[0].relays.canonical }, [lookupId])
       expect(read.events).toHaveLength(620)
       expect(read.complete).toBe(true)
     } finally {
@@ -609,7 +610,7 @@ describe('look over the MCP client', () => {
 
   it('says a read was cut only when more is left after the last page', async () => {
     type Read = { events: NostrEvent[]; complete: boolean; cut: boolean }
-    const read = (ids: string[]): Promise<Read> => (agents[0] as unknown as { bagEvents: (ids: string[]) => Promise<Read> }).bagEvents(ids)
+    const read = (ids: string[]): Promise<Read> => bagEvents({ ask: (f) => agents[0].relays.queryEach(f), canonical: agents[0].relays.canonical }, ids)
     // At 62 a REQ, each page after the first brings 61 new (until is inclusive): 10 pages hold 611.
     const seedMany = (lookupId: string, n: number): void => {
       const t0 = nowSeconds() - 20_000

@@ -72,6 +72,19 @@ export function doorSecretOf(plaintext: string): string | null {
   return null
 }
 
+/**
+ * A chest's door height (§3.7.1; ONOSENDAI looks.ts doorHeightOf): the number
+ * in its one `door` tag; null when it carries none (an ordinary chest);
+ * `malformed` when there is more than one, or its height is not a well-formed
+ * height of at least 1.
+ */
+export function doorHeightOf(tags: readonly (readonly string[])[]): number | null | 'malformed' {
+  const doors = tags.filter((t) => Array.isArray(t) && t[0] === 'door')
+  if (doors.length === 0) return null
+  const h = doors[0][1]
+  return doors.length === 1 && typeof h === 'string' && /^[1-9][0-9]{0,2}$/.test(h) ? Number(h) : 'malformed'
+}
+
 /** Whether a point is inside the room of a door standing at `door` with height `h` (the same plane is the caller's to check). */
 export function inRoom(door: Position, h: number, p: Position): boolean {
   const s = BigInt(h)

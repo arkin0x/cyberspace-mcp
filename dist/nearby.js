@@ -182,6 +182,21 @@ function directionWords(gap) {
     return dirs.join(', ');
 }
 /**
+ * A shard's box after its region cut (DECK-0003 1.12: its bag's cube grown by
+ * half a gibson, or the cube itself for a corner shard), in gibsons from the
+ * low corner of some gibson: `rel` is the shard's own gibson from it and
+ * `base` its bag's cube. Null when it has no points or is cut away whole.
+ */
+export function cutBox(geo, rel, base, height) {
+    if (!geo.box)
+        return null;
+    const side = 2 ** height;
+    const grow = geo.corner ? 0 : 0.5;
+    const lo = [0, 1, 2].map((k) => Math.max(rel[k] + geo.box.lo[k], base[k] - grow));
+    const hi = [0, 1, 2].map((k) => Math.min(rel[k] + geo.box.hi[k], base[k] + side + grow));
+    return lo.some((v, k) => v > hi[k]) ? null : { lo, hi };
+}
+/**
  * The shards in `bags` that stand in your plane, nearest first, at most
  * `max` (by the nearest point of each box from the centre of your gibson).
  */
@@ -202,14 +217,11 @@ export function nearbyShards(here, bags, me, max = NEARBY_SHARDS_SHOWN) {
             let box = null;
             let bounds = null;
             if (geo?.box) {
-                // Its region cut, in gibsons from your gibson's low corner (DECK-0003 1.12).
-                const side = 2 ** bag.height;
-                const grow = geo.corner ? 0 : 0.5;
-                const lo = [0, 1, 2].map((k) => Math.max(rel[k] + geo.box.lo[k], base[k] - grow));
-                const hi = [0, 1, 2].map((k) => Math.min(rel[k] + geo.box.hi[k], base[k] + side + grow));
+                const cut = cutBox(geo, rel, base, bag.height);
                 // Cut away whole: it draws nothing here.
-                if (lo.some((v, k) => v > hi[k]))
+                if (!cut)
                     continue;
+                const { lo, hi } = cut;
                 // Relative to your point, the centre of your gibson.
                 from = lo.map((v) => v - 0.5);
                 to = hi.map((v) => v - 0.5);

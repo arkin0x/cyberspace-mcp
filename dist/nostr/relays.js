@@ -162,6 +162,21 @@ function dropOversized(relay, log) {
 }
 /** An error thrown by beforePublish (the lock's LockLostError), told apart by name so this file needs no import of the lock. */
 const isLockRefusal = (err) => err instanceof Error && err.name === 'LockLostError';
+/** Keep nostr-tools from warning about a message it cannot process. It handles one in a single synchronous call, so nothing else's warning is lost. */
+function hush(relay) {
+    const r = relay;
+    const handle = r._onmessage.bind(relay);
+    r._onmessage = (ev) => {
+        const warn = console.warn;
+        console.warn = () => { };
+        try {
+            handle(ev);
+        }
+        finally {
+            console.warn = warn;
+        }
+    };
+}
 export class Relays {
     canonical;
     urls;
@@ -184,6 +199,7 @@ export class Relays {
     registries = new Map();
     closed = false;
     beforePublish;
+    silent;
     constructor(opts) {
         const urls = [...new Set(opts.urls.map((u) => normalizeURL(u)))];
         if (urls.length === 0)
@@ -193,6 +209,7 @@ export class Relays {
         this.maxWaitMs = opts.maxWaitMs ?? 8000;
         this.signAuth = opts.signAuth;
         this.beforePublish = opts.beforePublish;
+        this.silent = opts.silent ?? false;
         // Node's own WebSocket, behind the guard of websocket.ts, unless a test hands in the fake one.
         this.websocketImplementation = opts.websocketImplementation ?? GuardedWebSocket;
         this.log = opts.log ?? (() => { });
@@ -219,6 +236,8 @@ export class Relays {
             });
             relay.onnotice = (msg) => this.log(`NOTICE from ${norm}: ${msg}`);
             dropOversized(relay, this.log);
+            if (this.silent)
+                hush(relay);
             relay.publishTimeout = this.maxWaitMs;
             const mine = relay;
             relay.onclose = () => {
@@ -257,6 +276,9 @@ export class Relays {
             // socket from a promise nobody awaits, an unhandled rejection that ends
             // a long-lived serve. Refused here, it is caught and dropped inside
             // nostr-tools instead (arkinox, 2026-10-13).
+            // The library prints that error, so a silent client leaves the AUTH unanswered: nobody waits on it once closed.
+            if (this.closed && this.silent)
+                return await new Promise(() => { });
             if (this.closed)
                 throw new Error('the relays were closed while an AUTH was signed');
             return signed;

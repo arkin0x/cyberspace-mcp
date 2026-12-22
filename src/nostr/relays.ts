@@ -133,6 +133,12 @@ export interface RelaysOptions {
   maxWaitMs?: number
   /** Where a line of diagnostics goes; never stdout, which is the MCP channel. */
   log?: (line: string) => void
+  /**
+   * Print nothing at all, whatever a relay sends (hidden/quietReader.ts).
+   * nostr-tools warns on the console about a message it cannot process, with
+   * the relay and the event, and about an AUTH its signer refused.
+   */
+  silent?: boolean
   /** Called synchronously before every publish; throws to stop it (the state directory's lock, lock.ts). */
   beforePublish?: () => void
 }
@@ -214,6 +220,17 @@ interface AskOptions {
 /** An error thrown by beforePublish (the lock's LockLostError), told apart by name so this file needs no import of the lock. */
 const isLockRefusal = (err: unknown): boolean => err instanceof Error && err.name === 'LockLostError'
 
+/** Keep nostr-tools from warning about a message it cannot process. It handles one in a single synchronous call, so nothing else's warning is lost. */
+function hush(relay: AbstractRelay): void {
+  const r = relay as unknown as { _onmessage(ev: unknown): void }
+  const handle = r._onmessage.bind(relay)
+  r._onmessage = (ev) => {
+    const warn = console.warn
+    console.warn = () => {}
+    try { handle(ev) } finally { console.warn = warn }
+  }
+}
+
 export class Relays {
   readonly canonical: string
   readonly urls: string[]
@@ -237,6 +254,7 @@ export class Relays {
   private closed = false
 
   private readonly beforePublish?: () => void
+  private readonly silent: boolean
 
   constructor(opts: RelaysOptions) {
     const urls = [...new Set(opts.urls.map((u) => normalizeURL(u)))]
@@ -246,6 +264,7 @@ export class Relays {
     this.maxWaitMs = opts.maxWaitMs ?? 8000
     this.signAuth = opts.signAuth
     this.beforePublish = opts.beforePublish
+    this.silent = opts.silent ?? false
     // Node's own WebSocket, behind the guard of websocket.ts, unless a test hands in the fake one.
     this.websocketImplementation = opts.websocketImplementation ?? GuardedWebSocket
     this.log = opts.log ?? (() => {})
@@ -272,6 +291,7 @@ export class Relays {
       })
       relay.onnotice = (msg) => this.log(`NOTICE from ${norm}: ${msg}`)
       dropOversized(relay, this.log)
+      if (this.silent) hush(relay)
       relay.publishTimeout = this.maxWaitMs
       const mine = relay
       relay.onclose = () => {
@@ -305,6 +325,8 @@ export class Relays {
       // socket from a promise nobody awaits, an unhandled rejection that ends
       // a long-lived serve. Refused here, it is caught and dropped inside
       // nostr-tools instead (arkinox, 2026-10-13).
+      // The library prints that error, so a silent client leaves the AUTH unanswered: nobody waits on it once closed.
+      if (this.closed && this.silent) return await new Promise<never>(() => {})
       if (this.closed) throw new Error('the relays were closed while an AUTH was signed')
       return signed
     } finally {

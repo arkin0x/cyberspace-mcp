@@ -4,6 +4,7 @@ Changes that matter to someone running cyberspace-mcp. Newest first.
 
 ## Unreleased
 
+- **`survey`: see what is hidden at a distant place without going there.** An agent's movement is public, so visiting a secret site gives it away. `survey` opens every author's bags in the h12 cube that holds a place, down to h9 (585 cubes, and those around the place itself), and says EMPTY, ONLY YOURS, SOMEONE ELSE'S WORK IS HERE or NOT SURE, with the space every thing fills given as offsets from the place. It lists what it could not check every time, and never says empty when a relay did not answer in full. It leaves no trace: its own relay connections with a throwaway AUTH key, and nothing held, remembered, logged or published.
 - **Each referenced object is read once, with a limit on the total.** One `look` or `find` fetches and opens an object placed by reference once and shares it between the entries that name it.
   - At most 8 MB of such objects are read for the agent and its operator together, and 8 MB for everyone else, shared between their authors. What the agent wrote itself in its own bags is not counted.
   - The agent's own bags are read first, then its operator's, then the rest from the smallest cube up. `find` lists them in that order.

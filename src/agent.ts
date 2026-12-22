@@ -37,10 +37,12 @@ import { causeWords, decideSelfCheck } from './chain/selfCheck.js'
 import { AVATAR_CONTENT_WARN, AVATAR_KIND, DEFAULT_AVATAR_PER_DAY, avatarContentBytes, avatarTemplate, avatarTooLarge, avatarTooLargeWords, paidShard, verifyAvatar } from './avatar.js'
 import { Chat, type ChatLine } from './chat.js'
 import {
-  BAG_SAFE_BYTES, MAX_REFERENCES_PER_BAG, CHAT_KIND, HIDDEN_KIND, bagGrowthRefusal, MAX_ABOUT, MAX_ITEM_NAME, bagEntries, carriedTags, hintPlaneFor, namesNoPlane, planeOfEntry, sameHintBox, MAX_MESSAGE_LENGTH, MAX_RIDDLE_LENGTH, OBJECT_KIND, bagSettingsOf, bagTemplate, chestInnerTemplate, heightHint, isReference,
+  BAG_SAFE_BYTES, MAX_REFERENCES_PER_BAG, CHAT_KIND, HIDDEN_KIND, bagGrowthRefusal, MAX_ABOUT, MAX_ITEM_NAME, carriedTags, hintPlaneFor, namesNoPlane, planeOfEntry, sameHintBox, MAX_MESSAGE_LENGTH, MAX_RIDDLE_LENGTH, OBJECT_KIND, bagSettingsOf, bagTemplate, chestInnerTemplate, heightHint, isReference,
   audioLabel, itemLineage, keyInnerTemplate, messageInnerTemplate, messagePreview, objectTemplate, objectTemplateOf, payloadBytes, referenceTo, rumorOf, shardInnerTemplate, unbag, wantsReference, entryKey,
   type BagEntry, type Hidden, type HiddenType, type KeyItem, type Reference, type Rumor,
 } from './hidden/bags.js'
+import { BAG_BYTES, BAG_PAGES, readBags } from './hidden/bagReader.js'
+import { QuietReader } from './hidden/quietReader.js'
 import { ReferenceBatcher } from './hidden/referenceBatch.js'
 import { LayoutJournal, layoutHash, sha256Hex } from './hidden/layoutJournal.js'
 import { bagMeter, bagSizeRefusal, planFit, referenceFor, sealedLength, signedBytes, widestHint, withReferences, type FitCandidate } from './hidden/bagFit.js'
@@ -53,7 +55,7 @@ import { lookReport, type ChainFacts } from './look.js'
 import { attributed, bytesToHex, hexToBytes, nowSeconds, signEvent, tagValue, type EventTemplate, type NostrEvent } from './nostr/event.js'
 import { Outbox, type GuardVerdict } from './nostr/outbox.js'
 import { unwrapMessage, wrapMessage, wrapReaction } from './nostr/dm.js'
-import { mergeAnswers, wholeAnswer } from './nostr/relayOutcome.js'
+import { mergeAnswers } from './nostr/relayOutcome.js'
 import { DEFAULT_RELAY, GENERAL_RELAYS, Relays, isDefaultRelay, normalizeRelay, type PublishResult, RATE_LIMITED } from './nostr/relays.js'
 import { OperatorWatch, type OperatorMove } from './follow.js'
 import { ORDERS_POLL_MS, OperatorChannel, noOperatorWords } from './operator.js'
@@ -62,7 +64,7 @@ import { ROAM_MAX_MINUTES, ROAM_MIN_MINUTES, Roam, roamCandidates, searchRoam } 
 import { profileTemplate, type ProfileFields, MAX_PICTURE_URL, pictureUrl, publishedFields } from './profile.js'
 import { objectHandle, renderShard, type NamedView } from './render.js'
 import { validateSnoPayload } from './sno.js'
-import { InOrder, ObjectReads, leftOutWords } from './hidden/objectReads.js'
+import { ObjectReads, leftOutWords } from './hidden/objectReads.js'
 import { SeenObjects } from './hidden/seenObjects.js'
 import { DoorStore, MAX_LOOK_BYTES, ROOM_BAG_SETTINGS, roomEntries, roomKey, roomLookupId, type OwnDoor } from './hidden/doors.js'
 import { shiftModel, splitOffset, ticksPerGibson, turnModel } from './kits/transform.js'
@@ -79,7 +81,9 @@ import { MAX_AVATAR_REACH, apartOnBestAxis, nearestClear, overlapping, spacingFo
 import { AvatarSizes } from './avatarSizes.js'
 import { planSummary, priceNextStep, type Ceilings, type PricedStep } from './space/plan.js'
 import { bagInPlane, bagKey, newerBag, ITEMS_KEPT, KeyStore, keyItemOfHeld, planeName, MAX_COMPUTE_HEIGHT, SCAN_MAX_HEIGHT, SCAN_MIN_HEIGHT, sealerOfSeen, type EntrySummary, type HeldItem, type HeldKey, type ItemPlace, type OpenedBag, type SeenChest } from './space/regionKeys.js'
+import { SURVEY_MIN_DEPTH, surveyKeys } from './space/surveyKeys.js'
 import { StateDir, type HeldLock } from './state/dir.js'
+import { SURVEYS_PER_MINUTE, SURVEY_MS, Survey } from './survey.js'
 import { Refusal, type ToolResult } from './tool.js'
 import { Transit } from './transit.js'
 import type { Secret } from './nwc.js'
@@ -210,11 +214,7 @@ export const LOOK_SCAN_MS = 12_000
 export const ITEMS_SEEN_NAMED = 5
 /** How long look waits for the relays' flares, in ms. */
 export const LOOK_FLARES_MS = 5_000
-/** How many bags one relay answer is asked for, and how many such pages a bag read follows. */
-export const BAG_PAGE = 500
-export const BAG_PAGES = 10
-/** The most event JSON one bag read keeps, in bytes, before it stops paging. */
-export const BAG_BYTES = 32_000_000
+export { BAG_BYTES, BAG_PAGE, BAG_PAGES } from './hidden/bagReader.js'
 
 /**
  * The bags look reports: those it just opened and those noted earlier that
@@ -2237,64 +2237,12 @@ export class Agent {
     }
   }
 
-  /**
-   * Every bag sealed to these lookup ids, each author's newest, asked in
-   * pages: a cube many authors use may hold more bags than one answer
-   * carries, and a relay may cap an answer below BAG_PAGE, so the next,
-   * older page (`until`) is asked while a page brings anything new, up to
-   * BAG_PAGES pages and BAG_BYTES of events (review of #115). `complete`
-   * when every relay that serves answered every page and nothing was cut:
-   * only then may a bag missing from the answer be taken as gone.
-   */
-  private async bagEvents(ids: string[]): Promise<{ events: NostrEvent[]; complete: boolean; cut: boolean }> {
-    const byId = new Map<string, NostrEvent>()
-    let until: number | undefined
-    let bytes = 0
-    let complete = true
-    let cut = false
-    for (let page = 0; page < BAG_PAGES; page++) {
-      const answers = await this.relays.queryEach({ kinds: [HIDDEN_KIND], '#d': ids, limit: BAG_PAGE, ...(until !== undefined ? { until } : {}) })
-      if (!wholeAnswer(answers, this.relays.canonical)) complete = false
-      const events = answers.flatMap((a) => a.events)
-      let fresh = 0
-      for (const ev of events) {
-        if (byId.has(ev.id)) continue
-        bytes += JSON.stringify(ev).length
-        if (bytes > BAG_BYTES) { cut = true; break }
-        byId.set(ev.id, ev)
-        fresh++
-      }
-      if (cut || fresh === 0) break
-      until = Math.min(...events.map((e) => e.created_at))
-      if (page === BAG_PAGES - 1) {
-        // The last page brought something new: whether anything is left is asked, not assumed (review of #115).
-        const rest = await this.relays.query({ kinds: [HIDDEN_KIND], '#d': ids, until, limit: 50 })
-        if (rest.some((e) => !byId.has(e.id))) cut = true
-      }
-    }
-    // Two relays (or two pages) may hold two versions of one author's bag: the newest (NIP-01).
-    const newest = new Map<string, NostrEvent>()
-    for (const ev of byId.values()) {
-      const k = bagKey(tagValue(ev, 'd') ?? '', ev.pubkey)
-      const had = newest.get(k)
-      if (!had || ev.created_at > had.created_at || (ev.created_at === had.created_at && ev.id < had.id)) newest.set(k, ev)
-    }
-    return { events: [...newest.values()], complete: complete && !cut, cut }
-  }
-
   private async openBagsNow(keysById: Map<string, HeldKey>, plane: Plane, passive: boolean, reads: ObjectReads, next?: string): Promise<{ bags: OpenedBag[]; unreadable: string[]; complete: boolean }> {
-    // The smallest cubes first, as their bags are opened (InOrder).
-    const ids = [...keysById.values()].sort((a, b) => a.height - b.height).map((k) => k.lookupId)
     const bags: OpenedBag[] = []
     const leftAtStart = reads.leftOut.length
     const unreadable: string[] = []
-    let complete = true
-    const inOrder = new InOrder<{ author: string; height: number; ev: NostrEvent; key: HeldKey }, { items: Hidden[]; entries: BagEntry[] }>(reads, async ({ ev, key }) => {
-      const regionKey = hexToBytes(key.keyHex)
-      const base = { x: BigInt(key.base.x), y: BigInt(key.base.y), z: BigInt(key.base.z) }
-      const items = await unbag(ev, regionKey, (ref) => this.resolveReference(ref), { at: base, plane }, key.height, reads)
-      return { items, entries: await bagEntries(ev, regionKey) }
-    }, ({ ev, key }, { items, entries }, left) => {
+    const source = { ask: (filter: Filter) => this.relays.queryEach(filter), canonical: this.relays.canonical, resolve: (ref: Reference) => this.resolveReference(ref), reads }
+    const { complete, cuts } = await readBags(source, keysById, plane, ({ key, event: ev, entries, items, leftOut: left }) => {
       if (items.length === 0 && !entries.some(isReference)) {
         unreadable.push(`bag ${ev.id.slice(0, 8)}... by ${ev.pubkey.slice(0, 8)}... in the h${key.height} cube did not open with the key for that cube, or holds nothing this server reads`)
         return
@@ -2318,15 +2266,7 @@ export class Agent {
         plane, elsewhere: items.length - here.length,
       }, leftHere))
     })
-    for (let i = 0; i < ids.length; i += 50) {
-      const read = await this.bagEvents(ids.slice(i, i + 50))
-      if (!read.complete) complete = false
-      if (read.cut) unreadable.push(`more bags than one read holds (${BAG_PAGES} pages, ${BAG_BYTES / 1_000_000} MB): the oldest were not read`)
-      await inOrder.add(read.events.flatMap((ev) => {
-        const key = keysById.get(tagValue(ev, 'd') ?? '')
-        return key ? [{ author: ev.pubkey, height: key.height, ev, key }] : []
-      }), i + 50 < ids.length)
-    }
+    for (let i = 0; i < cuts; i++) unreadable.push(`more bags than one read holds (${BAG_PAGES} pages, ${BAG_BYTES / 1_000_000} MB): the oldest were not read`)
     // First, so a list cut short still says it.
     if (reads.leftOut.length > leftAtStart) unreadable.unshift(leftOutWords(reads.leftOut.length - leftAtStart, next))
     return { bags, unreadable, complete }
@@ -2429,6 +2369,44 @@ export class Agent {
       skipped.length ? `Skipped: ${skipped.join('; ')}.` : '',
     ].filter(Boolean).join('\n')
     return { text, data: { hint: hintTag, bags: found, unreadable, skipped } }
+  }
+
+  /** Whether a survey is running, and when the last minute's began: never where. */
+  private surveying = false
+  private surveysBegun: number[] = []
+
+  /**
+   * survey: what is hidden at a place the agent is not in (survey.ts). It
+   * goes around everything that remembers: the key store, the bags, the
+   * agent's own relay connections and the log. An error's own words may name
+   * the place, and the server logs those, so none leaves here.
+   */
+  async survey(input: { at: CoordinateInput; depth?: number; max_things?: number }, signal?: AbortSignal): Promise<ToolResult> {
+    const at = this.target(input.at, this.keeper.place())
+    const depth = input.depth ?? SURVEY_MIN_DEPTH
+    if (this.surveying) throw new Refusal('A survey is already running, and one runs at a time. Wait for its answer, then ask again.')
+    const now = Date.now()
+    this.surveysBegun = this.surveysBegun.filter((t) => now - t < 60_000)
+    if (this.surveysBegun.length >= SURVEYS_PER_MINUTE) throw new Refusal(`${SURVEYS_PER_MINUTE} surveys were made in the last minute, the most the relays are asked for. Survey again in ${Math.ceil((this.surveysBegun[0] + 60_000 - now) / 1000)} s.`)
+    this.surveysBegun.push(now)
+    this.surveying = true
+    const reader = this.quietReader(SURVEY_MS, signal)
+    try {
+      const keys = await surveyKeys(at.position, depth)
+      const found = new Survey(at, this.pubkey, (h) => this.quietHidden(h))
+      await reader.read(keys, at.plane, (bag) => found.add(bag))
+      return found.report(reader.outcome(), depth, keys.size, input.max_things)
+    } catch {
+      throw new Refusal('The survey failed before it finished, so nothing is known about this place. Do not take it as empty: survey it again.')
+    } finally {
+      this.surveying = false
+      reader.close()
+    }
+  }
+
+  /** A reader that leaves no trace (hidden/quietReader.ts), on the configured relays. */
+  private quietReader(deadlineMs: number, signal?: AbortSignal): QuietReader {
+    return new QuietReader({ urls: this.relays.urls, websocketImplementation: this.config.websocketImplementation, maxWaitMs: this.config.relayMaxWaitMs, deadlineMs, signal, reads: this.objectReads() })
   }
 
   // ---- hide and place -------------------------------------------------------
