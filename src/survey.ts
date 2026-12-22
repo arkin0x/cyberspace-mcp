@@ -27,8 +27,10 @@ export const SURVEY_THINGS_SHOWN = 40
 export const SURVEY_THINGS_MAX = 500
 /** The most bags it describes one by one; the rest are counted. */
 export const SURVEY_BAGS_SHOWN = 40
-/** How long a survey goes on asking, in ms. */
+/** How long a survey reads, in ms. */
 export const SURVEY_MS = 60_000
+/** The most surveys begun in a minute: each opens a connection to every relay, and a relay takes some 30 a minute from one address, the agent's own among them. */
+export const SURVEYS_PER_MINUTE = 6
 
 type V3 = [number, number, number]
 /** A box in gibsons from the surveyed gibson's centre: +x right, +y up, +z toward the black sun. */
@@ -184,8 +186,9 @@ export class Survey {
       'not sure': `NOT SURE: ${present.length ? `${present.length} bag(s) of yours and nobody else's` : 'nothing'} found in ${plane}, but not every relay answered in full. Do not take this place as ${present.length ? 'yours alone' : 'empty'}: survey it again.`,
     }
     const notChecked = [
-      ...outcome.failed.map((f) => `${f.url} did not answer in full: ${quoted(f.reason, 120)}.`),
+      ...outcome.failed.map((f) => `${f.url} did not answer in full; the reason given (untrusted): ${f.reason}.`),
       ...(outcome.unasked ? [`${outcome.unasked} of the ${cubes} cubes: ${outcome.answered.length ? 'the time ran out before they were asked about' : 'no relay was left to ask'}.`] : []),
+      ...(outcome.unopened ? [`${outcome.unopened} bag(s) that were found: the time ran out before they were opened.`] : []),
       ...(outcome.cuts ? ['Some cubes hold more bags than one read takes; the oldest were not read.'] : []),
       `Bags smaller than h${depth} anywhere but around this exact gibson, where h0 to h${SCAN_MAX_HEIGHT} were checked.`,
       `Bags sealed to cubes above h${SCAN_MAX_HEIGHT}.`,

@@ -81,7 +81,7 @@ import { planSummary, priceNextStep, type Ceilings, type PricedStep } from './sp
 import { bagInPlane, bagKey, newerBag, ITEMS_KEPT, KeyStore, keyItemOfHeld, planeName, MAX_COMPUTE_HEIGHT, SCAN_MAX_HEIGHT, SCAN_MIN_HEIGHT, sealerOfSeen, type EntrySummary, type HeldItem, type HeldKey, type ItemPlace, type OpenedBag, type SeenChest } from './space/regionKeys.js'
 import { SURVEY_MIN_DEPTH, surveyKeys } from './space/surveyKeys.js'
 import { StateDir, type HeldLock } from './state/dir.js'
-import { SURVEY_MS, Survey } from './survey.js'
+import { SURVEYS_PER_MINUTE, SURVEY_MS, Survey } from './survey.js'
 import { Stranger } from './playtest.js'
 import { Refusal, type ToolResult } from './tool.js'
 import { Transit } from './transit.js'
@@ -2507,6 +2507,10 @@ export class Agent {
     return { text, data: { hint: hintTag, bags: found, unreadable, skipped } }
   }
 
+  /** Whether a survey is running, and when the last minute's began: never where. */
+  private surveying = false
+  private surveysBegun: number[] = []
+
   /**
    * survey: what is hidden at a place the agent is not in (survey.ts). It
    * goes around everything that remembers: the key store, the bags, the
@@ -2516,6 +2520,12 @@ export class Agent {
   async survey(input: { at: CoordinateInput; depth?: number; max_things?: number }, signal?: AbortSignal): Promise<ToolResult> {
     const at = this.target(input.at, this.keeper.place())
     const depth = input.depth ?? SURVEY_MIN_DEPTH
+    if (this.surveying) throw new Refusal('A survey is already running, and one runs at a time. Wait for its answer, then ask again.')
+    const now = Date.now()
+    this.surveysBegun = this.surveysBegun.filter((t) => now - t < 60_000)
+    if (this.surveysBegun.length >= SURVEYS_PER_MINUTE) throw new Refusal(`${SURVEYS_PER_MINUTE} surveys were made in the last minute, the most the relays are asked for. Survey again in ${Math.ceil((this.surveysBegun[0] + 60_000 - now) / 1000)} s.`)
+    this.surveysBegun.push(now)
+    this.surveying = true
     const reader = this.quietReader(SURVEY_MS, signal)
     try {
       const keys = await surveyKeys(at.position, depth)
@@ -2525,6 +2535,7 @@ export class Agent {
     } catch {
       throw new Refusal('The survey failed before it finished, so nothing is known about this place. Do not take it as empty: survey it again.')
     } finally {
+      this.surveying = false
       reader.close()
     }
   }
