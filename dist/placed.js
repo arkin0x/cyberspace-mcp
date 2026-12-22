@@ -348,7 +348,7 @@ export class Placements {
             if (!own && held)
                 this.host.keys.noteOwnBag(held, ev.created_at, { bagId: ev.id });
             const origin = { at: { x: BigInt(base.x), y: BigInt(base.y), z: BigInt(base.z) }, plane: 0 };
-            const opened = (await unbag(ev, hexToBytes(keyHex), (ref) => this.host.resolveReference(ref), origin, height, new ObjectReads(this.host.pubkey))).map((h) => this.host.quiet?.(h) ?? h);
+            const opened = (await unbag(ev, hexToBytes(keyHex), (ref) => this.host.resolveReference(ref), origin, height, new ObjectReads({ own: this.host.pubkey }))).map((h) => this.host.quiet?.(h) ?? h);
             for (const e of raw)
                 bag.rows.push(this.rowOf(e, opened, bag));
             bag.entries = bag.rows.map(Placements.publicRow);
@@ -579,13 +579,14 @@ export class Placements {
     /** File a bag version as find files one, so find, comment and render see it as it is now. */
     async noteOpened(event, key, settings) {
         const base = { x: BigInt(key.base.x), y: BigInt(key.base.y), z: BigInt(key.base.z) };
-        const opened = await unbag(event, hexToBytes(key.keyHex), (r) => this.host.resolveReference(r), { at: base, plane: 0 }, key.height, new ObjectReads(this.host.pubkey));
+        const reads = new ObjectReads({ own: this.host.pubkey });
+        const opened = await unbag(event, hexToBytes(key.keyHex), (r) => this.host.resolveReference(r), { at: base, plane: 0 }, key.height, reads);
         const refs = (await openEntries(event, hexToBytes(key.keyHex)) ?? []).filter(isReference).length;
         const bag = {
             lookupId: key.lookupId, bagId: event.id, author: this.host.pubkey, createdAt: event.created_at, height: key.height, base: key.base,
-            entries: opened.map((h) => this.host.summarize(h, key.lookupId)), missing: refs - opened.filter((h) => h.ref).length, riddle: settings.riddle, hint: settings.hint, at: nowSeconds(),
+            entries: opened.map((h) => this.host.summarize(h, key.lookupId)), missing: refs - opened.filter((h) => h.ref).length - reads.leftOut.length, riddle: settings.riddle, hint: settings.hint, at: nowSeconds(),
         };
-        this.host.keys.noteBag(bag);
+        this.host.keys.noteBag(bag, reads.leftOut);
     }
     /**
      * Whether the event at an object's address is still this very version, as

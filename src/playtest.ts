@@ -173,7 +173,7 @@ export class Stranger {
       const outcome = reader.outcome()
       for (const f of outcome.failed) this.doubts.add(`${f.url} did not answer in full at step ${this.route.length}: ${f.reason}`)
       if (outcome.cuts || outcome.unasked || outcome.unopened) this.doubts.add(`not every bag was read at step ${this.route.length}: there were too many, or the time ran out`)
-      if (outcome.leftOut) this.doubts.add(`at step ${this.route.length}, ${leftOutWords(outcome.leftOut)}`)
+      if (outcome.leftOut) this.doubts.add(`at step ${this.route.length}, ${leftOutWords(outcome.leftOut, 'the stranger did not see them')}`)
       return outcome
     } finally {
       reader.close()

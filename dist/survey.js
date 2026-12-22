@@ -153,7 +153,7 @@ export class Survey {
             ...outcome.failed.map((f) => `${f.url} did not answer in full; the reason given (untrusted): ${f.reason}.`),
             ...(outcome.unasked ? [`${outcome.unasked} of the ${cubes} cubes: ${outcome.answered.length ? 'the time ran out before they were asked about' : 'no relay was left to ask'}.`] : []),
             ...(outcome.unopened ? [`${outcome.unopened} bag(s) that were found: the time ran out before they were opened.`] : []),
-            ...(outcome.leftOut ? [`${leftOutWords(outcome.leftOut)}.`] : []),
+            ...(outcome.leftOut ? [`${leftOutWords(outcome.leftOut, 'whose they are is listed, and what they fill is not')}.`] : []),
             ...(outcome.cuts ? ['Some cubes hold more bags than one read takes; the oldest were not read.'] : []),
             `Bags smaller than h${depth} anywhere but around this exact gibson, where h0 to h${SCAN_MAX_HEIGHT} were checked.`,
             `Bags sealed to cubes above h${SCAN_MAX_HEIGHT}.`,

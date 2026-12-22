@@ -23,7 +23,7 @@
 import { getEventHash, getPublicKey } from 'nostr-tools/pure';
 import { coordToXyz, hexToCoord } from 'cyberspace-core';
 import { fromPayload, toPayload } from 'sno-core/shards';
-import { ObjectReads } from './objectReads.js';
+import { MOST_ASKED, ObjectReads } from './objectReads.js';
 import { bytesToHex, hexToBytes, isAuthentic } from '../nostr/event.js';
 import { positionHex } from '../space/coords.js';
 import { ALGO, decryptForRegion, encryptForRegion } from './crypto.js';
@@ -102,14 +102,11 @@ export function bagGrowthRefusal(bag, current) {
  * The most references one bag may make this server fetch, and how many it
  * opens at once (ONOSENDAI lib/hidden.ts MAX_REFERENCES_PER_BAG). A bag of
  * references alone holds some 850 of them under BAG_SAFE_BYTES, so this is
- * above that: a full bag opens whole. Every reference is asked for at once,
- * so a batching resolver (referenceBatch.ts) fetches them in a few queries;
- * the bound is on work, not round trips. How much the objects may weigh
- * together is bounded apart (objectReads.ts).
+ * above that: a full bag opens whole. The objects are asked for in a few
+ * large steps, each a few queries of a batching resolver (referenceBatch.ts).
+ * How large they may be together is limited apart (objectReads.ts).
  */
 export const MAX_REFERENCES_PER_BAG = 1024;
-/** How many references are asked for at once: two queries of a batching resolver, so a read that reaches its bound stops asking soon after. */
-const REFERENCES_ASKED = 200;
 const REFERENCE_CONCURRENCY = 8;
 /** A well-formed reference entry: an a or e tag of strings. */
 export function isReference(x) {
@@ -753,9 +750,9 @@ function fromInner(inner, outer, keyHex, facts) {
  * or a bag that is not an array. Each item that does not verify is dropped,
  * not the whole bag. `height` is the height of the region `regionKey` was
  * derived for; it wins over the bag's height tag. `reads` is shared by every
- * bag of one read, so an object is unpacked once however many entries name it
- * and what a read takes in is bounded (objectReads.ts); its `leftOut` gains
- * the references this bag was not read whole for.
+ * bag of one read: each object is unpacked once, with a limit on the total
+ * (objectReads.ts); its `leftOut` gains the references whose object did not
+ * fit.
  */
 export async function unbag(outer, regionKey, resolve, origin, height, reads = new ObjectReads()) {
     const ct = ciphertextOf(outer);
@@ -779,35 +776,43 @@ export async function unbag(outer, regionKey, resolve, origin, height, reads = n
     const out = entries.map((entry) => (Array.isArray(entry) ? null : fromInner(entry, outer, keyHex, facts)));
     if (resolve) {
         const refs = entries.map((e, i) => [e, i]).filter(([e]) => isReference(e)).slice(0, MAX_REFERENCES_PER_BAG);
-        // The references of a slice are asked for at once, so a batching resolver
-        // fetches a bag's objects in a few queries (ONOSENDAI unbag); they are then
-        // opened a few at a time. One that cannot be fetched or opened is dropped.
-        const bounded = reads.bounded(outer.pubkey);
-        for (let from = 0; from < refs.length; from += REFERENCES_ASKED) {
-            if (bounded && reads.full) {
-                for (const [ref] of refs.slice(from))
-                    reads.leftOut.push(ref);
-                break;
-            }
-            const slice = refs.slice(from, from + REFERENCES_ASKED);
-            const asked = slice.map(([ref]) => {
-                const r = ref;
-                return !r[3] && !origin ? Promise.resolve(null) : reads.event(referenceName(r), bounded, async () => resolve(r));
-            });
-            let next = 0;
-            const worker = async () => {
-                while (next < slice.length) {
-                    const k = next++;
-                    const [ref, i] = slice[k];
-                    const target = await asked[k];
-                    if (target)
-                        out[i] = await fromReference(ref, target, outer, regionKey, keyHex, facts, reads, origin).catch(() => null);
-                    else if (reads.wasRefused(referenceName(ref)))
-                        reads.leftOut.push(ref);
-                }
-            };
-            await Promise.all(Array.from({ length: Math.min(REFERENCE_CONCURRENCY, slice.length) }, worker));
+        // Each object is asked for once, in steps of as many as should still fit
+        // (objectReads.ts step), so a batching resolver fetches a bag's objects in
+        // a few queries (ONOSENDAI unbag). Then every entry whose object is in the
+        // read is opened, a few at a time; one that cannot be fetched or opened is
+        // dropped, and one whose object did not fit is left out and counted.
+        const author = outer.pubkey;
+        const placeable = refs.filter(([e]) => e[3] || origin);
+        const wanted = new Map();
+        for (const [e] of placeable) {
+            const name = referenceName(e);
+            if (!wanted.has(name) && !reads.has(name))
+                wanted.set(name, e);
         }
+        const take = (some) => Promise.all(some.map(([name, ref]) => reads.take(name, author, async () => resolve(ref))));
+        const own = [...wanted].filter(([, ref]) => reads.isFree(author, ref));
+        for (let from = 0; from < own.length; from += MOST_ASKED)
+            await take(own.slice(from, from + MOST_ASKED));
+        const rest = [...wanted].filter(([, ref]) => !reads.isFree(author, ref));
+        for (let from = 0; from < rest.length && reads.room(author) > 0;) {
+            const step = reads.step(author);
+            await take(rest.slice(from, from + step));
+            from += step;
+        }
+        let next = 0;
+        const worker = async () => {
+            while (next < placeable.length) {
+                const [e, i] = placeable[next++];
+                const ref = e;
+                const name = referenceName(ref);
+                const target = reads.get(name);
+                if (target)
+                    out[i] = await fromReference(ref, target, outer, regionKey, keyHex, facts, reads, origin).catch(() => null);
+                else if (!reads.has(name))
+                    reads.leftOut.push(ref);
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(REFERENCE_CONCURRENCY, placeable.length) }, worker));
     }
     return out.filter((h) => h !== null);
 }

@@ -369,7 +369,7 @@ function report({ job, pictures, planned, there, read, gather, size, seconds, do
     ].join('; ')}.`,
     ...(read && !read.whole ? [`NOT ALL THAT IS THERE WAS READ, so something already placed may be missing: ${[
       ...read.failed.map((f) => `${f.url} did not answer in full`), ...(read.unasked ? [`${read.unasked} cubes no relay was asked about`] : []), ...(read.unopened ? [`${read.unopened} bag(s) there was no time to open`] : []),
-      ...(read.leftOut ? [leftOutWords(read.leftOut)] : []), ...(read.cuts ? ['more bags than one read takes'] : []),
+      ...(read.leftOut ? [leftOutWords(read.leftOut, 'they are not in the pictures')] : []), ...(read.cuts ? ['more bags than one read takes'] : []),
     ].join('; ')}.`] : []),
     `Drawn in ${seconds.toFixed(1)} s${read ? `, after ${read.seconds.toFixed(1)} s of reading` : ''}. Each picture is ${size[0]} by ${size[1]}, about ${imageTokens(size)} tokens.`,
   ].join('\n')

@@ -38,8 +38,8 @@ export interface QuietReaderOptions {
   /** How long the whole read may take: at that moment every question still open ends unanswered. */
   deadlineMs: number
   signal?: AbortSignal
-  /** The reader's own public key, whose bags are read whole (objectReads.ts). It is never sent. */
-  own?: string
+  /** What the read shares between its bags, and its limit (objectReads.ts). */
+  reads?: ObjectReads
 }
 
 /** How a quiet read went: all an answer needs to say what it could not see. */
@@ -80,7 +80,7 @@ export class QuietReader {
 
   constructor(private readonly options: QuietReaderOptions) {
     const once = generateSecretKey()
-    this.reads = new ObjectReads(options.own)
+    this.reads = options.reads ?? new ObjectReads()
     this.relays = new Relays({ urls: [...options.urls], signAuth: async (t) => finalizeEvent(t, once), websocketImplementation: options.websocketImplementation, maxWaitMs: options.maxWaitMs, log: () => {}, silent: true })
     this.timer = setTimeout(() => this.over.abort(`the ${Math.round(options.deadlineMs / 1000)} s this read may take ran out`), options.deadlineMs)
     if (options.signal?.aborted) this.cancel()
@@ -136,10 +136,14 @@ export class QuietReader {
   /** The event a reference names, once a read and within what a read takes in: a public object something placed is made of (scene). Or why there is none. */
   async resolve(ref: Reference): Promise<NostrEvent | 'not found' | 'not asked' | 'too much'> {
     const asking = (): boolean => !this.stopped && this.live.length > 0
-    if (!asking()) return 'not asked'
     const name = `${ref[0]}:${ref[1]}`
-    const ev = await this.reads.event(name, true, () => this.references.resolve(ref))
-    return ev ?? (this.reads.wasRefused(name) ? 'too much' : asking() ? 'not found' : 'not asked')
+    if (!this.reads.has(name)) {
+      if (!asking()) return 'not asked'
+      // Nobody's bag names it, so it counts with what strangers place.
+      await this.reads.take(name, '', () => this.references.resolve(ref))
+      if (!this.reads.has(name)) return 'too much'
+    }
+    return this.reads.get(name) ?? (asking() ? 'not found' : 'not asked')
   }
 
   outcome(): QuietOutcome {
