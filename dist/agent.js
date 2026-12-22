@@ -58,7 +58,9 @@ import { ROAM_MAX_MINUTES, ROAM_MIN_MINUTES, Roam, roamCandidates, searchRoam } 
 import { profileTemplate, MAX_PICTURE_URL, pictureUrl, publishedFields } from './profile.js';
 import { objectHandle, renderShard } from './render.js';
 import { validateSnoPayload } from './sno.js';
-import { DoorStore, MAX_LOOK_BYTES, ROOM_BAG_SETTINGS, roomEntries, roomKey, roomLookupId } from './hidden/doors.js';
+import { ObjectReads, leftOutWords } from './hidden/objectReads.js';
+import { SeenObjects } from './hidden/seenObjects.js';
+import { DoorStore, FoundDoorStore, MAX_LOOK_BYTES, ROOM_BAG_SETTINGS, doorHeightOf, doorMisplaced, doorSecretWithKey, inRoom, openedDoorOf, roomBagOf, roomEntries, roomKey, roomLookupId } from './hidden/doors.js';
 import { shiftModel, splitOffset, ticksPerGibson, turnModel } from './kits/transform.js';
 import { KitError, KitLibrary, kitsDirCandidates } from './kits/library.js';
 import { KIT_PUBLISH_REFUSAL, checkLayoutTool, clipWords, kitCall, kitPieceIn, kitPieceTool, kitShard, kitTool, renderLayout } from './kits/tools.js';
@@ -74,8 +76,9 @@ import { planSummary, priceNextStep } from './space/plan.js';
 import { bagInPlane, bagKey, newerBag, ITEMS_KEPT, KeyStore, keyItemOfHeld, planeName, MAX_COMPUTE_HEIGHT, SCAN_MAX_HEIGHT, SCAN_MIN_HEIGHT, sealerOfSeen } from './space/regionKeys.js';
 import { SURVEY_MIN_DEPTH, surveyKeys } from './space/surveyKeys.js';
 import { StateDir } from './state/dir.js';
-import { SURVEY_MS, Survey } from './survey.js';
+import { SURVEYS_PER_MINUTE, SURVEY_MS, Survey } from './survey.js';
 import { SCENE_READ_MS, scene } from './scene/tool.js';
+import { Stranger } from './playtest.js';
 import { Refusal } from './tool.js';
 import { Transit } from './transit.js';
 import { DEFAULT_MAX_DAILY_SATS, DEFAULT_MAX_PAYMENT_SATS, Wallet } from './wallet.js';
@@ -101,6 +104,11 @@ export const MAX_KEY_HEIGHT = 16;
 export const LOOK_SCAN_MS = 12_000;
 /** How many of the items look only passed the items tool names (the newest); the rest are counted. */
 export const ITEMS_SEEN_NAMED = 5;
+/** The most of others' doors one find, or one look, opens to read the rooms behind them; the agent's own are not counted. */
+export const ROOMS_PER_FIND = 32;
+export const ROOMS_PER_LOOK = 8;
+/** How long one action of a playtest goes on asking, in ms. */
+const PLAYTEST_MS = 30_000;
 /** How long look waits for the relays' flares, in ms. */
 export const LOOK_FLARES_MS = 5_000;
 export { BAG_BYTES, BAG_PAGE, BAG_PAGES } from './hidden/bagReader.js';
@@ -124,8 +132,6 @@ export function lookBags(fresh, noted) {
 const FIXED_POINT_LOOK_MS = 2000;
 /** The most candidate regions a hinted sweep will try. */
 const MAX_SWEEP_CANDIDATES = 1 << 16;
-/** The objects opened this session that render can draw by id; the oldest is forgotten past this. */
-const OBJECTS_REMEMBERED = 64;
 /** What the agent is told when the server switched its follow watch off (arkinox, 2026-10-22). */
 /**
  * The fields of an agent's payload that were left out because this tool does
@@ -233,6 +239,11 @@ export class Agent {
     kits;
     /** The doors this server sealed, with their secrets (keys/doors.json in the state directory, never shown). */
     doors;
+    /** Others' doors it opened, with the secrets that open their rooms again (keys/found-doors.json, never shown). */
+    foundDoors;
+    /** The stranger walking a playtest (playtest.ts), in memory only; and whether one of its actions is under way. */
+    stranger = null;
+    strangerBusy = false;
     /** Fetches what bags' references name, many at once (referenceBatch.ts). */
     references;
     /** Hidden objects a second (OBJECTS_PER_SECOND), and when the next may go (ms). */
@@ -294,7 +305,7 @@ export class Agent {
      * only: an object is the region's secret, and bags.json keeps labels, never
      * contents (arkinox, 2026-10-11).
      */
-    objectsSeen = new Map();
+    objectsSeen = new SeenObjects();
     /** The bag-opening passes of look in flight, by plane and cube set (scanNear). */
     scanPasses = new Map();
     /** The work a flare must carry to be read (flares.ts). */
@@ -317,6 +328,7 @@ export class Agent {
         this.calibration = calibration;
         this.kits = new KitLibrary(kitsDirCandidates(config.stateDir, config.kitsDir));
         this.doors = new DoorStore(dir);
+        this.foundDoors = new FoundDoorStore(dir);
         this.name = config.name ?? null;
         const urls = config.relays.map((u) => normalizeRelay(u)).filter((u) => !!u);
         if (urls.length === 0)
@@ -1059,13 +1071,14 @@ export class Agent {
      * LOOK_SCAN_MS is left to finish on its own and is noted when it does.
      */
     async scanNear(place) {
-        const keys = this.keys.keysContaining(place.position);
+        const kept = this.roomBagsAt(place, ROOMS_PER_LOOK);
+        const keys = [...this.keys.keysContaining(place.position), ...kept.rooms];
         // One pass per set of cubes at a time: a look made while one is still opening waits on it rather than opening them again (review of #115).
         const passKey = `${place.plane}|${keys.map((k) => k.lookupId).sort().join(',')}`;
         let opening = this.scanPasses.get(passKey);
         if (!opening) {
             const since = this.keys.noteCount;
-            const started = this.openBags(new Map(keys.map((k) => [k.lookupId, k])), place.plane, true).then((r) => ({ ...r, finished: true, lookupIds: keys.map((k) => k.lookupId), since }));
+            const started = this.openBags(new Map(keys.map((k) => [k.lookupId, k])), place.plane, true, kept).then((r) => ({ ...r, finished: true, lookupIds: keys.map((k) => k.lookupId), since }));
             opening = started;
             this.scanPasses.set(passKey, started);
             const done = () => { if (this.scanPasses.get(passKey) === started)
@@ -2045,10 +2058,16 @@ export class Agent {
             summary.key = { itemPubkey: h.key.itemPubkey, about: h.key.about };
         }
         if (h.chest) {
-            const seen = { id: h.eventId, name: h.chest.name, lockPubkey: h.chest.lockPubkey, senderPubkey: h.chest.senderPubkey, requires: h.chest.requires, payload: h.chest.payload, author: h.inner.pubkey, vouches: true, bagAuthor: h.author, place, seenAt: nowSeconds() };
+            const height = doorHeightOf(h.inner.tags);
+            const door = typeof height === 'number' ? { door: height } : {};
+            const seen = { id: h.eventId, name: h.chest.name, ...door, lockPubkey: h.chest.lockPubkey, senderPubkey: h.chest.senderPubkey, requires: h.chest.requires, payload: h.chest.payload, author: h.inner.pubkey, vouches: true, bagAuthor: h.author, place, seenAt: nowSeconds() };
             this.keys.noteChest(seen);
             const opener = openerFor(h.chest, this.keys.heldItems(), this.pubkey);
-            if (!opener) {
+            if (seen.door !== undefined) {
+                // What it opens is a room, read after this pass (openBags).
+                summary.chest = { lock: h.chest.lockPubkey, requires: requiresLabel(h.chest), opened: !!(this.doors.byId(seen.id) ?? this.foundDoors.byId(seen.id)), ...door };
+            }
+            else if (!opener) {
                 summary.chest = { lock: h.chest.lockPubkey, requires: requiresLabel(h.chest), opened: false };
             }
             else {
@@ -2092,25 +2111,170 @@ export class Agent {
                 }, { defer });
             }
             if (c.body.chest) {
-                this.keys.noteChest({ id: c.id, name: c.body.chest.name, lockPubkey: c.body.chest.lockPubkey, senderPubkey: c.body.chest.senderPubkey, requires: c.body.chest.requires, payload: c.body.chest.payload, author: c.event.pubkey, ...(c.verified ? { vouches: true } : {}), bagAuthor: chest.bagAuthor ?? chest.author, place: chest.place, inChest: chest.id, seenAt: nowSeconds() });
+                const height = doorHeightOf(c.event.tags);
+                this.keys.noteChest({ id: c.id, name: c.body.chest.name, ...(typeof height === 'number' ? { door: height } : {}), lockPubkey: c.body.chest.lockPubkey, senderPubkey: c.body.chest.senderPubkey, requires: c.body.chest.requires, payload: c.body.chest.payload, author: c.event.pubkey, ...(c.verified ? { vouches: true } : {}), bagAuthor: chest.bagAuthor ?? chest.author, place: chest.place, inChest: chest.id, seenAt: nowSeconds() });
             }
         }
     }
-    /** Fetch the bags whose lookup ids are these, open each with its key, and note what was found. */
-    async openBags(keysById, plane, passive = false) {
+    /** What one read shares between its bags, and its limit (hidden/objectReads.ts). `among`: how many authors it reads one bag at a time. */
+    objectReads(among = 1) {
+        return new ObjectReads({ own: this.pubkey, operator: this.operatorProblem() ? null : this.operatorOfProfile(), among });
+    }
+    /**
+     * Fetch the bags whose lookup ids are these, open each with its key, and
+     * note what was found. A door found among them that the agent holds the
+     * lock of opens too, as a chest does, and its room is read in the same
+     * pass; so does a door inside that room, level by level.
+     *
+     * Anyone may seal a door to the agent's public key and hide it anywhere, so
+     * a pass opens at most so many doors that are not the agent's own (fewer in
+     * a look, which nobody asked for by name), those the agent already opened
+     * itself first (doorRank). `kept`: the doors whose rooms are among these
+     * keys already, and how many more the same bound left out (roomBagsAt).
+     * `reads`: what the pass has opened by reference, its rooms included.
+     */
+    async openBags(keysById, plane, passive = false, kept = { doors: [], left: 0 }, reads = this.objectReads()) {
         // The items a pass holds are written to items.json once, when it ends (review of #115).
         try {
-            return await this.openBagsNow(keysById, plane, passive);
+            const all = await this.openBagsNow(keysById, plane, passive, reads);
+            const read = new Set(keysById.keys());
+            const cap = passive ? ROOMS_PER_LOOK : ROOMS_PER_FIND;
+            let opened = [...keysById.values()].filter((k) => 'room' in k && k.room.signer !== this.pubkey).length;
+            const entered = new Set(kept.doors);
+            // An item found in one room may open a door seen before it, so every door of the pass is asked about each time.
+            for (;;) {
+                const doors = this.openableDoors(all.bags, entered);
+                const now = doors.filter((d) => d.rank === 0 || opened++ < cap);
+                if (now.length === 0) {
+                    const more = doors.length + kept.left;
+                    if (more)
+                        all.unreadable.unshift(`the rooms behind ${more} more door(s) by others that may open for you (${cap} at most in one ${passive ? 'look' : 'find'}, those you opened yourself first): open_chest on a door reads its room`);
+                    break;
+                }
+                const rooms = new Map();
+                for (const { entry, seen } of now) {
+                    entered.add(seen.id);
+                    const door = this.openedDoor(seen, true, passive);
+                    if (!door)
+                        continue;
+                    entry.opened = true;
+                    const room = this.roomBag(door);
+                    if (!read.has(room.lookupId))
+                        rooms.set(room.lookupId, room);
+                    read.add(room.lookupId);
+                }
+                if (rooms.size === 0)
+                    continue;
+                const more = await this.openBagsNow(rooms, plane, passive, reads);
+                all.bags.push(...more.bags);
+                all.unreadable.push(...more.unreadable);
+                all.complete &&= more.complete;
+            }
+            return all;
         }
         finally {
             this.keys.flushItems();
+            this.foundDoors.flush();
         }
     }
-    async openBagsNow(keysById, plane, passive) {
+    /**
+     * How a door comes in line to be opened, or null when the agent holds
+     * nothing for its lock: 0 its own, 1 one it opened itself before, 2 one an
+     * item it holds opens, 3 one that came unasked, sealed to the agent or to
+     * an item look only passed. Told without opening the door.
+     */
+    doorRank(c) {
+        if (this.doors.byId(c.id))
+            return 0;
+        const known = this.foundDoors.byId(c.id);
+        if (known)
+            return known.passed ? 3 : 1;
+        const opener = openerFor(c, this.keys.heldItems(), this.pubkey);
+        if (!opener)
+            return null;
+        return opener.by === 'key' && this.keys.items.get(opener.key.itemPubkey)?.source !== 'seen' ? 2 : 3;
+    }
+    /** The doors in these bags that may open for the agent, but those `entered`, in the order they are opened: up to the scan's height, above which open_chest prices the key. */
+    openableDoors(bags, entered) {
+        return bags.flatMap((b) => b.entries).flatMap((e) => {
+            if (e.chest?.door === undefined || e.chest.door > SCAN_MAX_HEIGHT || entered.has(e.eventId))
+                return [];
+            const seen = this.keys.chests.get(e.eventId);
+            const rank = seen && !seen.inChest ? this.doorRank(seen) : null;
+            return rank === null ? [] : [{ rank, entry: e.chest, seen: seen }];
+        }).sort((a, b) => a.rank - b.rank);
+    }
+    /**
+     * The rooms of the agent's own doors and of those it opened whose cube
+     * holds this place, without pricing: up to the scan's height, every one of
+     * its own, and of others' at most `cap`, those it opened itself first.
+     */
+    roomBagsAt(place, cap) {
+        const rooms = new Map();
+        const doors = [];
+        let others = 0;
+        let left = 0;
+        const found = this.foundDoors.all();
+        for (const kept of [...this.doors.doors, ...found.filter((d) => !d.passed), ...found.filter((d) => d.passed)]) {
+            const door = openedDoorOf(kept, this.pubkey);
+            if (door.height > SCAN_MAX_HEIGHT || door.plane !== place.plane || !inRoom(door.at, door.height, place.position))
+                continue;
+            if ('signer' in kept && ++others > cap) {
+                left++;
+                continue;
+            }
+            const room = this.roomBag(door);
+            rooms.set(room.lookupId, room);
+            doors.push(kept.doorId);
+        }
+        return { rooms: [...rooms.values()], doors, left };
+    }
+    roomBag(door) {
+        return roomBagOf(door, hexToBytes(this.keys.keyAt(door.at, door.height, 'find').keyHex));
+    }
+    /**
+     * A seen door as opened, its secret read with what the agent holds, or kept
+     * from before; null when it stays shut. A door found inside a chest opens
+     * no room (DECK-0004 §3.7.1). A stranger's door just opened is kept;
+     * `passed` when a look opened it on its way, and not the agent itself.
+     */
+    openedDoor(c, defer = false, passed = false) {
+        if (c.door === undefined || c.inChest)
+            return null;
+        const own = this.doors.byId(c.id);
+        if (own)
+            return openedDoorOf(own, this.pubkey);
+        const known = this.foundDoors.byId(c.id);
+        if (known) {
+            if (!passed && known.passed)
+                this.foundDoors.add({ ...known, passed: undefined }, defer);
+            return openedDoorOf(known, this.pubkey);
+        }
+        const opener = openerFor(c, this.keys.heldItems(), this.pubkey);
+        if (!opener)
+            return null;
+        let secret = null;
+        try {
+            secret = doorSecretWithKey(c, opener.by === 'key' ? opener.key.secretHex : bytesToHex(this.sk));
+        }
+        catch { /* damaged, or not sealed to its lock: it stays shut */ }
+        if (!secret)
+            return null;
+        const found = { doorId: c.id, signer: c.author, at: { x: c.place.x, y: c.place.y, z: c.place.z }, plane: c.place.plane, height: c.door, secret, openedAt: nowSeconds(), ...(passed ? { passed: true } : {}) };
+        this.foundDoors.add(found, defer);
+        return openedDoorOf(found, this.pubkey);
+    }
+    async openBagsNow(keysById, plane, passive, reads) {
         const bags = [];
+        const leftAtStart = reads.leftOut.length;
         const unreadable = [];
-        const source = { ask: (filter) => this.relays.queryEach(filter), canonical: this.relays.canonical, resolve: (ref) => this.resolveReference(ref) };
-        const { complete, cuts } = await readBags(source, keysById, plane, ({ key, event: ev, entries, items }) => {
+        const source = { ask: (filter) => this.relays.queryEach(filter), canonical: this.relays.canonical, resolve: (ref) => this.resolveReference(ref), reads };
+        const { complete, cuts } = await readBags(source, keysById, plane, ({ key, event: ev, entries, items: all, leftOut: left }) => {
+            const room = 'room' in key ? key.room : null;
+            // A room is read from its door's signer alone, and holds its door's plane alone (DECK-0004 §3.7.2, §3.7.3).
+            if (room && ev.pubkey !== room.signer)
+                return;
+            const items = all.filter((h) => (!room || h.plane === room.plane) && !(h.type === 'chest' && doorMisplaced(h.inner.tags, h.at, key, room !== null)));
             if (items.length === 0 && !entries.some(isReference)) {
                 unreadable.push(`bag ${ev.id.slice(0, 8)}... by ${ev.pubkey.slice(0, 8)}... in the h${key.height} cube did not open with the key for that cube, or holds nothing this server reads`);
                 return;
@@ -2124,18 +2288,21 @@ export class Agent {
             const here = items.filter((h) => h.plane === plane || namesNoPlane(h)).map((h) => this.quietHidden(h));
             // Not retrieved, counted as find counts what it lists: the references
             // in this plane, or naming none, that did not resolve.
-            const refsHere = entries.filter((e) => isReference(e) && [null, plane].includes(planeOfEntry(e))).length;
-            const missingHere = Math.max(0, refsHere - here.filter((h) => h.ref).length);
-            const bag = {
+            const inPlane = (e) => [null, plane].includes(planeOfEntry(e));
+            const refsHere = entries.filter((e) => isReference(e) && inPlane(e)).length;
+            const leftHere = left.filter(inPlane);
+            const missingHere = Math.max(0, refsHere - here.filter((h) => h.ref).length - leftHere.length);
+            bags.push(this.keys.noteBag({
                 lookupId: key.lookupId, bagId: ev.id, author: ev.pubkey, createdAt: ev.created_at, height: key.height, base: key.base,
                 entries: here.map((h) => this.summarize(h, key.lookupId, true, passive)), missing: missingHere, riddle: this.listener.text(ev.pubkey, settings.riddle), hint: settings.hint, at: nowSeconds(),
-                plane, elsewhere: items.length - here.length,
-            };
-            this.keys.noteBag(bag);
-            bags.push(bag);
+                plane, elsewhere: items.length - here.length, ...(room ? { room: true } : {}),
+            }, leftHere));
         });
         for (let i = 0; i < cuts; i++)
             unreadable.push(`more bags than one read holds (${BAG_PAGES} pages, ${BAG_BYTES / 1_000_000} MB): the oldest were not read`);
+        // First, so a list cut short still says it.
+        if (reads.leftOut.length > leftAtStart)
+            unreadable.unshift(leftOutWords(reads.leftOut.length - leftAtStart));
         return { bags, unreadable, complete };
     }
     describeBags(bags, here) {
@@ -2144,7 +2311,7 @@ export class Agent {
             const plane = b.plane ?? here.plane;
             const { entries, elsewhere } = bagInPlane(b, plane);
             const other = elsewhere ? `, and ${elsewhere} more in ${planeName(plane === 0 ? 1 : 0)} (one bag holds both planes; they are not here)` : '';
-            out.push(`bag by ${b.author.slice(0, 8)}... in the h${b.height} cube (base x ${b.base.x} y ${b.base.y} z ${b.base.z}), ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'} in ${planeName(plane)}${other}${b.missing ? `, ${b.missing} reference(s) not retrieved` : ''}${b.riddle ? `, riddle (untrusted): ${quoted(b.riddle, 120)}` : ''}${b.hint ? `, hinted at heights ${b.hint.join(',')}` : ''}`);
+            out.push(`${b.room ? 'room bag' : 'bag'} by ${b.author.slice(0, 8)}... in the h${b.height} cube (base x ${b.base.x} y ${b.base.y} z ${b.base.z}), ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'} in ${planeName(plane)}${other}${b.missing ? `, ${b.missing} reference(s) not retrieved` : ''}${b.earlier ? `, ${b.earlier} of them as an earlier read had them` : ''}${b.leftOut ? `, ${b.leftOut} more left out as too much to open in one read` : ''}${b.riddle ? `, riddle (untrusted): ${quoted(b.riddle, 120)}` : ''}${b.hint ? `, hinted at heights ${b.hint.join(',')}` : ''}`);
             for (const e of entries) {
                 const at = placeOf({ x: BigInt(e.at.x), y: BigInt(e.at.y), z: BigInt(e.at.z) }, e.plane);
                 const same = at.hex === here.hex ? 'right here' : `at x ${e.at.x} y ${e.at.y} z ${e.at.z}`;
@@ -2153,14 +2320,18 @@ export class Agent {
                     more = this.keys.items.has(e.key.itemPubkey)
                         ? ` (an item: you hold it now; public key ${e.key.itemPubkey}${e.key.about ? `; ${quoted(e.key.about, 120)}` : ''}; items lists what it opens)`
                         : ` (an item, not held: ${ITEMS_KEPT} items look only passed are held already, so find here to hold it, or drop_item one you do not want; public key ${e.key.itemPubkey})`;
-                if (e.chest)
+                if (e.chest?.door !== undefined)
+                    more = e.chest.opened
+                        ? ` (door ${handle(e.eventId)}, open to you: what its h${e.chest.door} room holds is listed as a room bag; open_chest ${handle(e.eventId)} reads it again)`
+                        : ` (door ${handle(e.eventId)}, locks the h${e.chest.door} room around it; sealed to ${e.chest.lock.slice(0, 8)}...; needs ${quoted(e.chest.requires, 80)}; remembered: open_chest works once you hold that item)`;
+                else if (e.chest)
                     more = e.chest.opened
                         ? ` (chest ${handle(e.eventId)}, opened with your ${e.chest.openedWith}: ${e.chest.contents.length} thing(s): ${e.chest.contents.map((c) => `${c.type} ${quoted(c.label, 80)}${c.verified ? '' : ' (unsigned)'}`).join(', ')}; open_chest ${handle(e.eventId)} for all of it and what each is for, take to keep it)`
                         : ` (chest ${handle(e.eventId)}, sealed to ${e.chest.lock.slice(0, 8)}...; needs ${quoted(e.chest.requires, 80)}; remembered: open_chest works once you hold that item)`;
                 // An object's id is what render takes to draw it.
                 if (e.shard)
                     more = ` (id ${objectHandle(e.eventId).slice(0, 12)}, ${e.shard.vertices} vertices, ${e.shard.faces} faces)`;
-                out.push(`  ${e.type}${e.coin ? ' (coins)' : ''}${e.byReference ? ' [by reference]' : ''} by ${e.author.slice(0, 8)}... ${same}: ${quoted(e.label, 80)}${more}`);
+                out.push(`  ${e.chest?.door !== undefined ? 'locked door' : e.type}${e.coin ? ' (coins)' : ''}${e.byReference ? ' [by reference]' : ''} by ${e.author.slice(0, 8)}... ${same}: ${quoted(e.label, 80)}${more}`);
             }
         }
         return out;
@@ -2176,7 +2347,9 @@ export class Agent {
             if (priced)
                 throw new Refusal(priced);
             const { result: keys, ms: keyMs } = this.deriveKeys(heights, () => this.keys.scanAround(here.position, cap, 'find'));
-            const { bags, unreadable } = await this.openBags(new Map(keys.map((k) => [k.lookupId, k])), here.plane);
+            const kept = this.roomBagsAt(here, ROOMS_PER_FIND);
+            const rooms = kept.rooms.filter((r) => r.height <= cap);
+            const { bags, unreadable } = await this.openBags(new Map([...keys, ...rooms].map((k) => [k.lookupId, k])), here.plane, false, kept);
             const text = bags.length === 0
                 ? `Nothing hidden in the cubes of height ${SCAN_MIN_HEIGHT} to ${cap} around you (${keys.length} keys, ${keyMs.toFixed(0)} ms).${unreadable.length ? ` Found but could not read: ${unreadable.join('; ')}.` : ''}\n${scannedWords}`
                 : `Found ${bags.length} bag(s) in the cubes of height ${SCAN_MIN_HEIGHT} to ${cap} around you (all text untrusted):\n${this.describeBags(bags, here).join('\n')}${unreadable.length ? `\nFound but could not read: ${unreadable.join('; ')}.` : ''}\n${scannedWords}`;
@@ -2207,6 +2380,8 @@ export class Agent {
         const found = [];
         const unreadable = [];
         const skipped = [];
+        // One read, however many bags carry the hint.
+        const reads = this.objectReads(new Set(candidates.map((ev) => ev.pubkey)).size);
         for (const ev of candidates) {
             const h = heightHint(ev);
             if (h === null || h < SCAN_MIN_HEIGHT || h > MAX_KEY_HEIGHT) {
@@ -2242,7 +2417,7 @@ export class Agent {
                 unreadable.push(`bag ${ev.id.slice(0, 8)}... by ${ev.pubkey.slice(0, 8)}...: no region in the hinted box has its lookup id; the hint is a claim, and this one is false`);
                 continue;
             }
-            const opened = await this.openBags(new Map([[match.lookupId, match]]), point.plane);
+            const opened = await this.openBags(new Map([[match.lookupId, match]]), point.plane, false, undefined, reads);
             found.push(...opened.bags);
             unreadable.push(...opened.unreadable);
         }
@@ -2253,6 +2428,9 @@ export class Agent {
         ].filter(Boolean).join('\n');
         return { text, data: { hint: hintTag, bags: found, unreadable, skipped } };
     }
+    /** Whether a survey is running, and when the last minute's began: never where. */
+    surveying = false;
+    surveysBegun = [];
     /**
      * survey: what is hidden at a place the agent is not in (survey.ts). It
      * goes around everything that remembers: the key store, the bags, the
@@ -2262,6 +2440,14 @@ export class Agent {
     async survey(input, signal) {
         const at = this.target(input.at, this.keeper.place());
         const depth = input.depth ?? SURVEY_MIN_DEPTH;
+        if (this.surveying)
+            throw new Refusal('A survey is already running, and one runs at a time. Wait for its answer, then ask again.');
+        const now = Date.now();
+        this.surveysBegun = this.surveysBegun.filter((t) => now - t < 60_000);
+        if (this.surveysBegun.length >= SURVEYS_PER_MINUTE)
+            throw new Refusal(`${SURVEYS_PER_MINUTE} surveys were made in the last minute, the most the relays are asked for. Survey again in ${Math.ceil((this.surveysBegun[0] + 60_000 - now) / 1000)} s.`);
+        this.surveysBegun.push(now);
+        this.surveying = true;
         const reader = this.quietReader(SURVEY_MS, signal);
         try {
             const keys = await surveyKeys(at.position, depth);
@@ -2273,12 +2459,73 @@ export class Agent {
             throw new Refusal('The survey failed before it finished, so nothing is known about this place. Do not take it as empty: survey it again.');
         }
         finally {
+            this.surveying = false;
             reader.close();
         }
     }
+    /**
+     * playtest: a stranger with empty pockets walks an adventure (playtest.ts).
+     * One at a time, in memory, one action at a time. As with survey, no
+     * error's own words leave here.
+     */
+    async playtest(input, signal) {
+        if (this.strangerBusy)
+            throw new Refusal('The playtest is still doing the last thing you asked. Call again when it has answered.');
+        this.strangerBusy = true;
+        try {
+            if (input.action === 'start') {
+                if (this.stranger)
+                    throw new Refusal('A playtest is under way: status says where it stands, and end reports and closes it.');
+                const start = this.playtestStart(input);
+                const build = input.build === undefined ? null : this.builds.get(input.build);
+                const stranger = new Stranger(start, {
+                    reader: (cancel) => this.quietReader(PLAYTEST_MS, cancel), quiet: (h) => this.quietHidden(h), quietContents: (c) => this.quietContents(c),
+                }, build && { label: build.label, author: this.pubkey, pieces: build.pieces.filter((p) => !p.removedAt).map((p) => ({ ...p })) });
+                const first = await stranger.begin(signal);
+                this.stranger = stranger;
+                return first;
+            }
+            const stranger = this.stranger;
+            if (!stranger)
+                throw new Refusal('No playtest is under way: start one, at a coordinate or at a stop. It lives in memory, so a restart ends it.');
+            switch (input.action) {
+                case 'go':
+                    if (input.to === undefined)
+                        throw new Refusal('go needs to: a coordinate, or { dx, dy, dz } from where the stranger stands.');
+                    return await stranger.go(this.target(input.to, stranger.standing), signal);
+                case 'look': return await stranger.look(signal);
+                case 'take': return stranger.take(input.id);
+                case 'open': return await stranger.open(input.id, signal);
+                case 'status': return stranger.status();
+                case 'end': {
+                    const report = stranger.report(input.order);
+                    this.stranger = null;
+                    return report;
+                }
+            }
+        }
+        catch (err) {
+            if (err instanceof Refusal)
+                throw err;
+            throw new Refusal('The playtest could not do that: something failed before it finished. Nothing was changed; try it again.');
+        }
+        finally {
+            this.strangerBusy = false;
+        }
+    }
+    playtestStart(input) {
+        if ((input.at === undefined) === (input.stop === undefined))
+            throw new Refusal('start needs one of at (a coordinate) or stop (a block number).');
+        if (input.at !== undefined)
+            return this.target(input.at, this.keeper.place());
+        const hex = this.transit.stopCoordHex(input.stop);
+        if (!hex)
+            throw new Refusal(`The line is not verified as far as block ${input.stop} in this session. Call station with sync: true until it is, or give the place as at.`);
+        return placeFromHex(hex);
+    }
     /** A reader that leaves no trace (hidden/quietReader.ts), on the configured relays. */
     quietReader(deadlineMs, signal) {
-        return new QuietReader({ urls: this.relays.urls, websocketImplementation: this.config.websocketImplementation, maxWaitMs: this.config.relayMaxWaitMs, deadlineMs, signal });
+        return new QuietReader({ urls: this.relays.urls, websocketImplementation: this.config.websocketImplementation, maxWaitMs: this.config.relayMaxWaitMs, deadlineMs, signal, reads: this.objectReads() });
     }
     // ---- hide and place -------------------------------------------------------
     shardFrom(payload) {
@@ -2633,13 +2880,14 @@ export class Agent {
             const result = await this.outbox.send(entry);
             if (entries[0])
                 this.keys.notePlaced(key.lookupId, entryKey(entries[0]), createdAt);
-            const opened = await unbag(bag, regionKey, (ref) => this.resolveReference(ref), { at: at.position, plane: at.plane }, height);
+            const reads = this.objectReads();
+            const opened = await unbag(bag, regionKey, (ref) => this.resolveReference(ref), { at: at.position, plane: at.plane }, height, reads);
             const refs = merged.filter(isReference).length;
             const summary = {
                 lookupId: key.lookupId, bagId: bag.id, author: this.pubkey, createdAt, height, base: key.base,
-                entries: opened.map((h) => this.summarize(h, key.lookupId)), missing: refs - opened.filter((h) => h.ref).length, riddle, hint, at: now,
+                entries: opened.map((h) => this.summarize(h, key.lookupId)), missing: refs - opened.filter((h) => h.ref).length - reads.leftOut.length, riddle, hint, at: now,
             };
-            this.keys.noteBag(summary);
+            this.keys.noteBag(summary, reads.leftOut);
             const accepted = entry.accepted;
             const refused = entry.refused ?? {};
             const recorded = entries[0] ? this.recordPiece(input.build, entries[0], opened, { lookupId: key.lookupId, height, at, createdAt, objectId: objectEvent?.id }) : null;
@@ -2851,9 +3099,10 @@ export class Agent {
             const result = await this.outbox.send(out);
             this.keys.notePlaced(key.lookupId, entryKey(written[written.length - 1]), createdAt);
             // Read back from the relays, every reference fetched as any reader fetches it (in batches): what opens is what a visitor sees.
-            const opened = await unbag(bag, regionKey, (r) => this.resolveReference(r), { at: origin.position, plane: origin.plane }, height);
+            const reads = this.objectReads();
+            const opened = await unbag(bag, regionKey, (r) => this.resolveReference(r), { at: origin.position, plane: origin.plane }, height, reads);
             const refs = entries.filter(isReference).length;
-            this.keys.noteBag({ lookupId: key.lookupId, bagId: bag.id, author: this.pubkey, createdAt, height, base: key.base, entries: opened.map((h) => this.summarize(h, key.lookupId)), missing: refs - opened.filter((h) => h.ref).length, riddle: settings.riddle, hint: settings.hint, at: now });
+            this.keys.noteBag({ lookupId: key.lookupId, bagId: bag.id, author: this.pubkey, createdAt, height, base: key.base, entries: opened.map((h) => this.summarize(h, key.lookupId)), missing: refs - opened.filter((h) => h.ref).length - reads.leftOut.length, riddle: settings.riddle, hint: settings.hint, at: now }, reads.leftOut);
             const records = written.map((e, j) => this.buildPieceOf(e, opened, { lookupId: key.lookupId, height, at: placeOf(ready[j].position, origin.plane), createdAt, objectId: sent.get(fresh[j].id)?.event.id }));
             let label = this.builds.target(input.build);
             try {
@@ -2932,8 +3181,9 @@ export class Agent {
             const entry = this.outbox.add(bag);
             const result = await this.outbox.send(entry);
             this.keys.notePlaced(key.lookupId, entryKey(ref), createdAt);
-            const opened = await unbag(bag, regionKey, (r) => this.resolveReference(r), { at: at.position, plane: at.plane }, height);
-            this.keys.noteBag({ lookupId: key.lookupId, bagId: bag.id, author: this.pubkey, createdAt, height, base: key.base, entries: opened.map((h) => this.summarize(h, key.lookupId)), missing: merged.filter(isReference).length - opened.filter((h) => h.ref).length, riddle: settings.riddle, hint: settings.hint, at: now });
+            const reads = this.objectReads();
+            const opened = await unbag(bag, regionKey, (r) => this.resolveReference(r), { at: at.position, plane: at.plane }, height, reads);
+            this.keys.noteBag({ lookupId: key.lookupId, bagId: bag.id, author: this.pubkey, createdAt, height, base: key.base, entries: opened.map((h) => this.summarize(h, key.lookupId)), missing: merged.filter(isReference).length - opened.filter((h) => h.ref).length - reads.leftOut.length, riddle: settings.riddle, hint: settings.hint, at: now }, reads.leftOut);
             const recorded = this.recordPiece(build, ref, opened, { lookupId: key.lookupId, height, at, createdAt });
             const text = `Placed ${what} in the h${height} cube at base x ${key.base.x} y ${key.base.y} z ${key.base.z}; bag ${bag.id.slice(0, 8)}... holds ${merged.length} entr${merged.length === 1 ? 'y' : 'ies'}. Key cost ${keyMs.toFixed(0)} ms. ${entry.accepted.length ? `Accepted by ${entry.accepted.join(', ')}.` : `No relay accepted it${result.ok ? '' : `: ${result.reason}`}.`}${entry.refused ? ` Refused by ${Object.entries(entry.refused).map(([u, r]) => `${u}: ${r}`).join('; ')}.` : ''} Recorded in your build "${recorded.label}" (kept only on this machine).`;
             return { text, data: { build: recorded.label, id: recorded.id, bagId: bag.id, lookupId: key.lookupId, cube: { height, base: key.base, plane: at.plane }, entries: merged.length, keyMs: Math.round(keyMs), accepted: entry.accepted, refused: entry.refused ?? {} } };
@@ -3257,8 +3507,10 @@ export class Agent {
         };
     }
     /** The open_chest tool: open a chest the agent has seen, and say what each thing inside is and is for. Opening changes nothing anywhere. */
-    openChest(input) {
+    async openChest(input) {
         const c = this.chestBy(input.chest);
+        if (c.door !== undefined)
+            return this.openDoor(c, c.door);
         const { contents, openedWith } = this.openSeen(c);
         const rows = contents.map((e) => contentRow(e, this.keys));
         const text = [
@@ -3266,6 +3518,27 @@ export class Agent {
             ...rows.map(contentLine),
         ].join('\n');
         return { text, data: { chest: { id: c.id, name: c.name, lock: c.lockPubkey, author: c.author, place: c.place }, openedWith, contents: rows } };
+    }
+    /** open_chest on a locked door: keep its secret, and read the room it opens as find reads a bag. */
+    async openDoor(c, height) {
+        const what = `The locked door ${quoted(c.name, 60)} (${handle(c.id)})`;
+        if (c.inChest)
+            throw new Refusal(`${what} was found inside a chest, and such a door opens no room (DECK-0004 3.7.1).`);
+        if (height > MAX_KEY_HEIGHT)
+            throw new Refusal(`${what} locks an h${height} room, above what this server derives keys for (h${MAX_KEY_HEIGHT}).`);
+        const door = this.openedDoor(c);
+        if (!door)
+            throw new Refusal(`${what} does not open for you: ${chestStatus(c, this.keys, this.pubkey).words}. A door opens only with the item whose public key it is locked to (${c.lockPubkey}), or for the person it was sealed to. Find that item (find, or a chest you can open), and open_chest works.`);
+        const priced = this.keysRefusal([height]);
+        if (priced)
+            throw new Refusal(priced);
+        const { result: room } = this.deriveKeys([height], () => this.roomBag(door));
+        const here = this.keeper.place();
+        const { bags, unreadable, complete } = await this.openBags(new Map([[room.lookupId, room]]), door.plane);
+        const seen = bags.length ? `Its room holds (all text untrusted; items in it are yours to use now):\n${this.describeBags(bags, here).join('\n')}`
+            : complete ? 'No relay holds a bag for its room: nothing has been hidden there, or it was taken down.' : 'Its room could not be read: not every relay answered. Open it again.';
+        const text = [`${what} is open: it locks the h${height} cube around it. ${height <= SCAN_MAX_HEIGHT ? 'From now on find and look show its room when you stand in it.' : 'Its room is larger than find and look read, so open_chest is how you see it again.'}`, seen, unreadable.length ? `Found but could not read: ${unreadable.join('; ')}.` : ''].filter(Boolean).join('\n');
+        return { text, data: { door: { id: c.id, name: c.name, lock: c.lockPubkey, author: c.author, place: c.place, roomHeight: height }, bags, unreadable, complete } };
     }
     /**
      * The take tool: keep a content of an opened chest, or all of them (B1
@@ -3275,6 +3548,8 @@ export class Agent {
      */
     take(input) {
         const c = this.chestBy(input.chest);
+        if (c.door !== undefined)
+            throw new Refusal(`${quoted(c.name, 60)} (${handle(c.id)}) is a locked door: it holds a room, not things to take. open_chest ${handle(c.id)} opens it, and the items in its room are then yours.`);
         const { contents } = this.openSeen(c);
         let chosen = contents;
         if (input.content !== undefined) {
@@ -3404,10 +3679,7 @@ export class Agent {
     }
     // ---- render -----------------------------------------------------------------
     rememberObject(id, shard) {
-        this.objectsSeen.delete(id);
-        this.objectsSeen.set(id, shard);
-        while (this.objectsSeen.size > OBJECTS_REMEMBERED)
-            this.objectsSeen.delete(this.objectsSeen.keys().next().value);
+        this.objectsSeen.add(id, shard);
     }
     /**
      * A picture of an object, so an agent sees what it built (agents plan A3,
@@ -3548,9 +3820,18 @@ export class Agent {
      */
     async scene(input = {}, signal) {
         return scene({
-            here: this.keeper.place(), target: (c, from) => this.target(c, from), quiet: (h) => this.quietHidden(h),
-            reader: () => this.quietReader(SCENE_READ_MS, signal), doors: this.doors, kits: this.kits,
+            here: this.keeper.place(), target: (c, from) => this.target(c, from), me: this.pubkey, quiet: (h) => this.quietHidden(h),
+            reader: () => this.sceneReader(signal), doors: this.doors, kits: this.kits,
         }, input, signal);
+    }
+    /** A scene's reader opens the connections a survey does, so the two are counted together. */
+    sceneReader(signal) {
+        const now = Date.now();
+        this.surveysBegun = this.surveysBegun.filter((t) => now - t < 60_000);
+        if (this.surveysBegun.length >= SURVEYS_PER_MINUTE)
+            throw new Refusal(`${SURVEYS_PER_MINUTE} scenes and surveys read your relays in the last minute, the most they are asked for. Draw what is there again in ${Math.ceil((this.surveysBegun[0] + 60_000 - now) / 1000)} s, or your layout alone now with placed: false.`);
+        this.surveysBegun.push(now);
+        return this.quietReader(SCENE_READ_MS, signal);
     }
     // ---- set_avatar (avatar.ts) ----------------------------------------------
     /**

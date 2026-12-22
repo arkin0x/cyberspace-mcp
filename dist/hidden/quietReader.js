@@ -97,9 +97,19 @@ export class QuietReader {
         this.cuts += cuts;
         this.unopened += unopened;
     }
-    /** The event a reference names, or null: a public object something placed is made of (scene). */
-    resolve(ref) {
-        return this.stopped ? Promise.resolve(null) : this.references.resolve(ref).catch(() => null);
+    /** The event a reference names, once a read and within what a read takes in: a public object something placed is made of (scene). Or why there is none. */
+    async resolve(ref) {
+        const asking = () => !this.stopped && this.live.length > 0;
+        const name = `${ref[0]}:${ref[1]}`;
+        if (!this.reads.has(name)) {
+            if (!asking())
+                return 'not asked';
+            // Nobody's bag names it, so it counts with what strangers place.
+            await this.reads.take(name, '', () => this.references.resolve(ref));
+            if (!this.reads.has(name))
+                return 'too much';
+        }
+        return this.reads.get(name) ?? (asking() ? 'not found' : 'not asked');
     }
     outcome() {
         const failed = [...this.failed].map(([url, reason]) => ({ url, reason: quoted(reason, 120) }));

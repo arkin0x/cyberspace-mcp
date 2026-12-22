@@ -3,12 +3,19 @@
 // thread every other tool would wait for it. The thread ends with the job,
 // and its memory with it.
 //
-// One scene is drawn at a time: each holds a double-size frame (about 60 MB
+// One scene is drawn at a time: each holds a double-size frame (about 125 MB
 // for the largest picture), and an agent often runs on a small machine.
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
-import { drawScene } from './draw.js';
-/** The longest one job may draw. The limits in draw.ts keep a real one far under it. */
-const SCENE_MAX_MS = 90_000;
+import { drawScene, SCENE_DRAW_MS } from './draw.js';
+/** The longest one job may take: draw.ts stops drawing at SCENE_DRAW_MS and hands over what it has, so this ends only a thread that is stuck. */
+const SCENE_MAX_MS = SCENE_DRAW_MS + 20_000;
+/**
+ * The thread's own memory, MB: one that outgrows it ends, and the server
+ * goes on. It counts objects and not the arrays a picture is made in, which
+ * are bounded where they are made: by the frame, by the size of a scene's
+ * different objects (gather.ts) and by what is cut (draw.ts).
+ */
+const THREAD_HEAP_MB = 384;
 if (!isMainThread && parentPort && workerData?.cyberspaceScene === true) {
     let answer;
     try {
@@ -36,7 +43,7 @@ function start(job, signal) {
         const source = here.endsWith('.ts');
         const data = { cyberspaceScene: true, job };
         // The job's arrays are copied to it, not moved: an object may be drawn again by the next call.
-        const worker = new Worker(new URL(source ? './thread.ts' : './thread.js', here), { workerData: data, ...(source ? { execArgv: ['--import', 'tsx'] } : {}) });
+        const worker = new Worker(new URL(source ? './thread.ts' : './thread.js', here), { workerData: data, resourceLimits: { maxOldGenerationSizeMb: THREAD_HEAP_MB }, ...(source ? { execArgv: ['--import', 'tsx'] } : {}) });
         const settle = (answer) => {
             clearTimeout(timer);
             signal?.removeEventListener('abort', stop);

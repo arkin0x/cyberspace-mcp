@@ -7,8 +7,10 @@
 // reader (hidden/quietReader.ts), which leaves no trace. And no answer names
 // the place: an answer goes to the model's company and stays in chat history,
 // so every position in one is an offset from the origin the caller gave.
-import { namesNoPlane } from '../hidden/bags.js';
+import { Fetched } from 'sno-core/parts';
+import { entryKey, namesNoPlane, planeOfEntry } from '../hidden/bags.js';
 import { doorHeightOf, regionBase, roomKey, roomLookupId } from '../hidden/doors.js';
+import { leftOutWords } from '../hidden/objectReads.js';
 import { regionKeyAt } from '../hidden/crypto.js';
 import { KitError } from '../kits/library.js';
 import { kitObject, quarters, turnModel } from '../kits/transform.js';
@@ -19,9 +21,10 @@ import { validateSnoPayload } from '../sno.js';
 import { distanceBetween } from '../space/coords.js';
 import { MAX_COMPUTE_HEIGHT, SCAN_MAX_HEIGHT } from '../space/regionKeys.js';
 import { SURVEY_MIN_DEPTH, surveyKeys } from '../space/surveyKeys.js';
+import { unreadEntries, unreadWords } from '../survey.js';
 import { Refusal } from '../tool.js';
 import { withAuthoredConstrain } from '../walkConstrain.js';
-import { Gather } from './gather.js';
+import { Gather, SCENE_MAX_SIZE, sizeOf } from './gather.js';
 import { EYE_OVER_FEET } from './optics.js';
 import { drawInThread } from './thread.js';
 /** Pictures one call returns at most. */
@@ -32,6 +35,9 @@ export const SCENE_LAYOUT_MAX = 1024;
 export const SCENE_READ_MS = 60_000;
 /** How far from the origin a camera may be put, in gibsons: past this a double loses the parts of a gibson, and there is nothing to see. */
 const CAMERA_REACH = 2 ** 24;
+/** Kinds of thing not read that an answer names, and names in its data. */
+const KINDS_NAMED = 8;
+const NAMES_LISTED = 50;
 /** The pictures' sizes. A model is charged for an image by its area, about width x height / 750 tokens. */
 export const SCENE_SIZES = {
     wide: { small: [640, 400], normal: [960, 600], large: [1440, 900] },
@@ -145,22 +151,82 @@ async function gatherPlaced(host, input, origin, reader, gather) {
         const lookupId = roomLookupId(key);
         keys.set(lookupId, { lookupId, keyHex: bytesToHex(key), height: d.height, base: { x: base.x.toString(), y: base.y.toString(), z: base.z.toString() } });
     }
-    const items = [];
-    await reader.read(keys, origin.plane, (bag) => { for (const h of bag.items)
-        if (namesNoPlane(h) || h.plane === origin.plane)
-            items.push(h); });
     const opened = new Set(own.map((d) => d.doorId));
-    let drawn = 0, left = 0;
-    for (const h of items) {
-        const ids = [h.eventId, objectHandle(h.eventId)];
-        if (without.some((w) => ids.some((id) => id.startsWith(w)))) {
-            left++;
-            continue;
+    const there = { drawn: 0, left: 0, doors: own.length, tooMuch: 0, sealed: 0, unread: {} };
+    const held = new Held();
+    await reader.read(keys, origin.plane, (bag) => {
+        if (bag.entries.length === 0)
+            there.sealed++;
+        // Those left out as too much are counted by the reader.
+        const leftOut = new Set(bag.leftOut.map(entryKey));
+        for (const e of unreadEntries(bag)) {
+            if (leftOut.has(entryKey(e)))
+                continue;
+            const plane = planeOfEntry(e);
+            if (plane !== null && plane !== origin.plane)
+                continue;
+            const what = unreadWords(e), key = what in there.unread || Object.keys(there.unread).length < KINDS_NAMED ? what : 'thing of another kind this server does not read';
+            there.unread[key] = (there.unread[key] ?? 0) + 1;
         }
+        for (const h of bag.items) {
+            if (!namesNoPlane(h) && h.plane !== origin.plane)
+                continue;
+            const ids = [h.eventId, objectHandle(h.eventId)];
+            if (without.some((w) => ids.some((id) => id.startsWith(w)))) {
+                there.left++;
+                continue;
+            }
+            held.add(h, bag.event.pubkey === host.me);
+        }
+    });
+    for (const h of held.inOrder()) {
         await gather.hidden(host.quiet(h), doorHeightOf(h.inner.tags) !== null && opened.has(h.eventId));
-        drawn++;
+        there.drawn++;
     }
-    return { drawn, left, doors: own.length };
+    there.tooMuch = held.dropped;
+    return there;
+}
+/** What a thing weighs while it waits to be drawn: its corners and faces, those of what it carries, and something for itself. One that places others counts them too, so it waits for those that do not. */
+function weightOf(h) {
+    const s = h.shard;
+    if (!s)
+        return 100;
+    let n = 100 + sizeOf(s) + (s.parts?.length ?? 0) * 100;
+    for (const o of Object.values(s.objects ?? {}))
+        for (const list of [o?.vertices, o?.faces])
+            if (Array.isArray(list))
+                n += list.length;
+    return n;
+}
+/** The things found, as many as a scene has room for: the agent's own first, then the lightest, so what a stranger made too heavy is what is left out. */
+export class Held {
+    mine = [];
+    others = [];
+    weight = 0;
+    dropped = 0;
+    add(h, mine) {
+        const weight = weightOf(h);
+        if (mine) {
+            this.mine.push({ h, weight });
+            return;
+        }
+        this.others.push({ h, weight });
+        this.weight += weight;
+        if (this.weight > 1.25 * SCENE_MAX_SIZE)
+            this.trim();
+    }
+    trim() {
+        this.others.sort((a, b) => a.weight - b.weight);
+        while (this.weight > SCENE_MAX_SIZE) {
+            this.weight -= this.others.pop().weight;
+            this.dropped++;
+        }
+    }
+    inOrder() {
+        if (this.weight > SCENE_MAX_SIZE)
+            this.trim();
+        return [this.mine, this.others].flatMap((list) => list.sort((a, b) => a.weight - b.weight).map((x) => x.h));
+    }
 }
 const sameBase = (a, b) => a.x === b.x && a.y === b.y && a.z === b.z;
 /** The scene tool. */
@@ -179,18 +245,31 @@ export async function scene(host, input, signal) {
     const quietly = () => (reader ??= host.reader());
     try {
         // What an object places, by its public address (DECK-0003 1.10). One sealed to a place opens only from its own bag, so it is not drawn.
+        let refused = null;
         const gather = new Gather(origin, async (ref) => {
-            const ev = await quietly().resolve(ref);
-            if (!ev || !isAuthentic(ev) || ev.tags.some((t) => t[0] === 'encrypted'))
-                return null;
+            let asked;
             try {
-                return JSON.parse(ev.content);
+                asked = quietly();
+            }
+            catch (err) {
+                refused = err;
+                return 'not asked';
+            }
+            const ev = await asked.resolve(ref);
+            if (typeof ev === 'string')
+                return ev;
+            if (!isAuthentic(ev) || ev.tags.some((t) => t[0] === 'encrypted'))
+                return 'not found';
+            try {
+                return new Fetched(JSON.parse(ev.content), ev.pubkey);
             }
             catch {
-                return null;
+                return 'not found';
             }
         });
         const planned = await gatherPlanned(host, input, gather);
+        if (refused)
+            throw refused;
         const there = placed ? await gatherPlaced(host, input, origin, quietly(), gather) : null;
         const read = there ? quietly().outcome() : null;
         const job = { ...gather.out, shots, shape, width: size[0], height: size[1], time };
@@ -230,8 +309,12 @@ function report({ job, pictures, planned, there, read, gather, size, seconds, do
             warnings.push(f.a === f.b ? `${name(f.a)} has faces of two colours in one plane (${percent(f.share)} of the picture): they will flicker. Move one a little` : `${name(f.a)} and ${name(f.b)} have faces in one plane (${percent(f.share)} of the picture): they will flicker. Move one a little`);
         if (p.flicker.length > 5)
             warnings.push(`${p.flicker.length - 5} more pairs flicker`);
+        if (p.partly.length)
+            warnings.push(`${names(p.partly)} ${p.partly.length === 1 ? 'is' : 'are'} too heavy to draw whole: what is missing of ${p.partly.length === 1 ? 'it' : 'them'} a player may see`);
         if (p.leftOut)
-            warnings.push(`${p.leftOut} thing(s) farther off were left out: too much to draw. A player sees them`);
+            warnings.push(`${p.leftOut} thing(s) were left out: too much to draw. A player may see them`);
+        if (p.unchecked)
+            warnings.push('there are too many faces round the camera to say whether it is inside something');
         if (p.glow && p.glow.drawn < p.glow.wanted)
             warnings.push(`a visitor's screen has room for the glow of ${p.glow.drawn} of the ${p.glow.wanted} glowing points in view, and is drawn so here`);
         return { p, warnings };
@@ -250,9 +333,18 @@ function report({ job, pictures, planned, there, read, gather, size, seconds, do
             ...Object.entries(notDrawn.boxes).map(([what, n]) => `${n} ${what}(s) as they look (a blue one-gibson box stands for each)`),
             ...(notDrawn.sounds ? [`${notDrawn.sounds} sound(s)`] : []),
             ...(notDrawn.parts ? [`${notDrawn.parts} object(s) placed inside others, not found on your relays`] : []),
+            ...(notDrawn.partsNotAsked ? [`${notDrawn.partsNotAsked} object(s) placed inside others that no relay was asked for: the time ran out, or no relay was left`] : []),
+            ...(notDrawn.partsUnread ? [`${notDrawn.partsUnread} object(s) placed inside others that this server cannot read or that are nested too deep`] : []),
+            ...(notDrawn.partsCut ? [`some of what ${notDrawn.partsCut} object(s) place: more than a scene draws`] : []),
+            ...(notDrawn.tooHeavy + (there?.tooMuch ?? 0) ? [`${notDrawn.tooHeavy + (there?.tooMuch ?? 0)} thing(s) too heavy for a scene, the heaviest at the place`] : []),
+            ...(there?.sealed ? [`${there.sealed} bag(s) here that did not open with their cube's key`] : []),
+            ...Object.entries(there?.unread ?? {}).map(([what, n]) => `${n} ${what}`),
             ...(there ? [`${doors === 'open' ? '' : 'what is behind locked doors (doors: "open" shows the rooms of your own); '}bags outside the h${SCAN_MAX_HEIGHT} cube that holds the origin, and small ones survey would miss`] : ['whatever is already there (placed: false)']),
         ].join('; ')}.`,
-        ...(read && !read.whole ? [`NOT EVERY RELAY ANSWERED IN FULL, so something already placed may be missing: ${[...read.failed.map((f) => f.url), ...(read.unasked ? [`${read.unasked} cubes not asked about`] : []), ...(read.cuts ? ['more bags than one read takes'] : [])].join(', ')}.`] : []),
+        ...(read && !read.whole ? [`NOT ALL THAT IS THERE WAS READ, so something already placed may be missing: ${[
+                ...read.failed.map((f) => `${f.url} did not answer in full`), ...(read.unasked ? [`${read.unasked} cubes no relay was asked about`] : []), ...(read.unopened ? [`${read.unopened} bag(s) there was no time to open`] : []),
+                ...(read.leftOut ? [leftOutWords(read.leftOut, 'they are not in the pictures')] : []), ...(read.cuts ? ['more bags than one read takes'] : []),
+            ].join('; ')}.`] : []),
         `Drawn in ${seconds.toFixed(1)} s${read ? `, after ${read.seconds.toFixed(1)} s of reading` : ''}. Each picture is ${size[0]} by ${size[1]}, about ${imageTokens(size)} tokens.`,
     ].join('\n');
     return {
@@ -263,7 +355,7 @@ function report({ job, pictures, planned, there, read, gather, size, seconds, do
             pictures: views.map(({ p, warnings }) => ({
                 view: p.view, camera: p.camera, yaw: p.yaw, pitch: p.pitch, ...(p.distance !== undefined ? { distance: p.distance } : {}), ...(p.feet ? { feet: p.feet } : {}), degrees: { across: p.across, tall: p.tall }, fog: p.fog, warnings,
                 seen: p.seen.map((s) => ({ name: things[s.thing].name, planned: things[s.thing].planned, at: things[s.thing].at, share: s.share, distance: s.distance, across: s.at[0], down: s.at[1] })), shown: p.shown,
-                covered: p.covered.map((i) => things[i].name), fogged: p.fogged, leftOut: p.leftOut, filled: p.filled, faces: p.faces, ...(p.glow ? { glow: p.glow } : {}), ms: Math.round(p.ms), pngBytes: p.png.byteLength,
+                covered: p.covered.slice(0, NAMES_LISTED).map((i) => things[i].name), fogged: p.fogged, leftOut: p.leftOut, partly: p.partly.slice(0, NAMES_LISTED).map((i) => things[i].name), filled: p.filled, faces: p.faces, ...(p.glow ? { glow: p.glow } : {}), ms: Math.round(p.ms), pngBytes: p.png.byteLength,
             })),
             eyeOverFeet: EYE_OVER_FEET, seconds: Number(seconds.toFixed(2)),
         },

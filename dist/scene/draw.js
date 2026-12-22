@@ -18,6 +18,12 @@
 //   3. see-through faces, farthest object first, then corner dots and points;
 //   4. halved to the picture's size, which smooths the edges;
 //   5. halos, then the bloom of lines and dots, then linear light to sRGB.
+//
+// What stands at a place is mostly other people's, and one object can place
+// thousands more. So nothing here grows with the copies of an object: they
+// share its arrays, and its corners are moved to the camera in one buffer
+// used over and over. And every stage has an allowance (allowance.ts) that
+// its innermost loops spend, so a picture takes seconds whatever is in it.
 // The double-size frame stands for the player's own screen, and widths the
 // app gives in screen pixels are taken at that scale, so a picture is their
 // screen made smaller, not a smaller screen.
@@ -25,15 +31,41 @@
 // It runs on a thread (thread.ts). It knows no coordinate and no key.
 import { composeRender, motionPose, newPose, phaseAt } from 'sno-core/anim';
 import { clipMesh } from 'sno-core/clip';
-import { faceEdges } from 'sno-core/outline';
 import { encodePng } from '../png.js';
+import { Allowance, inTurn } from './allowance.js';
 import { BACKGROUND, BLOOM, CORNERS_BELOW_PX, CORNER_DISC, CORNER_OPACITY, EYE_FOG, EYE_OVER_FEET, POINT_DISC, POINT_MIN_PX, SCREENS, BOX_BELOW_PX, cameraNear, distanceShare, facingShare, fogShare, headlampReach, orbitFog, smoothstep, toSrgbByte, verticalFov, zoomFor, } from './optics.js';
-/** Faces one picture draws at most, nearest objects first. render's 100,000 is for one object; a real city of kit pieces has more. */
-export const SCENE_MAX_FACES = 600_000;
-/** Double-size pixels one picture's faces may cover between them: a few seconds of drawing. Nearest objects first; the rest are left out and counted. */
-export const SCENE_MAX_FILL = 400_000_000;
+/** What one picture's solid faces and opaque lines may cost, in double-size pixels tried: a few seconds of drawing. */
+export const SCENE_MAX_WORK = 350_000_000;
+/** What a face costs before its pixels: a picture holds a million small ones. render's 100,000 is for one object; a real city of kit pieces has more. */
+const FACE_WORK = 250;
+/** ... and one that is behind the camera. */
+const PASSED_WORK = 60;
+/** The same for see-through objects, and for dots, whose pixels are dearer. */
+const GLASS_MAX_WORK = 200_000_000;
+const DOTS_MAX_WORK = 200_000_000;
+/** ... and what a pixel costs where two faces meet at one depth. */
+const TOGETHER_WORK = 8;
+const LINE_WORK = 150;
+const DOT_WORK = 60;
+const DOT_PIXEL_WORK = 8;
 /** Halo pixels one picture draws at most, at the picture's size. */
-const HALO_MAX_FILL = 40_000_000;
+const HALO_MAX_WORK = 40_000_000;
+/** Glowing points looked at to share the glow out. */
+const HALO_MAX_POINTS = 20_000_000;
+/** The part of a stage one thing gets before all the others have had their turn. */
+const THING_SHARE = 1 / 32;
+/** ... of the see-through ones, whose order shows: heavy enough to wait is rare. */
+const GLASS_SHARE = 1 / 8;
+/** Corners a scene's objects may have between them once cut at their cubes: each cut one is a shape of its own. */
+const SCENE_MAX_CUT = 1_500_000;
+/** Points measured one by one to find how far turned objects reach; past it, the turned box of the object does. */
+const SCENE_MAX_MEASURED = 5_000_000;
+/** Faces one picture looks at to say whether the camera stands on, in or against something. */
+const PROBE_MAX_FACES = 2_000_000;
+/** Pairs of pieces the flicker check keeps count of. */
+const FLICKER_MAX_PAIRS = 20_000;
+/** How long a job may draw, ms, shared out between its pictures; what is not drawn by then is left out. */
+export const SCENE_DRAW_MS = 30_000;
 /** The frame's faces remember what they belong to in arrays this long, grown as needed. */
 const FACES_AT_FIRST = 16_384;
 /** The frame is drawn this many times the picture's size on each axis. */
@@ -77,37 +109,47 @@ function pieceMatrix(piece, models, time) {
     const stand = [k, 0, 0, 0, 0, k, 0, 0, 0, 0, k, 0, x, y, -z, 1];
     return m ? mul4(stand, m) : stand;
 }
-function stackDots(positions, colorOf, order) {
+function stackDots(positions, colors, colorOf, order) {
     const n = order ? order.length : positions.length / 3;
-    const slots = new Map();
-    const first = [];
-    const stacks = [];
-    const sum = [];
+    const slots = slotsFor(n);
+    const first = new Uint32Array(n), stacks = new Float32Array(n), sum = new Float64Array(n * 3);
+    let count = 0;
     for (let i = 0; i < n; i++) {
-        const v = order ? order[i] : i;
-        const key = `${positions[v * 3]},${positions[v * 3 + 1]},${positions[v * 3 + 2]}`;
-        let s = slots.get(key);
-        if (s === undefined) {
-            s = first.length;
-            slots.set(key, s);
-            first.push(v);
-            stacks.push(0);
-            sum.push(0, 0, 0);
+        const v = (order ? order[i] : i) * 3;
+        // + 0: a corner at -0 is at 0.
+        const x = positions[v] + 0, y = positions[v + 1] + 0, z = positions[v + 2] + 0;
+        HASHED[0] = x;
+        HASHED[1] = y;
+        HASHED[2] = z;
+        let at = mix(mix(HASHED_BITS[0], HASHED_BITS[1]), HASHED_BITS[2]) & (slots.length - 1);
+        let s = slots[at];
+        while (s >= 0 && (positions[first[s] * 3] !== x || positions[first[s] * 3 + 1] !== y || positions[first[s] * 3 + 2] !== z)) {
+            at = (at + 1) & (slots.length - 1);
+            s = slots[at];
         }
-        const c = colorOf(i);
+        if (s < 0) {
+            s = slots[at] = count++;
+            first[s] = v / 3;
+        }
+        const c = colorOf(i) * 3;
         stacks[s]++;
         for (let k = 0; k < 3; k++)
-            sum[s * 3 + k] += c[k];
+            sum[s * 3 + k] += colors[c + k];
     }
-    const out = { positions: new Float32Array(first.length * 3), colors: new Float32Array(first.length * 3), stacks: Float32Array.from(stacks) };
-    first.forEach((v, s) => {
+    const out = { positions: new Float32Array(count * 3), colors: new Float32Array(count * 3), stacks: stacks.slice(0, count) };
+    for (let s = 0; s < count; s++)
         for (let k = 0; k < 3; k++) {
-            out.positions[s * 3 + k] = positions[v * 3 + k];
+            out.positions[s * 3 + k] = positions[first[s] * 3 + k];
             out.colors[s * 3 + k] = sum[s * 3 + k] / stacks[s];
         }
-    });
     return out;
 }
+const HASHED = new Float32Array(3), HASHED_BITS = new Int32Array(HASHED.buffer);
+/** Odd numbers nobody knows beforehand, so nobody can write an object whose corners all fall in one slot. */
+const [ODD_A, ODD_B] = [0, 1].map(() => (Math.random() * 2 ** 32) | 1);
+const mix = (a, b) => { const h = Math.imul(a ^ (a >>> 15), ODD_A) ^ Math.imul(b ^ (b >>> 13), ODD_B); return h ^ (h >>> 16); };
+/** An empty table with room for `n`, a power of two long: -1 is free. */
+const slotsFor = (n) => new Int32Array(2 ** Math.ceil(Math.log2(Math.max(4, n * 2)))).fill(-1);
 const apply = (m, x, y, z) => [m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13], m[2] * x + m[6] * y + m[10] * z + m[14]];
 const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const len = (v) => Math.hypot(v[0], v[1], v[2]);
@@ -116,24 +158,45 @@ const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 /** Between cyberspace's axes and the render frame: z negated, never -0. */
 export const flip = (v) => [v[0], v[1], 0 - v[2]];
-function boxOf(positions, m) {
-    if (positions.length === 0)
+/** The box of some points moved by a matrix, or as they are. */
+function boxOf(p, m) {
+    if (p.length === 0)
         return null;
     const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
-    for (let i = 0; i < positions.length; i += 3) {
-        const p = apply(m, positions[i], positions[i + 1], positions[i + 2]);
+    for (let i = 0; i < p.length; i += 3)
         for (let k = 0; k < 3; k++) {
-            if (p[k] < lo[k])
-                lo[k] = p[k];
-            if (p[k] > hi[k])
-                hi[k] = p[k];
+            const v = m ? m[k] * p[i] + m[4 + k] * p[i + 1] + m[8 + k] * p[i + 2] + m[12 + k] : p[i + k];
+            if (v < lo[k])
+                lo[k] = v;
+            if (v > hi[k])
+                hi[k] = v;
         }
-    }
     return { lo, hi };
 }
-/** Every piece stood in the world at this moment, cut at the cube it is sealed to. Pieces that draw nothing are dropped. */
-function standAll(job) {
+const ownBoxes = new WeakMap();
+/** The box of a model stood in the world. Its own box turned by quarters is exact, and most are; a model turned otherwise is measured point by point while `left` lasts, and past that its own box turned holds it. */
+function boxIn(positions, m, measured) {
+    let own = ownBoxes.get(positions);
+    if (!own) {
+        const box = boxOf(positions, null);
+        if (!box)
+            return null;
+        ownBoxes.set(positions, (own = box));
+    }
+    const tiny = 1e-9 * scaleOf(m);
+    const square = [0, 1, 2].every((k) => [m[k], m[4 + k], m[8 + k]].filter((v) => Math.abs(v) > tiny).length <= 1);
+    if (!square && measured.left >= positions.length / 3) {
+        measured.left -= positions.length / 3;
+        return boxOf(positions, m);
+    }
+    const { lo, hi } = own;
+    return boxOf(Float32Array.from([0, 1, 2, 3, 4, 5, 6, 7].flatMap((n) => [n & 4 ? hi[0] : lo[0], n & 2 ? hi[1] : lo[1], n & 1 ? hi[2] : lo[2]])), m);
+}
+/** Every piece stood in the world at this moment, cut at the cube it is sealed to. Pieces that draw nothing are dropped. `short` gets the things there was no room or time to stand. */
+function standAll(job, deadline, short) {
     const out = [];
+    const measured = { left: SCENE_MAX_MEASURED };
+    let cuts = SCENE_MAX_CUT;
     /** How many pieces each thing is: one that places others keeps its own form. */
     const made = new Map();
     for (const piece of job.pieces)
@@ -142,10 +205,14 @@ function standAll(job) {
         const model = job.models[piece.model];
         if (model.opacity === 0 && !model.glow)
             continue;
+        if (performance.now() > deadline) {
+            short.add(piece.thing);
+            continue;
+        }
         let matrix = pieceMatrix(piece, job.models, job.time);
         let { positions, colors, faceColors } = model;
         let faces = model.faces;
-        let box = boxOf(positions, matrix);
+        let box = boxIn(positions, matrix, measured);
         if (!box)
             continue;
         if (piece.clip) {
@@ -153,6 +220,13 @@ function standAll(job) {
             if ([0, 1, 2].some((k) => box.hi[k] < walls.min[k] || box.lo[k] > walls.max[k]))
                 continue;
             if ([0, 1, 2].some((k) => box.lo[k] < walls.min[k] || box.hi[k] > walls.max[k])) {
+                // Weighed before it is made: an object that hangs out of its cube is a new shape wherever it stands.
+                const corners = model.faces.length || positions.length / 3;
+                if (corners > cuts) {
+                    short.add(piece.thing);
+                    continue;
+                }
+                cuts -= corners;
                 const cut = cutAt(model, matrix, walls);
                 positions = cut.positions;
                 colors = cut.colors;
@@ -214,7 +288,7 @@ function anglesTo(d) {
     const flat = Math.hypot(d[0], d[2]);
     return { yaw: flat < 1e-9 ? 0 : (Math.atan2(d[0], -d[2]) * 180) / Math.PI, pitch: (Math.atan2(d[1], flat) * 180) / Math.PI };
 }
-function cameraFor(shot, solids, shape) {
+function cameraFor(shot, solids, shape, probing) {
     const screen = SCREENS[shape];
     const tanY = Math.tan((verticalFov(screen.width, screen.height) * Math.PI) / 360);
     const tanX = (tanY * screen.width) / screen.height;
@@ -246,7 +320,7 @@ function cameraFor(shot, solids, shape) {
     // A walker is a point at the middle of its gibson, drawn standing on a face up to a gibson under it (ONOSENDAI walkFluid.ts groundFluid), and with none, on the gibson's own floor.
     const from = shot.from ?? (shot.approach && all ? approachTo(all, tanX, tanY) : [0, 0, 0]);
     const point = flip([from[0] + 0.5, from[1] + 0.5, from[2] + 0.5]);
-    const ground = groundUnder(point, solids);
+    const ground = groundUnder(point, solids, probing);
     const at = [point[0], (ground ?? point[1] - 0.5) + EYE_OVER_FEET, point[2]];
     let yaw = shot.yaw ?? 0, pitch = shot.pitch ?? 0;
     const target = shot.toward ? flip(shot.toward) : shot.yaw === undefined && shot.pitch === undefined && all && [0, 1, 2].some((k) => at[k] < all.lo[k] || at[k] > all.hi[k]) ? middle : null;
@@ -283,6 +357,17 @@ function eachFace(s, visit) {
     for (let f = 0; f + 2 < faces.length; f += 3)
         visit(corner(faces[f]), corner(faces[f + 1]), corner(faces[f + 2]));
 }
+/** The solids to ask about, the lightest first, as far as `probing` lasts. */
+function probed(solids, probing, near) {
+    return solids.filter((s) => s.model.mode === 'solid' && near(s)).sort((a, b) => a.faces.length - b.faces.length).filter((s) => {
+        if (s.faces.length / 3 > probing.left) {
+            probing.short = true;
+            return false;
+        }
+        probing.left -= s.faces.length / 3;
+        return true;
+    });
+}
 /** How far along `dir` a ray from `o` meets a face, and whether it meets the face's back; null for a miss. */
 function meets(o, dir, a, b, c) {
     const e1 = sub(b, a), e2 = sub(c, a), h = cross(dir, e2), det = dot(e1, h);
@@ -301,11 +386,9 @@ function meets(o, dir, a, b, c) {
 /** A gibson, and a hair for a face exactly that far down: the top of the gibson under a walker's. */
 const UNDERFOOT = 1 + 1e-4;
 /** The height of the highest solid face up to a gibson under a walker's point, or null. */
-function groundUnder(p, solids) {
+function groundUnder(p, solids, probing) {
     let best = null;
-    for (const s of solids) {
-        if (!s.model.solid || s.model.mode !== 'solid' || p[0] < s.lo[0] || p[0] > s.hi[0] || p[2] < s.lo[2] || p[2] > s.hi[2] || s.lo[1] > p[1] || s.hi[1] < p[1] - UNDERFOOT)
-            continue;
+    for (const s of probed(solids, probing, (s) => s.model.solid && p[0] >= s.lo[0] && p[0] <= s.hi[0] && p[2] >= s.lo[2] && p[2] <= s.hi[2] && s.lo[1] <= p[1] && s.hi[1] >= p[1] - UNDERFOOT)) {
         eachFace(s, (a, b, c) => {
             const hit = meets(p, [0, -1, 0], a, b, c);
             if (hit && hit.t <= UNDERFOOT && (best === null || p[1] - hit.t > best))
@@ -317,11 +400,9 @@ function groundUnder(p, solids) {
 /** Rays that run along no wall anyone builds. */
 const PROBES = [[1, 0.13, 0.07], [-1, 0.11, -0.17], [0.09, 1, 0.12], [-0.14, -1, 0.08], [0.12, -0.07, 1], [-0.08, 0.15, -1]];
 /** The things a point is inside of: every way out meets the back of one of their faces first. */
-function insideOf(p, solids) {
+function insideOf(p, solids, probing) {
     const out = new Set();
-    for (const s of solids) {
-        if (s.model.mode !== 'solid' || s.faces.length < 12 || [0, 1, 2].some((k) => p[k] < s.lo[k] || p[k] > s.hi[k]))
-            continue;
+    for (const s of probed(solids, probing, (s) => s.faces.length >= 12 && [0, 1, 2].every((k) => p[k] >= s.lo[k] && p[k] <= s.hi[k]))) {
         const first = PROBES.map(() => ({ t: Infinity, back: false }));
         eachFace(s, (a, b, c) => PROBES.forEach((dir, i) => { const hit = meets(p, dir, a, b, c); if (hit && hit.t < first[i].t)
             first[i] = hit; }));
@@ -345,6 +426,13 @@ function frameOf(W, H) {
     kept.light.fill(0);
     kept.face.fill(-1);
     return kept;
+}
+const SRGB_STEPS = 16384;
+let srgb = null;
+/** Linear light as the number a screen shows, looked up. */
+function byte(x) {
+    srgb ??= Float32Array.from({ length: SRGB_STEPS + 1 }, (_, i) => toSrgbByte(i / SRGB_STEPS));
+    return srgb[x >= 1 ? SRGB_STEPS : x <= 0 ? 0 : (x * SRGB_STEPS + 0.5) | 0];
 }
 const SHADES = 4096;
 /** Two depths nearer than this, in one over cells, are one depth to a player's 24-bit buffer: 1 / (near plane x 2^24). */
@@ -372,13 +460,15 @@ class Painter {
     flicker = new Map();
     /** Double-size pixels each piece shows that no face id says: see-through faces, lines, dots. */
     extra;
-    filled = 0;
+    /** What the stage being drawn may still cost; every method adds what it did. Its callers ask between shapes, so the most one can overrun is a shape's own pixels in the frame. */
+    work;
     /** `perDot`: double-size pixels to one of the app's own. */
-    constructor(frame, cam, pieces, perDot) {
+    constructor(frame, cam, pieces, perDot, work) {
         this.frame = frame;
         this.cam = cam;
         this.pieces = pieces;
         this.perDot = perDot;
+        this.work = work;
         const { W, H } = frame;
         this.W = W;
         this.H = H;
@@ -401,16 +491,20 @@ class Painter {
      * `opacity` under 1 blends it over what is there and leaves the depth alone.
      */
     polygon(v, n, piece, facing, normal, opacity) {
-        const id = this.count++;
-        if (id === this.facePiece.length) {
-            const pieces = new Uint32Array(id * 2), normals = new Float32Array(id * 6);
-            pieces.set(this.facePiece);
-            normals.set(this.normals);
-            this.facePiece = pieces;
-            this.normals = normals;
+        this.work.spent += FACE_WORK;
+        // Nothing is asked later about which see-through face a pixel shows.
+        const id = opacity === 1 ? this.count++ : -1;
+        if (id >= 0) {
+            if (id === this.facePiece.length) {
+                const pieces = new Uint32Array(id * 2), normals = new Float32Array(id * 6);
+                pieces.set(this.facePiece);
+                normals.set(this.normals);
+                this.facePiece = pieces;
+                this.normals = normals;
+            }
+            this.facePiece[id] = piece;
+            this.normals.set(normal, id * 3);
         }
-        this.facePiece[id] = piece;
-        this.normals.set(normal, id * 3);
         for (let k = 1; k + 1 < n; k++)
             this.triangle(v, 0, k * 6, (k + 1) * 6, id, piece, facing, opacity);
     }
@@ -427,6 +521,7 @@ class Painter {
         const top = Math.max(0, Math.ceil(Math.min(ya, yb, yc) - 0.5)), bottom = Math.min(H - 1, Math.floor(Math.max(ya, yb, yc) - 0.5));
         if (top > bottom)
             return;
+        let tried = (bottom - top + 1) * 4;
         const inv = 1 / area;
         // Each corner's weight is linear across the screen: w = wx x + wy y + w0.
         const ax = (yb - yc) * inv, ay = (xc - xb) * inv, a0 = (xb * yc - xc * yb) * inv;
@@ -464,7 +559,8 @@ class Painter {
             const left = Math.max(0, Math.ceil(from - 0.5)), right = Math.min(W - 1, Math.floor(to - 0.5));
             if (left > right)
                 continue;
-            this.filled += right - left + 1;
+            // A gradient's pixels take twice as long.
+            tried += (right - left + 1) * (flat ? 1 : 2);
             const zRow = zy * y + z0, ry = rayY[py] + 1;
             let k = py * W + left;
             for (let px = left; px <= right; px++, k++) {
@@ -505,9 +601,11 @@ class Painter {
                 }
             }
         }
+        this.work.spent += tried;
     }
     /** Two faces at one depth in one pixel: counted when they lie in one plane and their colours tell apart. */
     together(id, k, facing, z, ray, v, a, b, c, wa, wb) {
+        this.work.spent += TOGETHER_WORK;
         const was = this.frame.face[k];
         const n = this.normals;
         if (was === id || Math.abs(n[id * 3] * n[was * 3] + n[id * 3 + 1] * n[was * 3 + 1] + n[id * 3 + 2] * n[was * 3 + 2]) < 0.9999)
@@ -516,12 +614,14 @@ class Painter {
         const wc = 1 - wa - wb;
         let apart = 0;
         for (let ch = 0; ch < 3; ch++)
-            apart = Math.max(apart, Math.abs(toSrgbByte((wa * v[a + 3 + ch] + wb * v[b + 3 + ch] + wc * v[c + 3 + ch]) * s) - toSrgbByte(this.frame.rgb[k * 3 + ch])));
+            apart = Math.max(apart, Math.abs(byte((wa * v[a + 3 + ch] + wb * v[b + 3 + ch] + wc * v[c + 3 + ch]) * s) - byte(this.frame.rgb[k * 3 + ch])));
         if (apart < 8)
             return;
         const p = this.facePiece[id], q = this.facePiece[was];
         const key = Math.min(p, q) * this.pieces + Math.max(p, q);
-        this.flicker.set(key, (this.flicker.get(key) ?? 0) + 1);
+        const had = this.flicker.get(key);
+        if (had !== undefined || this.flicker.size < FLICKER_MAX_PAIRS)
+            this.flicker.set(key, (had ?? 0) + 1);
     }
     /** Lay a colour over one pixel as the app's ordinary blend does, light and all: this is what blooms. */
     over(k, r, g, b, a) {
@@ -543,9 +643,11 @@ class Painter {
         const u0 = steep ? ya : xa, u1 = steep ? yb : xb, s0 = steep ? xa : ya, s1 = steep ? xb : yb;
         const long = steep ? H : W, wide = steep ? W : H;
         const span = u1 - u0;
+        this.work.spent += LINE_WORK;
         if (Math.abs(span) < 1e-6)
             return;
         const lo = Math.max(0, Math.ceil(Math.min(u0, u1) - 0.5)), hi = Math.min(long - 1, Math.floor(Math.max(u0, u1) - 0.5));
+        this.work.spent += Math.max(0, hi - lo + 1) * 4 * (width + 2);
         for (let u = lo; u <= hi; u++) {
             const t = (u + 0.5 - u0) / span;
             const s = s0 + (s1 - s0) * t;
@@ -560,7 +662,6 @@ class Painter {
                     continue;
                 const px = steep ? q : u, py = steep ? u : q;
                 const k = py * W + px;
-                this.filled++;
                 if (z < iz[k] - SAME_DEPTH)
                     continue;
                 const shade = this.shade(Math.sqrt(this.rayX[px] + this.rayY[py] + 1) / z);
@@ -580,6 +681,7 @@ class Painter {
         const z = 1 / depth;
         const cx = W / 2 + x * z * this.fx, cy = H / 2 - y * z * this.fy;
         const half = size / 2;
+        this.work.spent += DOT_WORK;
         if (cx + half < 0 || cy + half < 0 || cx - half > W || cy - half > H)
             return;
         const shade = this.shade(Math.hypot(x, y, depth));
@@ -587,7 +689,7 @@ class Painter {
             return;
         const edge = Math.min(0.5, Math.max(0.04, 2 / Math.max(size / this.perDot, 1)));
         const x0 = Math.max(0, Math.floor(cx - half)), x1 = Math.min(W - 1, Math.floor(cx + half)), y0 = Math.max(0, Math.floor(cy - half)), y1 = Math.min(H - 1, Math.floor(cy + half));
-        this.filled += (x1 - x0 + 1) * (y1 - y0 + 1);
+        this.work.spent += (x1 - x0 + 1) * (y1 - y0 + 1) * DOT_PIXEL_WORK;
         for (let py = y0; py <= y1; py++) {
             const tall = Math.min(py + 1, cy + half) - Math.max(py, cy - half);
             for (let px = x0; px <= x1; px++) {
@@ -640,12 +742,13 @@ function clipNear(v, n, near, out) {
     return m;
 }
 /** Draws one shot. `solids` is what standAll made. */
-function drawShot(shot, job, solids) {
+function drawShot(shot, job, solids, deadline, unstood) {
     const t0 = performance.now();
-    const cam = cameraFor(shot, solids, job.shape);
+    const probing = { left: PROBE_MAX_FACES, short: false };
+    const cam = cameraFor(shot, solids, job.shape, probing);
     const screen = SCREENS[job.shape];
     const frame = frameOf(job.width * SS, job.height * SS);
-    const painter = new Painter(frame, cam, solids.length, (job.width * SS) / screen.width / screen.dots);
+    const painter = new Painter(frame, cam, solids.length, (job.width * SS) / screen.width / screen.dots, new Allowance(SCENE_MAX_WORK, deadline));
     /** Double-size pixels to one of the player's CSS pixels. */
     const css = (job.width * SS) / screen.width;
     /** ... and to one of the pixels the app itself draws. */
@@ -675,13 +778,17 @@ function drawShot(shot, job, solids) {
     near.sort((a, b) => a.nearest - b.nearest || a.i - b.i);
     const corner = new Float64Array(24), cut = new Float64Array(48);
     let faces = 0;
-    const leftOut = new Set();
-    const drawn = [];
-    const seeThrough = [];
+    const thingOf = (e) => e.s.piece.thing;
+    /** The things some of which is not drawn. */
+    const short = new Set(unstood);
+    /** An object's corners in the camera's frame, until the next object's. */
     const viewOf = (s) => {
         const m = mul4(viewMatrix, s.matrix);
         const p = s.positions;
-        const out = new Float64Array(p.length);
+        if (viewed.length < p.length)
+            viewed = new Float64Array(p.length);
+        const out = viewed;
+        painter.work.spent += p.length;
         for (let i = 0; i < p.length; i += 3) {
             out[i] = m[0] * p[i] + m[4] * p[i + 1] + m[8] * p[i + 2] + m[12];
             out[i + 1] = m[1] * p[i] + m[5] * p[i + 1] + m[9] * p[i + 2] + m[13];
@@ -697,17 +804,28 @@ function drawShot(shot, job, solids) {
         corner[slot * 6 + 4] = from[c * 3 + 1];
         corner[slot * 6 + 5] = from[c * 3 + 2];
     };
-    const drawFaces = (i, s, view) => {
-        for (let f = 0; f + 2 < s.faces.length; f += 3) {
+    /** Draws an object's faces from the `from`th on, as far as the allowance goes: where it stopped, or -1. */
+    const drawFaces = (i, s, from) => {
+        if (!painter.work.more())
+            return from;
+        const view = viewOf(s);
+        for (let f = from; f + 2 < s.faces.length; f += 3) {
+            if (!painter.work.more())
+                return f;
             const a = s.faces[f], b = s.faces[f + 1], c = s.faces[f + 2];
             const da = view[a * 3 + 2], db = view[b * 3 + 2], dc = view[c * 3 + 2];
-            if (da < cam.near && db < cam.near && dc < cam.near)
+            if (da < cam.near && db < cam.near && dc < cam.near) {
+                painter.work.spent += PASSED_WORK;
                 continue;
+            }
+            faces++;
             const e1 = [view[b * 3] - view[a * 3], view[b * 3 + 1] - view[a * 3 + 1], db - da], e2 = [view[c * 3] - view[a * 3], view[c * 3 + 1] - view[a * 3 + 1], dc - da];
             const n = cross(e1, e2);
             const l = len(n);
-            if (!(l > 0))
+            if (!(l > 0)) {
+                painter.work.spent += PASSED_WORK;
                 continue;
+            }
             n[0] /= l;
             n[1] /= l;
             n[2] /= l;
@@ -720,19 +838,27 @@ function drawShot(shot, job, solids) {
             else
                 painter.polygon(cut, clipNear(corner, 3, cam.near, cut), i, facingShare(n[2]), n, s.model.opacity);
         }
+        return -1;
     };
     // 2. Solid faces and lines.
     const perCell = painter.fy;
     const lineWidth = perDot;
-    const drawLines = (i, s, view) => {
-        const edges = s.faces.length > 0 ? edgesOf(s) : null;
+    const drawLines = (i, s, from) => {
+        if (!painter.work.more())
+            return from;
+        const view = viewOf(s);
+        const edges = s.faces.length > 0 ? edgesOf(s, painter.work) : null;
         const count = edges ? edges.length / 2 : s.positions.length / 3 - 1;
-        for (let e = 0; e < count; e++) {
+        for (let e = from; e < count; e++) {
+            if (!painter.work.more())
+                return e;
             put(0, view, edges ? edges[e * 2] : e, s.colors, edges ? edges[e * 2] : e);
             put(1, view, edges ? edges[e * 2 + 1] : e + 1, s.colors, edges ? edges[e * 2 + 1] : e + 1);
             const a = corner[2], b = corner[8];
-            if (a < cam.near && b < cam.near)
+            if (a < cam.near && b < cam.near) {
+                painter.work.spent += PASSED_WORK;
                 continue;
+            }
             if (a < cam.near || b < cam.near) {
                 const t = (cam.near - a) / (b - a), slot = a < cam.near ? 0 : 6;
                 for (let c = 0; c < 6; c++)
@@ -742,72 +868,63 @@ function drawShot(shot, job, solids) {
             }
             painter.line(corner, 0, 6, i, lineWidth, s.model.opacity);
         }
+        return -1;
     };
     const perCssPx = perCell / css;
-    for (const entry of near) {
-        const { i, s } = entry;
-        const boxed = s.boxable && (entry.radius * perCssPx) / Math.max(len(entry.mid), 1e-3) < BOX_BELOW_PX;
-        const count = boxed ? 12 : s.model.mode === 'points' ? 0 : s.faces.length / 3;
-        if (faces + count > SCENE_MAX_FACES || painter.filled > SCENE_MAX_FILL) {
-            leftOut.add(s.piece.thing);
-            continue;
-        }
-        faces += count;
-        drawn.push(entry);
-        if (s.model.opacity === 0)
-            continue;
-        if (boxed) {
-            const box = boxFor(s);
-            drawFaces(i, box, viewOf(box));
-            continue;
-        }
-        const view = viewOf(s);
-        if (s.model.opacity < 1 && s.model.mode !== 'points')
-            seeThrough.push({ entry, view });
-        else if (s.model.mode === 'solid')
-            drawFaces(i, s, view);
-        else if (s.model.mode === 'lines')
-            drawLines(i, s, view);
-    }
+    /** An object's radius on the player's screen. */
+    const seenRadius = (e) => (e.radius * perCssPx) / Math.max(len(e.mid), 1e-3);
+    const stage = (total) => (painter.work = new Allowance(total, deadline));
+    /** One stage of the picture, a thing's share of it at a time. */
+    const drawAll = (list, share, draw) => {
+        for (const e of inTurn(list, painter.work, share, thingOf, draw))
+            short.add(thingOf(e));
+    };
+    const plain = near.filter(({ s }) => s.model.opacity > 0 && s.model.mode !== 'points');
+    drawAll(plain.filter(({ s }) => s.model.opacity === 1), THING_SHARE, (e, from) => {
+        const { i, s } = e;
+        if (s.model.mode === 'lines')
+            return drawLines(i, s, from);
+        return drawFaces(i, s.boxable && seenRadius(e) < BOX_BELOW_PX ? boxFor(s) : s, from);
+    });
     // 3. See-through objects over them, farthest first; then dots, which show over see-through faces.
-    for (const { entry, view } of seeThrough.sort((a, b) => len(b.entry.mid) - len(a.entry.mid))) {
-        if (entry.s.model.mode === 'solid')
-            drawFaces(entry.i, entry.s, view);
-        else
-            drawLines(entry.i, entry.s, view);
-    }
-    for (const { i, s, mid, radius } of drawn) {
-        const { model } = s;
+    stage(GLASS_MAX_WORK);
+    drawAll(plain.filter(({ s }) => s.model.opacity < 1).sort((a, b) => len(b.mid) - len(a.mid)), GLASS_SHARE, ({ i, s }, from) => (s.model.mode === 'solid' ? drawFaces(i, s, from) : drawLines(i, s, from)));
+    stage(DOTS_MAX_WORK);
+    const dotted = near.filter((e) => {
+        const { model } = e.s;
         if (model.opacity === 0)
-            continue;
+            return false;
+        // The corners of an object that is not all there would float.
+        return model.mode === 'points' ? model.pointSize !== 0 : seenRadius(e) >= CORNERS_BELOW_PX && !short.has(thingOf(e));
+    });
+    const dotsShort = inTurn(dotted, painter.work, THING_SHARE, thingOf, ({ i, s }, from) => {
+        if (!painter.work.more())
+            return from;
+        const { model } = s;
         const points = model.mode === 'points';
-        if (!points && (radius * perCssPx) / Math.max(len(mid), 1e-3) < CORNERS_BELOW_PX)
-            continue;
-        if (points && model.pointSize === 0)
-            continue;
-        const dots = dotsOf(s, points);
+        const { positions: p, colors: c, stacks } = dotsOf(s, points, painter.work);
         const m = mul4(viewMatrix, s.matrix);
         const sized = points && model.pointSize !== undefined;
         const disc = !points ? CORNER_DISC : sized ? { size: model.pointSize * scaleOf(m), minPx: POINT_MIN_PX, maxPx: screen.glow.pointMaxPx, glow: POINT_DISC.glow } : POINT_DISC;
         const opacity = points ? model.opacity : model.opacity * CORNER_OPACITY;
-        const p = dots.positions, c = dots.colors;
-        const at = sized ? [] : null;
-        for (let d = 0; d * 3 < p.length; d++) {
-            const v = apply(m, p[d * 3], p[d * 3 + 1], p[d * 3 + 2]);
-            if (v[2] < cam.near)
-                continue;
-            if (at) {
-                at.push({ v, d });
+        for (let d = from; d * 3 < p.length; d++) {
+            if (!painter.work.more())
+                return d;
+            const x = p[d * 3], y = p[d * 3 + 1], z = p[d * 3 + 2];
+            const depth = m[2] * x + m[6] * y + m[10] * z + m[14];
+            if (depth < cam.near) {
+                painter.work.spent += DOT_WORK;
                 continue;
             }
-            const size = Math.min(disc.maxPx * css, Math.max(disc.minPx * css, (disc.size * perCell) / v[2]));
-            painter.disc(v[0], v[1], v[2], c[d * 3], c[d * 3 + 1], c[d * 3 + 2], size, disc.glow, opacity, dots.stacks[d], i, false);
+            const size = Math.min(disc.maxPx * css, Math.max(disc.minPx * css, (disc.size * perCell) / depth));
+            painter.disc(m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13], depth, c[d * 3], c[d * 3 + 1], c[d * 3 + 2], size, disc.glow, opacity, stacks ? stacks[d] : 1, i, sized && opacity === 1);
         }
-        for (const { v, d } of at ?? []) {
-            const size = Math.min(disc.maxPx * css, Math.max(disc.minPx * css, (disc.size * perCell) / v[2]));
-            painter.disc(v[0], v[1], v[2], c[d * 3], c[d * 3 + 1], c[d * 3 + 2], size, disc.glow, opacity, 1, i, opacity === 1);
-        }
-    }
+        return -1;
+    });
+    // A solid without a few of its corner dots is whole to anyone looking.
+    for (const e of dotsShort)
+        if (e.s.model.mode === 'points')
+            short.add(thingOf(e));
     // What shows, before the frame is halved.
     const share = new Float64Array(solids.length), acrossSum = new Float64Array(solids.length), downSum = new Float64Array(solids.length);
     let filled = 0;
@@ -834,12 +951,13 @@ function drawShot(shot, job, solids) {
     // 4 and 5.
     const { width, height } = job;
     const picture = halve(frame, width, height);
-    const glow = drawHalos(picture, frame, cam, viewMatrix, drawn, job, css / SS, share);
+    const glow = drawHalos(picture, frame, cam, viewMatrix, near, job, css / SS, share, deadline, short);
     addBloom(picture, frame, job);
     const png = encodePng(width, height, finish(picture, width, height));
+    const inside = insideOf(cam.at, solids, probing), tooNear = nearFace(cam, solids, probing);
     const total = frame.W * frame.H;
     const byThing = new Map();
-    for (const { i, s } of drawn) {
+    for (const { i, s } of near) {
         const shown = (share[i] + painter.extra[i]) / total;
         if (shown <= 0)
             continue;
@@ -872,21 +990,19 @@ function drawShot(shot, job, solids) {
         png, view: cam.view, camera: flip(cam.at), yaw: cam.yaw, pitch: cam.pitch, across: (Math.atan(cam.tanX) * 360) / Math.PI, tall: (Math.atan(cam.tanY) * 360) / Math.PI,
         fog: { near: cam.fog.near * cam.cell, far: cam.fog.far * cam.cell }, ...(cam.distance !== undefined ? { distance: cam.distance } : {}), ...(cam.feet ? { feet: cam.feet } : {}),
         seen, shown: byThing.size, fogged: fogged.length, ...(fogged.length ? { foggedFrom: Math.min(...fogged.map(([, d]) => d)) } : {}),
-        covered: [...inFrame].filter((t) => !byThing.has(t) && !leftOut.has(t)), leftOut: leftOut.size, ...(glow ? { glow } : {}),
-        inside: insideOf(cam.at, solids), ...nearFace(cam, solids),
+        covered: [...inFrame].filter((t) => !byThing.has(t) && !short.has(t)), leftOut: [...short].filter((t) => !byThing.has(t)).length, partly: [...short].filter((t) => byThing.has(t)), ...(glow ? { glow } : {}),
+        inside, ...tooNear, ...(probing.short ? { unchecked: true } : {}),
         // A few stray pixels are two edges meeting, not a face anyone would see flicker.
         flicker: [...flicker.values()].filter((p) => p.share * total >= 24).sort((a, b) => b.share - a.share),
         filled: filled / total, faces, ms: performance.now() - t0,
     };
 }
 /** How near a face is to an eye, when it is nearer than the app lets an eye come. */
-function nearFace(cam, solids) {
+function nearFace(cam, solids, probing) {
     if (cam.view !== 'eye')
         return {};
     let best = Infinity;
-    for (const s of solids) {
-        if (s.model.mode !== 'solid' || s.model.opacity === 0 || [0, 1, 2].some((k) => cam.at[k] < s.lo[k] - EYE_ROOM || cam.at[k] > s.hi[k] + EYE_ROOM))
-            continue;
+    for (const s of probed(solids, probing, (s) => s.model.opacity !== 0 && [0, 1, 2].every((k) => cam.at[k] >= s.lo[k] - EYE_ROOM && cam.at[k] <= s.hi[k] + EYE_ROOM))) {
         eachFace(s, (a, b, c) => { for (const dir of [cam.ahead, ...PROBES]) {
             const hit = meets(cam.at, dir, a, b, c);
             if (hit)
@@ -920,29 +1036,43 @@ function boxFor(s) {
 }
 const edgeLists = new WeakMap();
 /** Every edge of an object's faces once, as pairs of corners. */
-function edgesOf(s) {
-    let edges = edgeLists.get(s.faces);
+function edgesOf(s, work) {
+    const { faces } = s;
+    let edges = edgeLists.get(faces);
     if (!edges) {
-        const list = [];
-        for (let f = 0; f + 2 < s.faces.length; f += 3)
-            list.push([s.faces[f], s.faces[f + 1], s.faces[f + 2]]);
-        edgeLists.set(s.faces, (edges = faceEdges(list)));
+        work.spent += faces.length * 10;
+        const found = new Uint32Array(faces.length * 2), slots = slotsFor(faces.length);
+        let count = 0;
+        for (let f = 0; f < faces.length; f++) {
+            const a = faces[f], b = faces[f % 3 === 2 ? f - 2 : f + 1];
+            if (a === b)
+                continue;
+            const low = Math.min(a, b), high = Math.max(a, b);
+            let at = mix(low, high) & (slots.length - 1);
+            while (slots[at] >= 0 && (Math.min(found[slots[at] * 2], found[slots[at] * 2 + 1]) !== low || Math.max(found[slots[at] * 2], found[slots[at] * 2 + 1]) !== high))
+                at = (at + 1) & (slots.length - 1);
+            if (slots[at] >= 0)
+                continue;
+            slots[at] = count;
+            found[count * 2] = a;
+            found[count * 2 + 1] = b;
+            count++;
+        }
+        edgeLists.set(faces, (edges = found.slice(0, count * 2)));
     }
     return edges;
 }
 const dotLists = new WeakMap();
 /** An object's dots: its points as written, or the corners of its faces, one to a place. */
-function dotsOf(s, points) {
-    let dots = dotLists.get(s.positions);
+function dotsOf(s, points, work) {
+    const { positions, colors, faceColors } = s;
+    if (points)
+        return { positions, colors, stacks: null };
+    let dots = dotLists.get(positions);
     if (!dots) {
-        const { colors, faceColors } = s;
-        if (points)
-            dots = { positions: s.positions, colors, stacks: new Float32Array(s.positions.length / 3).fill(1) };
-        else if (faceColors)
-            dots = stackDots(s.positions, (i) => { const f = Math.floor(i / 3) * 3; return [faceColors[f], faceColors[f + 1], faceColors[f + 2]]; }, s.faces);
-        else
-            dots = stackDots(s.positions, (i) => [colors[i * 3], colors[i * 3 + 1], colors[i * 3 + 2]], null);
-        dotLists.set(s.positions, dots);
+        work.spent += (faceColors ? s.faces.length : positions.length / 3) * 30;
+        dots = faceColors ? stackDots(positions, faceColors, (i) => Math.floor(i / 3), s.faces) : stackDots(positions, colors, (i) => i, null);
+        dotLists.set(positions, dots);
     }
     return dots;
 }
@@ -966,34 +1096,38 @@ function halve(frame, width, height) {
     return { rgb, solid };
 }
 /** The glow round points (glowHalos.ts), at the picture's own size: it is soft. Says how many of the halos in view a visitor's screen has room for. */
-function drawHalos(picture, frame, cam, viewMatrix, drawn, job, css, share) {
+function drawHalos(picture, frame, cam, viewMatrix, near, job, css, share, deadline, short) {
     const { width, height } = job;
     const limits = SCREENS[job.shape].glow;
     const perCell = height / 2 / cam.tanY;
     const largest = limits.largest * height;
     const list = [];
-    for (const { s, mid } of drawn) {
+    const looked = new Allowance(HALO_MAX_POINTS, deadline);
+    for (const { s } of inTurn(near.filter((e) => e.s.model.glow), looked, THING_SHARE, (e) => e.s.piece.thing, ({ i, s, mid }) => {
+        if (!looked.more())
+            return 0;
         const glow = s.model.glow;
-        if (!glow)
-            continue;
         const m = mul4(viewMatrix, s.matrix);
         const scale = scaleOf(m);
-        const count = s.positions.length / 3;
-        const view = new Float64Array(count * 3);
-        let reach = 0;
-        for (let i = 0; i < count; i++) {
-            const v = apply(m, s.positions[i * 3], s.positions[i * 3 + 1], s.positions[i * 3 + 2]);
-            view.set(v, i * 3);
-            reach = Math.max(reach, len(sub(v, mid)));
+        const p = s.positions;
+        const count = p.length / 3;
+        looked.spent += count;
+        let far = 0;
+        for (let q = 0; q < p.length; q += 3) {
+            const x = m[0] * p[q] + m[4] * p[q + 1] + m[8] * p[q + 2] + m[12] - mid[0], y = m[1] * p[q] + m[5] * p[q + 1] + m[9] * p[q + 2] + m[13] - mid[1], z = m[2] * p[q] + m[6] * p[q + 1] + m[10] * p[q + 2] + m[14] - mid[2];
+            far = Math.max(far, x * x + y * y + z * z);
         }
+        const reach = Math.sqrt(far);
         const radius = glow.radius * scale;
         // Priced as the app prices it (glowBudget.ts spendGlow): by its nearest points, never nearer than a quarter of the way in.
         const edge = Math.max(mid[2] - reach, 1e-4);
         const px = (radius * perCell) / Math.max(edge, mid[2] * 0.25);
         const shown = Math.min(px, largest);
         const area = mid[2] < -reach || (radius * perCell) / edge < limits.smallestPx * css ? 0 : (Math.PI * shown * shown) / (width * height);
-        list.push({ solid: s, view, colors: s.colors, radius, core: s.model.opacity > 0 ? (s.model.pointSize ?? 0) * scale : 0, count, away: len(mid), keep: area });
-    }
+        list.push({ i, solid: s, matrix: m, radius, core: s.model.opacity > 0 ? (s.model.pointSize ?? 0) * scale : 0, count, away: len(mid), keep: area });
+        return -1;
+    }))
+        short.add(s.piece.thing);
     if (list.length === 0)
         return null;
     // The nearest object first, by its middle, each taking what is left (allocateGlow).
@@ -1012,12 +1146,16 @@ function drawHalos(picture, frame, cam, viewMatrix, drawn, job, css, share) {
     }
     const noise = haloNoise();
     const flowA = [(job.time * 0.013) % 1, (job.time * 0.007) % 1], flowB = [(job.time * 0.0221) % 1, (job.time * 0.0119) % 1];
-    let fill = 0;
-    for (const h of list) {
+    const work = new Allowance(HALO_MAX_WORK, deadline);
+    for (const h of inTurn(list.filter((h) => h.keep > 0), work, THING_SHARE, (h) => h.solid.piece.thing, (h, from) => {
         const glow = h.solid.model.glow;
-        const index = drawn.find((d) => d.s === h.solid).i;
-        for (let i = 0; i < h.count && fill < HALO_MAX_FILL; i++) {
-            const x = h.view[i * 3], y = h.view[i * 3 + 1], depth = h.view[i * 3 + 2];
+        const m = h.matrix, p = h.solid.positions, colors = h.solid.colors;
+        for (let i = from; i < h.count; i++) {
+            if (!work.more())
+                return i;
+            work.spent++;
+            const px3 = p[i * 3], py3 = p[i * 3 + 1], pz3 = p[i * 3 + 2];
+            const x = m[0] * px3 + m[4] * py3 + m[8] * pz3 + m[12], y = m[1] * px3 + m[5] * py3 + m[9] * pz3 + m[13], depth = m[2] * px3 + m[6] * py3 + m[10] * pz3 + m[14];
             if (depth <= cam.near)
                 continue;
             const seed = ((i + 1) * 0.6180339887498949) % 1;
@@ -1033,11 +1171,11 @@ function drawHalos(picture, frame, cam, viewMatrix, drawn, job, css, share) {
             const x0 = Math.max(0, Math.floor(cx - shown)), x1 = Math.min(width - 1, Math.ceil(cx + shown)), y0 = Math.max(0, Math.floor(cy - shown)), y1 = Math.min(height - 1, Math.ceil(cy + shown));
             if (x0 > x1 || y0 > y1)
                 continue;
-            fill += (x1 - x0 + 1) * (y1 - y0 + 1);
+            work.spent += (x1 - x0 + 1) * (y1 - y0 + 1);
             const core = h.core > 0 ? Math.min(limits.pointMaxPx * css, Math.max(POINT_MIN_PX * css, h.core * att)) / 2 : 0;
             const hole = core / Math.max(shown, 1e-4);
             const cos = Math.cos(seed * 2 * Math.PI), sin = Math.sin(seed * 2 * Math.PI);
-            const r = h.colors[i * 3], g = h.colors[i * 3 + 1], b = h.colors[i * 3 + 2];
+            const r = colors[i * 3], g = colors[i * 3 + 1], b = colors[i * 3 + 2];
             const z = 1 / depth;
             for (let py = y0; py <= y1; py++) {
                 const v = -(py + 0.5 - cy) / shown;
@@ -1071,11 +1209,13 @@ function drawHalos(picture, frame, cam, viewMatrix, drawn, job, css, share) {
                     picture.rgb[q + 2] = b * a + picture.rgb[q + 2] * left;
                     if (Math.max(r, g, b) * a > 0.0005)
                         picture.solid[q / 3] = 1;
-                    share[index] += a;
+                    share[h.i] += a;
                 }
             }
         }
-    }
+        return -1;
+    }))
+        short.add(h.solid.piece.thing);
     return { wanted, drawn: given };
 }
 const RIM = Math.exp(-3);
@@ -1191,13 +1331,9 @@ function addBloom(picture, frame, { width, height, shape }) {
                 picture.rgb[(y * width + x) * 3 + c] += sum[c];
         }
 }
-const SRGB_STEPS = 16384;
-let srgb = null;
 /** Linear light to the bytes a screen shows, over the page's near-black wherever nothing was drawn. */
 function finish(picture, width, height) {
-    srgb ??= Float32Array.from({ length: SRGB_STEPS + 1 }, (_, i) => toSrgbByte(i / SRGB_STEPS));
     const out = new Uint8Array(width * height * 3);
-    const byte = (x) => srgb[x >= 1 ? SRGB_STEPS : x <= 0 ? 0 : (x * SRGB_STEPS + 0.5) | 0];
     for (let q = 0; q < width * height; q++) {
         const r = byte(picture.rgb[q * 3]), g = byte(picture.rgb[q * 3 + 1]), b = byte(picture.rgb[q * 3 + 2]);
         const page = 1 - Math.max(Math.min(1, picture.solid[q]), Math.max(r, g, b) / 255);
@@ -1207,13 +1343,19 @@ function finish(picture, width, height) {
     }
     return out;
 }
+/** An object's corners in the camera's frame: one buffer, as long as the largest object. */
+let viewed = new Float64Array(0);
 /** Every shot of a job, one after another. */
 export function drawScene(job) {
-    const solids = standAll(job);
+    const began = performance.now(), end = began + (job.within ?? SCENE_DRAW_MS);
+    const unstood = new Set();
+    const solids = standAll(job, began + (end - began) / 4, unstood);
     try {
-        return job.shots.map((shot) => drawShot(shot, job, solids));
+        // Each picture has its part of the time that is left.
+        return job.shots.map((shot, i) => { const now = performance.now(); return drawShot(shot, job, solids, now + (end - now) / (job.shots.length - i), unstood); });
     }
     finally {
+        viewed = new Float64Array(0);
         kept = null;
     }
 }
