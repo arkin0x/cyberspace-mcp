@@ -351,8 +351,8 @@ describe('reading a bag of many references (ONOSENDAI MAX_REFERENCES_PER_BAG 102
     })
     const opened = await unbag(bag, k.key, (r) => batcher.resolve(r), undefined, 10)
     expect(opened).toHaveLength(MAX_REFERENCES_PER_BAG)
-    // One more than the batches alone: a read asks for a few first (objectReads.ts FIRST_ASKED).
-    expect(filters).toHaveLength(Math.ceil(MAX_REFERENCES_PER_BAG / REFERENCE_BATCH) + 1)
+    // Two more than the batches alone: a read asks for a few first, then at most twice as many each time (objectReads.ts step).
+    expect(filters).toHaveLength(Math.ceil(MAX_REFERENCES_PER_BAG / REFERENCE_BATCH) + 2)
     expect((filters[0]['#d'] as string[]).length).toBe(FIRST_ASKED)
     for (const f of filters) {
       expect(Object.keys(f).sort()).toEqual(['#d', 'authors', 'kinds'])

@@ -63,11 +63,10 @@ export function keyItemOfHeld(held) {
 export function sealerOfSeen(c) {
     return !c.inChest || c.vouches ? c.author : undefined;
 }
-/** The entries placed by reference that `left` still names, by the object's author and where it stands: one entry for each reference. */
+/** The entries placed by reference that `left` still names, by what each places and where it stands: one entry for each reference. */
 function stillKnown(entries, bag, left) {
     const wanted = new Map();
     for (const ref of left) {
-        const author = ref[0] === 'a' ? ref[1].split(':')[1] : '*';
         let at = `${bag.base.x},${bag.base.y},${bag.base.z},*`;
         if (ref[3])
             try {
@@ -77,17 +76,18 @@ function stillKnown(entries, bag, left) {
             catch {
                 continue;
             }
-        wanted.set(`${author}@${at}`, (wanted.get(`${author}@${at}`) ?? 0) + 1);
+        const k = `${ref[0]}:${ref[1]}@${at}`;
+        wanted.set(k, (wanted.get(k) ?? 0) + 1);
     }
     const now = new Set(bag.entries.map((e) => e.eventId));
     return entries.filter((e) => {
-        if (!e.byReference || now.has(e.eventId))
+        if (!e.object || now.has(e.eventId))
             return false;
-        const at = `${e.at.x},${e.at.y},${e.at.z},${e.anyPlane ? '*' : e.plane}`;
-        const k = [`${e.author}@${at}`, `*@${at}`].find((x) => (wanted.get(x) ?? 0) > 0);
-        if (k)
-            wanted.set(k, wanted.get(k) - 1);
-        return k !== undefined;
+        const k = `${e.object}@${e.at.x},${e.at.y},${e.at.z},${e.anyPlane ? '*' : e.plane}`;
+        const n = wanted.get(k) ?? 0;
+        if (n > 0)
+            wanted.set(k, n - 1);
+        return n > 0;
     });
 }
 /**
