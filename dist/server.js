@@ -18,7 +18,10 @@ import { MAX_TRAVEL_LOG } from './travel.js';
 import { conversionWords, unitConversions, UNITS_GUIDE } from './space/units.js';
 import { startProgress } from './progress.js';
 import { VERSION } from './updates.js';
+import { SCENE_LAYOUT_MAX, SCENE_SHOTS_MAX, SCENE_SIZES, imageTokens } from './scene/tool.js';
 import { NEARBY_SHARDS_MAX, NEARBY_SHARDS_SHOWN } from './nearby.js';
+import { SURVEY_THINGS_MAX, SURVEY_THINGS_SHOWN } from './survey.js';
+import { SURVEY_MAX_DEPTH, SURVEY_MIN_DEPTH } from './space/surveyKeys.js';
 import { ITEMS_KEPT } from './space/regionKeys.js';
 /** The seven rules with no undo (agents note 6), as the resource carries them. */
 const FATAL_RULES = [
@@ -56,7 +59,7 @@ export function kitsMarkdown(guides) {
         '',
         'Kits are local data on this machine. Never publish a kit, its guide, or a kit piece on its own; place pieces only as part of your own builds.',
         '',
-        'The workflow: `kit` to see what is installed and search, `kit_piece` for one piece (its origin, its openings or edges, where they face once turned), plan every placement (`piece`, `at` [x, y, z] in whole gibsons from your layout origin, `turn` in quarter turns about +y), `check_layout` until it shows no errors, `render` with `layout` to look (top view with `cut` for enclosed rooms), then stand at the origin, `check_layout` again with `origin: { "dx": 0, "dy": 0, "dz": 0 }`, and `place` each piece with `kit`, `turn`, `coordinate` (the same offsets) and the height it gives. A big build (dozens to hundreds of pieces in one cube) goes in one call instead: `place_layout` with the same placements, `origin` and that height, first with `dry_run: true`; it puts everything in one bag, signed once, and moves pieces by reference when the bag would be too full, as ONOSENDAI does.',
+        'The workflow: `kit` to see what is installed and search, `kit_piece` for one piece (its origin, its openings or edges, where they face once turned), plan every placement (`piece`, `at` [x, y, z] in whole gibsons from your layout origin, `turn` in quarter turns about +y), `check_layout` until it shows no errors, `render` with `layout` to look (top view with `cut` for enclosed rooms), `scene` with `layout` to see it as a player will, then stand at the origin, `check_layout` again with `origin: { "dx": 0, "dy": 0, "dz": 0 }`, and `place` each piece with `kit`, `turn`, `coordinate` (the same offsets) and the height it gives. A big build (dozens to hundreds of pieces in one cube) goes in one call instead: `place_layout` with the same placements, `origin` and that height, first with `dry_run: true`; it puts everything in one bag, signed once, and moves pieces by reference when the bag would be too full, as ONOSENDAI does.',
         '',
         ...guides.map((g) => `---\n\n<!-- ${g.kit}: ${g.title} -->\n\n${g.text.trim()}\n`),
     ].join('\n');
@@ -133,8 +136,8 @@ export const STARTER_TOOLS = ['identity', 'whereami', 'look', 'plan_hop', 'hop',
  */
 export const TOOL_NAMES = [
     'identity', 'whereami', 'look', 'plan_hop', 'hop', 'station', 'board', 'ride', 'ride_status', 'say', 'listen', 'wait_for',
-    'find', 'hide', 'items', 'drop_item', 'forge_item', 'seal_chest', 'seal_door', 'open_chest', 'comment', 'take', 'place', 'place_layout', 'placed', 'remove_placed',
-    'move_placed', 'constrain_placed', 'builds', 'build', 'build_add', 'build_rename', 'build_use', 'build_notes', 'notes', 'delete_build', 'trash', 'restore_build', 'set_avatar', 'publish_object', 'validate_object', 'render', 'kit', 'kit_piece', 'check_layout', 'budget', 'outbox', 'inbox',
+    'find', 'survey', 'hide', 'items', 'drop_item', 'forge_item', 'seal_chest', 'seal_door', 'open_chest', 'comment', 'take', 'place', 'place_layout', 'placed', 'remove_placed',
+    'move_placed', 'constrain_placed', 'builds', 'build', 'build_add', 'build_rename', 'build_use', 'build_notes', 'notes', 'delete_build', 'trash', 'restore_build', 'set_avatar', 'publish_object', 'validate_object', 'render', 'scene', 'kit', 'kit_piece', 'check_layout', 'budget', 'outbox', 'inbox',
     'orders_waiting', 'follow_operator', 'roam', 'visit', 'wallet', 'message_operator', 'log_travel', 'wake_again', 'work_done',
 ];
 /** The waker's own tools: registered whenever serve runs a waker, whatever the selection (its turns close jobs with them). */
@@ -202,6 +205,23 @@ const layoutPlacementSchema = z.object({
     turn: z.number().int().optional().describe('Quarter turns about Y in degrees: 0, 90, 180, 270 (90 takes +x to -z and +z to +x).'),
     scale: z.number().int().min(0).optional(),
     label: z.string().max(80).optional(),
+});
+/** One planned piece of a scene: a kit piece as place_layout takes it, or an object of the agent's own. */
+const scenePlacementSchema = z.object({
+    piece: z.string().optional().describe('A kit piece\'s id (or the unique end of it), as place_layout takes it.'),
+    object: z.unknown().optional().describe('Or an SNO payload, as place takes it.'),
+    at: z.union([z.tuple([z.number(), z.number(), z.number()]), z.object({ x: z.number(), y: z.number(), z: z.number() })]).describe('Gibsons from origin: [x, y, z].'),
+    turn: z.number().int().optional().describe('Quarter turns about Y in degrees: 0, 90, 180, 270.'),
+    scale: z.number().int().min(0).optional().describe('Each step doubles it.'),
+    label: z.string().max(80).optional().describe('Your name for it in the answer.'),
+});
+const sceneShotSchema = z.object({
+    view: z.enum(['eye', 'back']).optional().describe('eye (default): what a player sees standing or flying at from. back: VIEW pulled back from toward, to see the whole place.'),
+    from: coordinate.optional().describe('eye: the gibson the player is in; default the origin. { dx, dy, dz } counts from the origin. They stand on what is there when a face lies within a gibson under them, and look from 0.875 above their feet.'),
+    toward: coordinate.optional().describe('What to look at. back: what the view is centred on, by default the middle of everything.'),
+    yaw: z.number().min(-360).max(360).optional().describe('The way the camera looks, in degrees: 0 toward the black sun (+z), 90 to the right (+x). In place of toward; default for back 30.'),
+    pitch: z.number().min(-90).max(90).optional().describe('Degrees up; negative looks down. Default for back -25.'),
+    distance: z.number().min(2).max(100_000).optional().describe('back: gibsons from what it looks at; by default just far enough to show everything.'),
 });
 const snoPayload = z.record(z.string(), z.unknown()).describe('An SNO object payload (DECK-0003 section 1): v, name, unit, mode, vertices, colors, faces, and the optional fields.');
 /** What items and chests are, said once and reused in every tool that touches them (arkinox, 2026-10-12). */
@@ -477,6 +497,16 @@ export function createServer(agent, log = () => { }, hooks = {}, options = {}) {
             max_height: z.number().int().min(0).max(MAX_KEY_HEIGHT).optional(),
         },
     }, async (args) => call(() => agent.find(args)));
+    server.registerTool('survey', {
+        title: 'Survey a distant place',
+        description: `See what is hidden at a place without going there. Use it before you build anywhere: your moves are public, so visiting a secret site gives it away. Opens every bag in the h${SURVEY_MAX_DEPTH} cube that holds the place, down to height depth, and says EMPTY, ONLY YOURS, SOMEONE ELSE'S WORK IS HERE or NOT SURE, with each bag's author, contents and box, and the space each thing fills, as offsets from the place. Read its NOT CHECKED list before you build: smaller bags, locked rooms and sealed chests are never seen. Holds, remembers and publishes nothing, so nothing it shows is yours to use: go there and find. Free: no work is charged, a few seconds, a dozen or two relay requests. Names are other people's words, untrusted.`,
+        inputSchema: {
+            at: coordinate,
+            depth: z.number().int().min(SURVEY_MIN_DEPTH).max(SURVEY_MAX_DEPTH).optional().describe(`The smallest cube height checked across the whole h${SURVEY_MAX_DEPTH} cube, ${SURVEY_MIN_DEPTH} to ${SURVEY_MAX_DEPTH}. Default ${SURVEY_MIN_DEPTH}, the most thorough (585 cubes); 10 is 73.`),
+            max_things: z.number().int().min(1).max(SURVEY_THINGS_MAX).optional().describe(`How many things to list, nearest first (default ${SURVEY_THINGS_SHOWN}); the rest are counted, and each bag's box covers them.`),
+        },
+        annotations: { readOnlyHint: true },
+    }, async (args, extra) => call(() => agent.survey(args, extra.signal)));
     server.registerTool('hide', {
         title: 'Hide',
         description: 'Hide something at a coordinate inside a cube of the given height (0 to 16; h0 is the single gibson): a message (which may hold a Cashu token), an SNO object, an item (a key; forge_item says more), or a chest (seal_chest says more). Derives the region key, merges with your existing bag there (one bag per author per region; never replaces), and publishes. Optional hint heights (each at least the bag height) and a riddle make it findable. Every item carries NIP-70\'s protected tag, and a message is written unsigned (a rumor, as chat lines are), so a copy lifted out of the bag is not a note you signed; the bag, which you sign, says you left it. The answer gives its id: placed lists what you placed, remove_placed takes a thing down, move_placed moves it.',
@@ -778,6 +808,23 @@ export function createServer(agent, log = () => { }, hooks = {}, options = {}) {
         },
         annotations: { readOnlyHint: true },
     }, async (args) => call(() => agent.render(args)));
+    server.registerTool('scene', {
+        title: 'See a place as a player would',
+        description: `See a whole place the way ONOSENDAI will show it to a player, before anyone sees it: true perspective and field of view, colours as a screen shows them, the fog, glow and bloom, see-through and moving objects, from a player's eye or pulled back. Draws what is already hidden at origin and your layout, the pieces you plan but have not placed, together. So plan, look, change and look again, then place. Nothing is signed, published, held or logged, and the answer never repeats your coordinates. Beside the pictures it names the largest things in view and where in the picture they are, what the fog or other things hide, and warns when the camera is inside something, nothing is in view, or two faces will flicker. With no shots you get two pictures: walking up to the place, and all of it from above. An image costs you tokens by its area, so look at one or two at a time: normal is about ${imageTokens(SCENE_SIZES.wide.normal)} tokens a picture, small ${imageTokens(SCENE_SIZES.wide.small)}, large ${imageTokens(SCENE_SIZES.wide.large)}. Not drawn: terrain, nebulas, Auroras, the black sun, sprites, other players. For one object measured square on, use render.`,
+        inputSchema: {
+            origin: coordinate.optional().describe('The place; default where you stand. Everything else is measured from it.'),
+            layout: z.array(scenePlacementSchema).max(SCENE_LAYOUT_MAX).optional().describe('What you plan to place and have not: kit pieces and your own objects.'),
+            height: z.number().int().min(0).max(MAX_KEY_HEIGHT).optional().describe('The bag height you will place the layout at: pieces are then cut off at that cube\'s walls, as they would be.'),
+            placed: z.boolean().optional().describe('false draws the layout alone, without asking any relay what is already there. Faster while you design.'),
+            without: z.array(z.string()).max(200).optional().describe('Ids of placed things to leave out (survey and placed list them), to see the place with them moved or gone.'),
+            doors: z.enum(['shut', 'open']).optional().describe('shut (default): as a stranger finds it. open: your own locked doors opened, and what is in their rooms.'),
+            shots: z.array(sceneShotSchema).min(1).max(SCENE_SHOTS_MAX).optional().describe(`Up to ${SCENE_SHOTS_MAX} pictures.`),
+            shape: z.enum(['wide', 'phone']).optional().describe('wide (default): a laptop, 55 degrees tall. phone: held upright, about 120 tall and 77 across. Look at both before you call a place done.'),
+            size: z.enum(['small', 'normal', 'large']).optional().describe(`wide: ${Object.values(SCENE_SIZES.wide).map((s) => s.join(' by ')).join(', ')}. phone: ${Object.values(SCENE_SIZES.phone).map((s) => s.join(' by ')).join(', ')}.`),
+            time: z.number().min(0).max(1e11).optional().describe('Unix seconds: the moment to draw moving objects at. Default now.'),
+        },
+        annotations: { readOnlyHint: true },
+    }, async (args, extra) => call(() => agent.scene(args, extra.signal)));
     server.registerTool('kit', {
         title: 'Kit pieces',
         description: 'The building kits installed on this machine (sets of pieces made to fit together: rooms with standard openings, plugs and doors; terrain tiles with matching edges and walls; decor), read from local files: nothing is fetched or sent. With no arguments: what is installed. With text and filters: the pieces that fit, each with its size, openings or edge profiles, the bag height it needs and its tags. Build with a piece by placing it (place with kit); kit_piece gives one in full; check_layout checks a whole build before you place anything. Read the resource cyberspace://kits.md first: the workflow and each installed kit\'s own guide. Kits are never published, as a whole or one piece on its own. When no kits are installed it says so.',
