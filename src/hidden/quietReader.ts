@@ -20,7 +20,9 @@ import type { Filter } from 'nostr-tools/filter'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { mergeAnswers, type RelayAnswer } from '../nostr/relayOutcome.js'
 import { Relays } from '../nostr/relays.js'
+import type { NostrEvent } from '../nostr/event.js'
 import { readBags, type BagKey, type ReadBag } from './bagReader.js'
+import type { Reference } from './bags.js'
 import { ReferenceBatcher } from './referenceBatch.js'
 
 export interface QuietReaderOptions {
@@ -93,6 +95,11 @@ export class QuietReader {
     })
     this.unasked += left
     this.cuts += cuts
+  }
+
+  /** The event a reference names, or null: a public object something placed is made of (scene). */
+  resolve(ref: Reference): Promise<NostrEvent | null> {
+    return this.stopped ? Promise.resolve(null) : this.references.resolve(ref).catch(() => null)
   }
 
   outcome(): QuietOutcome {

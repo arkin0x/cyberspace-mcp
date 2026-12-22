@@ -82,6 +82,7 @@ import { bagInPlane, bagKey, newerBag, ITEMS_KEPT, KeyStore, keyItemOfHeld, plan
 import { SURVEY_MIN_DEPTH, surveyKeys } from './space/surveyKeys.js'
 import { StateDir, type HeldLock } from './state/dir.js'
 import { SURVEY_MS, Survey } from './survey.js'
+import { SCENE_READ_MS, scene, type SceneInput } from './scene/tool.js'
 import { Refusal, type ToolResult } from './tool.js'
 import { Transit } from './transit.js'
 import type { Secret } from './nwc.js'
@@ -3520,6 +3521,18 @@ export class Agent {
       images: [{ data: r.png.toString('base64'), mimeType: 'image/png' }],
       data: { source, name: shard.name, mode: shard.mode, unit: shard.unit, vertices: r.vertices, faces: r.faces, bounds: r.bounds, view: r.view, size: r.size, backFacing: r.backFacing, partsNotDrawn: r.partsNotDrawn, ...(r.eye ? { eye: { ticks: drawnEye(shard), chosen: r.eye.chosen } } : {}), pngBytes: r.png.length, ms: Math.round(r.ms) },
     }
+  }
+
+  /**
+   * scene: a place as a player would see it, planned pieces and all
+   * (scene/tool.ts). Read as survey reads, so it signs, publishes, holds and
+   * logs nothing, and its answer never says where the place is.
+   */
+  async scene(input: SceneInput = {}, signal?: AbortSignal): Promise<ToolResult> {
+    return scene({
+      here: this.keeper.place(), target: (c, from) => this.target(c, from), quiet: (h) => this.quietHidden(h),
+      reader: () => this.quietReader(SCENE_READ_MS, signal), doors: this.doors, kits: this.kits,
+    }, input, signal)
   }
 
   // ---- set_avatar (avatar.ts) ----------------------------------------------
