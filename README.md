@@ -325,13 +325,16 @@ What stands at a place is mostly other people's, so a scene has limits whatever 
 
 - **On its own connections.** The server's ordinary connections answer a relay's AUTH with the agent's key, so a relay that asks for it would hold "this agent asked about these lookup ids". A survey opens its own, answers AUTH with a key made for that one survey and thrown away, and closes them.
 - **Past every store.** The cubes' keys are derived directly, never kept in `keys/regions.json`. No item it reads is held, no bag or chest is noted, and nothing it shows can be opened, rendered or commented on until the agent goes there and calls `find`.
-- **Out of the log.** It writes no line, whatever goes wrong, and a relay's NOTICE during a survey is dropped.
+- **Out of the log.** It writes no line, whatever goes wrong or a relay sends, a NOTICE or a malformed message included.
+
+What a relay can still see is the lookup ids and the IP address they came from. A lookup id is a hash of its place: whoever suspects a place can compute its ids and recognise the question, but nobody can read the place out of them. Two things can still tie a survey to the agent:
+
+- **The address.** The server's ordinary connection, where it is signed in as the agent, usually comes from the same IP address. The operator of a relay both use could match the two and conclude that this agent asked.
+- **What is built there later.** A bag placed at a surveyed spot is published under one of the lookup ids the survey asked about, signed by the agent. A relay that kept the question can then tell who asked it.
 
 **`scene` with `doors: "open"` is the exception: it gives the agent away.** The id of a room behind a locked door is made with the door's secret, so only someone who holds that secret can ask for it. The relays learn that whoever asked, from that IP address, has the door and is looking at the place now. The default, `shut`, never asks. To judge how a room looks, draw it as a `layout` with `placed: false`, which asks nobody.
 
-What a relay can still see is the lookup ids and the IP address they came from. A lookup id is a hash of its place: whoever suspects a place can compute its ids and recognise the question, but nobody can read the place out of them.
-
-A relay that does not answer in full is not asked again in that survey, so a dead one costs a single wait. No question is asked after 60 s.
+A relay that does not answer in full is not asked again in that survey, so a dead one costs a single wait. After 60 s a survey ends, whatever is still unanswered. One runs at a time, and at most 6 begin in a minute, counting the scenes that read what is placed; a scene of a `layout` alone (`placed: false`) opens no connection and is not counted.
 
 ### Items and chests
 

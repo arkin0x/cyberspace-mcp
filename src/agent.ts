@@ -64,6 +64,7 @@ import { ROAM_MAX_MINUTES, ROAM_MIN_MINUTES, Roam, roamCandidates, searchRoam } 
 import { profileTemplate, type ProfileFields, MAX_PICTURE_URL, pictureUrl, publishedFields } from './profile.js'
 import { objectHandle, renderShard, type NamedView } from './render.js'
 import { validateSnoPayload } from './sno.js'
+import { ObjectReads, leftOutWords } from './hidden/objectReads.js'
 import { DoorStore, MAX_LOOK_BYTES, ROOM_BAG_SETTINGS, roomEntries, roomKey, roomLookupId, type OwnDoor } from './hidden/doors.js'
 import { shiftModel, splitOffset, ticksPerGibson, turnModel } from './kits/transform.js'
 import { KitError, KitLibrary, kitsDirCandidates, type KitQuery } from './kits/library.js'
@@ -81,7 +82,7 @@ import { planSummary, priceNextStep, type Ceilings, type PricedStep } from './sp
 import { bagInPlane, bagKey, newerBag, ITEMS_KEPT, KeyStore, keyItemOfHeld, planeName, MAX_COMPUTE_HEIGHT, SCAN_MAX_HEIGHT, SCAN_MIN_HEIGHT, sealerOfSeen, type EntrySummary, type HeldItem, type HeldKey, type ItemPlace, type OpenedBag, type SeenChest } from './space/regionKeys.js'
 import { SURVEY_MIN_DEPTH, surveyKeys } from './space/surveyKeys.js'
 import { StateDir, type HeldLock } from './state/dir.js'
-import { SURVEY_MS, Survey } from './survey.js'
+import { SURVEYS_PER_MINUTE, SURVEY_MS, Survey } from './survey.js'
 import { SCENE_READ_MS, scene, type SceneInput } from './scene/tool.js'
 import { Refusal, type ToolResult } from './tool.js'
 import { Transit } from './transit.js'
@@ -236,6 +237,8 @@ const FIXED_POINT_LOOK_MS = 2000
 const MAX_SWEEP_CANDIDATES = 1 << 16
 /** The objects opened this session that render can draw by id; the oldest is forgotten past this. */
 const OBJECTS_REMEMBERED = 64
+/** The most vertices and faces they may have together, so many large ones are not all held. The newest is always kept. */
+const OBJECT_PARTS_REMEMBERED = 200_000
 
 /** What the agent is told when the server switched its follow watch off (arkinox, 2026-10-22). */
 /**
@@ -2224,20 +2227,21 @@ export class Agent {
   }
 
   /** Fetch the bags whose lookup ids are these, open each with its key, and note what was found. */
-  private async openBags(keysById: Map<string, HeldKey>, plane: Plane, passive = false): Promise<{ bags: OpenedBag[]; unreadable: string[]; complete: boolean }> {
+  private async openBags(keysById: Map<string, HeldKey>, plane: Plane, passive = false, reads = new ObjectReads(this.pubkey)): Promise<{ bags: OpenedBag[]; unreadable: string[]; complete: boolean }> {
     // The items a pass holds are written to items.json once, when it ends (review of #115).
     try {
-      return await this.openBagsNow(keysById, plane, passive)
+      return await this.openBagsNow(keysById, plane, passive, reads)
     } finally {
       this.keys.flushItems()
     }
   }
 
-  private async openBagsNow(keysById: Map<string, HeldKey>, plane: Plane, passive: boolean): Promise<{ bags: OpenedBag[]; unreadable: string[]; complete: boolean }> {
+  private async openBagsNow(keysById: Map<string, HeldKey>, plane: Plane, passive: boolean, reads: ObjectReads): Promise<{ bags: OpenedBag[]; unreadable: string[]; complete: boolean }> {
     const bags: OpenedBag[] = []
+    const leftAtStart = reads.leftOut.length
     const unreadable: string[] = []
-    const source = { ask: (filter: Filter) => this.relays.queryEach(filter), canonical: this.relays.canonical, resolve: (ref: Reference) => this.resolveReference(ref) }
-    const { complete, cuts } = await readBags(source, keysById, plane, ({ key, event: ev, entries, items }) => {
+    const source = { ask: (filter: Filter) => this.relays.queryEach(filter), canonical: this.relays.canonical, resolve: (ref: Reference) => this.resolveReference(ref), reads }
+    const { complete, cuts } = await readBags(source, keysById, plane, ({ key, event: ev, entries, items, leftOut: left }) => {
       if (items.length === 0 && !entries.some(isReference)) {
         unreadable.push(`bag ${ev.id.slice(0, 8)}... by ${ev.pubkey.slice(0, 8)}... in the h${key.height} cube did not open with the key for that cube, or holds nothing this server reads`)
         return
@@ -2252,16 +2256,19 @@ export class Agent {
       // Not retrieved, counted as find counts what it lists: the references
       // in this plane, or naming none, that did not resolve.
       const refsHere = entries.filter((e) => isReference(e) && [null, plane].includes(planeOfEntry(e))).length
-      const missingHere = Math.max(0, refsHere - here.filter((h) => h.ref).length)
+      const leftOut = left.filter((ref) => [null, plane].includes(planeOfEntry(ref))).length
+      const missingHere = Math.max(0, refsHere - here.filter((h) => h.ref).length - leftOut)
       const bag: OpenedBag = {
         lookupId: key.lookupId, bagId: ev.id, author: ev.pubkey, createdAt: ev.created_at, height: key.height, base: key.base,
-        entries: here.map((h) => this.summarize(h, key.lookupId, true, passive)), missing: missingHere, riddle: this.listener.text(ev.pubkey, settings.riddle), hint: settings.hint, at: nowSeconds(),
+        entries: here.map((h) => this.summarize(h, key.lookupId, true, passive)), missing: missingHere, ...(leftOut ? { leftOut } : {}), riddle: this.listener.text(ev.pubkey, settings.riddle), hint: settings.hint, at: nowSeconds(),
         plane, elsewhere: items.length - here.length,
       }
       this.keys.noteBag(bag)
       bags.push(bag)
     })
     for (let i = 0; i < cuts; i++) unreadable.push(`more bags than one read holds (${BAG_PAGES} pages, ${BAG_BYTES / 1_000_000} MB): the oldest were not read`)
+    // First, so a list cut short still says it.
+    if (reads.leftOut.length > leftAtStart) unreadable.unshift(leftOutWords(reads.leftOut.length - leftAtStart))
     return { bags, unreadable, complete }
   }
 
@@ -2271,7 +2278,7 @@ export class Agent {
       const plane = b.plane ?? here.plane
       const { entries, elsewhere } = bagInPlane(b, plane)
       const other = elsewhere ? `, and ${elsewhere} more in ${planeName(plane === 0 ? 1 : 0)} (one bag holds both planes; they are not here)` : ''
-      out.push(`bag by ${b.author.slice(0, 8)}... in the h${b.height} cube (base x ${b.base.x} y ${b.base.y} z ${b.base.z}), ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'} in ${planeName(plane)}${other}${b.missing ? `, ${b.missing} reference(s) not retrieved` : ''}${b.riddle ? `, riddle (untrusted): ${quoted(b.riddle, 120)}` : ''}${b.hint ? `, hinted at heights ${b.hint.join(',')}` : ''}`)
+      out.push(`bag by ${b.author.slice(0, 8)}... in the h${b.height} cube (base x ${b.base.x} y ${b.base.y} z ${b.base.z}), ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'} in ${planeName(plane)}${other}${b.missing ? `, ${b.missing} reference(s) not retrieved` : ''}${b.leftOut ? `, ${b.leftOut} more left out as too much to open in one read` : ''}${b.riddle ? `, riddle (untrusted): ${quoted(b.riddle, 120)}` : ''}${b.hint ? `, hinted at heights ${b.hint.join(',')}` : ''}`)
       for (const e of entries) {
         const at = placeOf({ x: BigInt(e.at.x), y: BigInt(e.at.y), z: BigInt(e.at.z) }, e.plane)
         const same = at.hex === here.hex ? 'right here' : `at x ${e.at.x} y ${e.at.y} z ${e.at.z}`
@@ -2327,6 +2334,8 @@ export class Agent {
     const found: OpenedBag[] = []
     const unreadable: string[] = []
     const skipped: string[] = []
+    // One read, however many bags carry the hint.
+    const reads = new ObjectReads(this.pubkey)
     for (const ev of candidates) {
       const h = heightHint(ev)
       if (h === null || h < SCAN_MIN_HEIGHT || h > MAX_KEY_HEIGHT) { skipped.push(`bag ${ev.id.slice(0, 8)}... by ${ev.pubkey.slice(0, 8)}... ${h === null ? 'does not say its height, so its box cannot be swept' : `is sealed at h${h}, above what this server derives keys for (h${MAX_KEY_HEIGHT})`}`); continue }
@@ -2350,7 +2359,7 @@ export class Agent {
       }
       this.budget.spendWork((performance.now() - t0) / 1000)
       if (!match) { unreadable.push(`bag ${ev.id.slice(0, 8)}... by ${ev.pubkey.slice(0, 8)}...: no region in the hinted box has its lookup id; the hint is a claim, and this one is false`); continue }
-      const opened = await this.openBags(new Map([[match.lookupId, match]]), point.plane)
+      const opened = await this.openBags(new Map([[match.lookupId, match]]), point.plane, false, reads)
       found.push(...opened.bags)
       unreadable.push(...opened.unreadable)
     }
@@ -2362,6 +2371,10 @@ export class Agent {
     return { text, data: { hint: hintTag, bags: found, unreadable, skipped } }
   }
 
+  /** Whether a survey is running, and when the last minute's began: never where. */
+  private surveying = false
+  private surveysBegun: number[] = []
+
   /**
    * survey: what is hidden at a place the agent is not in (survey.ts). It
    * goes around everything that remembers: the key store, the bags, the
@@ -2371,6 +2384,12 @@ export class Agent {
   async survey(input: { at: CoordinateInput; depth?: number; max_things?: number }, signal?: AbortSignal): Promise<ToolResult> {
     const at = this.target(input.at, this.keeper.place())
     const depth = input.depth ?? SURVEY_MIN_DEPTH
+    if (this.surveying) throw new Refusal('A survey is already running, and one runs at a time. Wait for its answer, then ask again.')
+    const now = Date.now()
+    this.surveysBegun = this.surveysBegun.filter((t) => now - t < 60_000)
+    if (this.surveysBegun.length >= SURVEYS_PER_MINUTE) throw new Refusal(`${SURVEYS_PER_MINUTE} surveys were made in the last minute, the most the relays are asked for. Survey again in ${Math.ceil((this.surveysBegun[0] + 60_000 - now) / 1000)} s.`)
+    this.surveysBegun.push(now)
+    this.surveying = true
     const reader = this.quietReader(SURVEY_MS, signal)
     try {
       const keys = await surveyKeys(at.position, depth)
@@ -2380,13 +2399,14 @@ export class Agent {
     } catch {
       throw new Refusal('The survey failed before it finished, so nothing is known about this place. Do not take it as empty: survey it again.')
     } finally {
+      this.surveying = false
       reader.close()
     }
   }
 
   /** A reader that leaves no trace (hidden/quietReader.ts), on the configured relays. */
   private quietReader(deadlineMs: number, signal?: AbortSignal): QuietReader {
-    return new QuietReader({ urls: this.relays.urls, websocketImplementation: this.config.websocketImplementation, maxWaitMs: this.config.relayMaxWaitMs, deadlineMs, signal })
+    return new QuietReader({ urls: this.relays.urls, websocketImplementation: this.config.websocketImplementation, maxWaitMs: this.config.relayMaxWaitMs, deadlineMs, signal, own: this.pubkey })
   }
 
   // ---- hide and place -------------------------------------------------------
@@ -2693,7 +2713,7 @@ export class Agent {
     const entry = this.outbox.add(bag)
     const result = await this.outbox.send(entry)
     if (entries[0]) this.keys.notePlaced(key.lookupId, entryKey(entries[0]), createdAt)
-    const opened = await unbag(bag, regionKey, (ref) => this.resolveReference(ref), { at: at.position, plane: at.plane }, height)
+    const opened = await unbag(bag, regionKey, (ref) => this.resolveReference(ref), { at: at.position, plane: at.plane }, height, new ObjectReads(this.pubkey))
     const refs = merged.filter(isReference).length
     const summary: OpenedBag = {
       lookupId: key.lookupId, bagId: bag.id, author: this.pubkey, createdAt, height, base: key.base,
@@ -2882,7 +2902,7 @@ export class Agent {
       const result = await this.outbox.send(out)
       this.keys.notePlaced(key.lookupId, entryKey(written[written.length - 1]), createdAt)
       // Read back from the relays, every reference fetched as any reader fetches it (in batches): what opens is what a visitor sees.
-      const opened = await unbag(bag, regionKey, (r) => this.resolveReference(r), { at: origin.position, plane: origin.plane }, height)
+      const opened = await unbag(bag, regionKey, (r) => this.resolveReference(r), { at: origin.position, plane: origin.plane }, height, new ObjectReads(this.pubkey))
       const refs = entries.filter(isReference).length
       this.keys.noteBag({ lookupId: key.lookupId, bagId: bag.id, author: this.pubkey, createdAt, height, base: key.base, entries: opened.map((h) => this.summarize(h, key.lookupId)), missing: refs - opened.filter((h) => h.ref).length, riddle: settings.riddle, hint: settings.hint, at: now })
       const records = written.map((e, j) => this.buildPieceOf(e, opened, { lookupId: key.lookupId, height, at: placeOf(ready[j].position, origin.plane), createdAt, objectId: sent.get(fresh[j].id)?.event.id }))
@@ -2954,7 +2974,7 @@ export class Agent {
     const entry = this.outbox.add(bag)
     const result = await this.outbox.send(entry)
     this.keys.notePlaced(key.lookupId, entryKey(ref), createdAt)
-    const opened = await unbag(bag, regionKey, (r) => this.resolveReference(r), { at: at.position, plane: at.plane }, height)
+    const opened = await unbag(bag, regionKey, (r) => this.resolveReference(r), { at: at.position, plane: at.plane }, height, new ObjectReads(this.pubkey))
     this.keys.noteBag({ lookupId: key.lookupId, bagId: bag.id, author: this.pubkey, createdAt, height, base: key.base, entries: opened.map((h) => this.summarize(h, key.lookupId)), missing: merged.filter(isReference).length - opened.filter((h) => h.ref).length, riddle: settings.riddle, hint: settings.hint, at: now })
     const recorded = this.recordPiece(build, ref, opened, { lookupId: key.lookupId, height, at, createdAt })
     const text = `Placed ${what} in the h${height} cube at base x ${key.base.x} y ${key.base.y} z ${key.base.z}; bag ${bag.id.slice(0, 8)}... holds ${merged.length} entr${merged.length === 1 ? 'y' : 'ies'}. Key cost ${keyMs.toFixed(0)} ms. ${entry.accepted.length ? `Accepted by ${entry.accepted.join(', ')}.` : `No relay accepted it${result.ok ? '' : `: ${result.reason}`}.`}${entry.refused ? ` Refused by ${Object.entries(entry.refused).map(([u, r]) => `${u}: ${r}`).join('; ')}.` : ''} Recorded in your build "${recorded.label}" (kept only on this machine).`
@@ -3414,7 +3434,13 @@ export class Agent {
   private rememberObject(id: string, shard: ShardModel): void {
     this.objectsSeen.delete(id)
     this.objectsSeen.set(id, shard)
-    while (this.objectsSeen.size > OBJECTS_REMEMBERED) this.objectsSeen.delete(this.objectsSeen.keys().next().value!)
+    let parts = 0
+    for (const s of this.objectsSeen.values()) parts += s.vertices.length + s.faces.length
+    for (const [old, s] of this.objectsSeen) {
+      if (old === id || (this.objectsSeen.size <= OBJECTS_REMEMBERED && parts <= OBJECT_PARTS_REMEMBERED)) break
+      this.objectsSeen.delete(old)
+      parts -= s.vertices.length + s.faces.length
+    }
   }
 
   /**
@@ -3531,8 +3557,17 @@ export class Agent {
   async scene(input: SceneInput = {}, signal?: AbortSignal): Promise<ToolResult> {
     return scene({
       here: this.keeper.place(), target: (c, from) => this.target(c, from), me: this.pubkey, quiet: (h) => this.quietHidden(h),
-      reader: () => this.quietReader(SCENE_READ_MS, signal), doors: this.doors, kits: this.kits,
+      reader: () => this.sceneReader(signal), doors: this.doors, kits: this.kits,
     }, input, signal)
+  }
+
+  /** A scene's reader opens the connections a survey does, so the two are counted together. */
+  private sceneReader(signal?: AbortSignal): QuietReader {
+    const now = Date.now()
+    this.surveysBegun = this.surveysBegun.filter((t) => now - t < 60_000)
+    if (this.surveysBegun.length >= SURVEYS_PER_MINUTE) throw new Refusal(`${SURVEYS_PER_MINUTE} scenes and surveys read your relays in the last minute, the most they are asked for. Draw what is there again in ${Math.ceil((this.surveysBegun[0] + 60_000 - now) / 1000)} s, or your layout alone now with placed: false.`)
+    this.surveysBegun.push(now)
+    return this.quietReader(SCENE_READ_MS, signal)
   }
 
   // ---- set_avatar (avatar.ts) ----------------------------------------------

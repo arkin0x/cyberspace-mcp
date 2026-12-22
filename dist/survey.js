@@ -12,6 +12,7 @@
 // chat history.
 import { audioLabel, entryKey, isReference, namesNoPlane, planeOfEntry } from './hidden/bags.js';
 import { doorHeightOf, regionBase } from './hidden/doors.js';
+import { leftOutWords } from './hidden/objectReads.js';
 import { handle } from './items.js';
 import { cutBox, geometryOf, gibsonsText, quoted } from './nearby.js';
 import { planeName, SCAN_MAX_HEIGHT } from './space/regionKeys.js';
@@ -20,8 +21,10 @@ export const SURVEY_THINGS_SHOWN = 40;
 export const SURVEY_THINGS_MAX = 500;
 /** The most bags it describes one by one; the rest are counted. */
 export const SURVEY_BAGS_SHOWN = 40;
-/** How long a survey goes on asking, in ms. */
+/** How long a survey reads, in ms. */
 export const SURVEY_MS = 60_000;
+/** The most surveys begun in a minute: each opens a connection to every relay, and a relay takes some 30 a minute from one address, the agent's own among them. */
+export const SURVEYS_PER_MINUTE = 6;
 /** Kinds ONOSENDAI hides that this server does not read, by name. */
 const UNREAD_KINDS = { 3343: 'blueprint card', 3344: 'Aurora', 3345: 'gravity well', 3350: 'seed DNA', 3351: 'seed', 33335: 'sealed entry' };
 const READ_KINDS = new Set([1, 1063, 3330, 3340, 3341]);
@@ -110,12 +113,13 @@ export class Survey {
             const name = h.shard?.name ?? h.key?.name ?? h.chest?.name ?? (h.audio ? audioLabel(h.audio) : null);
             this.things.push({ id: h.eventId, type, name: name === null ? null : quoted(name), from: bag, box, ...(typeof door === 'number' ? { room: cubeBox(h.at, door, from) } : {}) });
         }
+        const leftOut = new Set(read.leftOut.map(entryKey));
         for (const e of unreadEntries(read)) {
             if (!here(planeOfEntry(e))) {
                 bag.otherPlane++;
                 continue;
             }
-            const words = unreadWords(e);
+            const words = leftOut.has(entryKey(e)) ? 'reference left out as too much to open in one read' : unreadWords(e);
             bag.unread[words] = (bag.unread[words] ?? 0) + 1;
         }
         this.bags.push(bag);
@@ -138,16 +142,18 @@ export class Survey {
         const shown = things.slice(0, max).map(({ from, ...t }) => { const i = listed.indexOf(from); return { ...t, bag: i < 0 ? null : i + 1 }; });
         const cube = cubeBox(at.position, SCAN_MAX_HEIGHT, at.position);
         const authors = new Set(others.map((b) => b.author)).size;
-        const partly = outcome.whole ? '' : ' Not every relay answered in full, so there may be more.';
+        const partly = outcome.whole ? '' : ' The read was not complete (see NOT CHECKED), so there may be more.';
         const headline = {
             empty: `EMPTY, within the limits below: nothing in ${plane} in the h${SCAN_MAX_HEIGHT} cube that holds this place.`,
             'only yours': `ONLY YOURS: ${present.length} bag(s) of yours and nobody else's, in ${plane}.`,
             'someone else': `SOMEONE ELSE'S WORK IS HERE: ${others.length} bag(s) by ${authors} other author(s)${present.length > others.length ? `, and ${present.length - others.length} of yours` : ''}, in ${plane}.${partly}`,
-            'not sure': `NOT SURE: ${present.length ? `${present.length} bag(s) of yours and nobody else's` : 'nothing'} found in ${plane}, but not every relay answered in full. Do not take this place as ${present.length ? 'yours alone' : 'empty'}: survey it again.`,
+            'not sure': `NOT SURE: ${present.length ? `${present.length} bag(s) of yours and nobody else's` : 'nothing'} found in ${plane}, but the read was not complete (see NOT CHECKED). Do not take this place as ${present.length ? 'yours alone' : 'empty'}: survey it again.`,
         };
         const notChecked = [
-            ...outcome.failed.map((f) => `${f.url} did not answer in full: ${quoted(f.reason, 120)}.`),
+            ...outcome.failed.map((f) => `${f.url} did not answer in full; the reason given (untrusted): ${f.reason}.`),
             ...(outcome.unasked ? [`${outcome.unasked} of the ${cubes} cubes: ${outcome.answered.length ? 'the time ran out before they were asked about' : 'no relay was left to ask'}.`] : []),
+            ...(outcome.unopened ? [`${outcome.unopened} bag(s) that were found: the time ran out before they were opened.`] : []),
+            ...(outcome.leftOut ? [`${leftOutWords(outcome.leftOut)}.`] : []),
             ...(outcome.cuts ? ['Some cubes hold more bags than one read takes; the oldest were not read.'] : []),
             `Bags smaller than h${depth} anywhere but around this exact gibson, where h0 to h${SCAN_MAX_HEIGHT} were checked.`,
             `Bags sealed to cubes above h${SCAN_MAX_HEIGHT}.`,

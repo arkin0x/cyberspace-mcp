@@ -225,6 +225,8 @@ export interface OpenedBag {
   entries: EntrySummary[]
   /** Entries that were references this server could not retrieve. */
   missing: number
+  /** References left out because the read had taken in all it may (objectReads.ts); not in `missing`. */
+  leftOut?: number
   riddle: string
   hint: HintHeights | null
   at: number

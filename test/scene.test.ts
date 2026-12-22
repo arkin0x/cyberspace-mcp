@@ -15,7 +15,8 @@ import { Allowance, inTurn } from '../src/scene/allowance.js'
 import { Gather, SCENE_MAX_SIZE } from '../src/scene/gather.js'
 import { EYE_FOG, fogShare, orbitFog, toSrgbByte, verticalFov, zoomFor } from '../src/scene/optics.js'
 import { drawInThread } from '../src/scene/thread.js'
-import { imageTokens, SCENE_SIZES } from '../src/scene/tool.js'
+import { Held, imageTokens, SCENE_SIZES } from '../src/scene/tool.js'
+import type { Hidden } from '../src/hidden/bags.js'
 import { forgeKey } from '../src/hidden/chests.js'
 import { regionKeyAt } from '../src/hidden/crypto.js'
 import { newDoorSecret, roomEntries, roomKey, roomLookupId, type DoorStore } from '../src/hidden/doors.js'
@@ -290,6 +291,16 @@ describe('limits', () => {
     expect(g.out.models.reduce((n, m) => n + m.positions.length / 3 + m.faces.length / 3, 0)).toBeLessThanOrEqual(SCENE_MAX_SIZE)
   }, 60_000)
 
+  it('holds the agent\'s own things whatever they weigh, then the lightest of the others', () => {
+    const held = new Held()
+    const thing = (name: string, corners: number): Hidden => ({ shard: { name, vertices: new Array(corners).fill(0), faces: [] } }) as unknown as Hidden
+    for (let i = 0; i < 4; i++) held.add(thing(`heavy ${i}`, 250_000 + i), false)
+    held.add(thing('mine', 900_000), true)
+    held.add(thing('light', 10), false)
+    expect(held.inOrder().map((h) => h.shard!.name)).toEqual(['mine', 'light', 'heavy 0', 'heavy 1'])
+    expect(held.dropped).toBe(2)
+  })
+
   it('tells what no relay had from what none was asked for, and from what is too much', async () => {
     for (const [why, field] of [['not found', 'parts'], ['not asked', 'partsNotAsked'], ['too much', 'partsCut']] as const) {
       const g = new Gather(ORIGIN, async () => why)
@@ -356,7 +367,7 @@ describe('scene', () => {
     await b.bag(SITE, 12, [b.shard(block('sealed', [0, 0, 0], [1, 1, 1], RED), SITE)], { key: wrong.key, lookupId: regionKeyAt(SITE, 12, 20).lookupId })
     const r = await s.w.call('scene', { origin: s.origin, ...small })
     expect(r.isError, r.text).toBe(false)
-    expect(r.data.placed).toMatchObject({ drawn: 1, unopened: 1 })
+    expect(r.data.placed).toMatchObject({ drawn: 1, sealed: 1 })
     expect(r.text).toContain('1 gravity well (kind 3345')
     expect(r.text).toContain('1 bag(s) here that did not open')
   })
@@ -382,12 +393,20 @@ describe('scene', () => {
     expect(open.text + JSON.stringify(open.data)).not.toContain(secret)
   })
 
+  it('reads no more places a minute than a survey may, and draws a plan all the same', async () => {
+    const s = await site()
+    const plan = { origin: s.origin, layout: [{ object: block('plan', [0, 0, 0], [5, 5, 5], BLUE), at: [0, 0, 0] }], ...small }
+    ;(s.w.agent as unknown as { surveysBegun: number[] }).surveysBegun = Array.from({ length: 6 }, () => Date.now())
+    expect((await s.w.call('scene', plan)).text).toContain('placed: false')
+    expect((await s.w.call('scene', { ...plan, placed: false })).isError).toBe(false)
+  })
+
   it('says when a relay did not answer, and never repeats a coordinate it could not read', async () => {
     const s = await site()
     s.w.relays[0].policy.silent = true
     const r = await s.w.call('scene', { origin: s.origin, layout: [{ object: block('plan', [0, 0, 0], [5, 5, 5], BLUE), at: [0, 0, 0] }], ...small })
     expect(r.isError, r.text).toBe(false)
-    expect(r.text).toContain('NOT EVERY RELAY ANSWERED IN FULL')
+    expect(r.text).toContain('NOT ALL THAT IS THERE WAS READ')
     const bad = await s.w.call('scene', { origin: { x: `${SITE.x}x`, y: '1', z: '1' } })
     expect(bad.isError).toBe(true)
     expect(bad.text).not.toContain(SITE.x.toString())

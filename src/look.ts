@@ -95,7 +95,7 @@ export function lookReport(input: LookInput, now: number): LookReport {
       const { entries, elsewhere, unread } = bagInPlane(bag, here.plane)
       const other = elsewhere ? `, and ${elsewhere} more in ${planeName(here.plane === 0 ? 1 : 0)}, not here` : ''
       const fresh = unread ? `, opened from ${planeName(here.plane === 0 ? 1 : 0)}: ${unread} more in ${planeName(here.plane)} not read yet (find here to read them)` : ''
-      lines.push(`  bag by ${bag.author.slice(0, 8)}... in the h${bag.height} cube at ${base.hex.slice(0, 12)}..., ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}${other}${fresh}${bag.missing ? `, ${bag.missing} reference${bag.missing === 1 ? '' : 's'} not retrieved` : ''}${bag.riddle ? `, riddle: ${quoted(bag.riddle, 120)}` : ''}`)
+      lines.push(`  bag by ${bag.author.slice(0, 8)}... in the h${bag.height} cube at ${base.hex.slice(0, 12)}..., ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}${other}${fresh}${bag.missing ? `, ${bag.missing} reference${bag.missing === 1 ? '' : 's'} not retrieved` : ''}${bag.leftOut ? `, ${bag.leftOut} more left out as too much to open in one read` : ''}${bag.riddle ? `, riddle: ${quoted(bag.riddle, 120)}` : ''}`)
       for (const e of entries) {
         const at = placeOf({ x: BigInt(e.at.x), y: BigInt(e.at.y), z: BigInt(e.at.z) }, e.plane as Plane)
         const d = distanceBetween(here, at)

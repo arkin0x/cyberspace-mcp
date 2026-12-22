@@ -11,9 +11,10 @@
 import type { V3 } from 'sno-core/pose'
 import { Fetched } from 'sno-core/parts'
 import type { ShardModel } from 'sno-core/shards'
-import { namesNoPlane, planeOfEntry, type Hidden, type Reference } from '../hidden/bags.js'
+import { entryKey, namesNoPlane, planeOfEntry, type Hidden, type Reference } from '../hidden/bags.js'
 import type { BagKey } from '../hidden/bagReader.js'
 import { doorHeightOf, regionBase, roomKey, roomLookupId, type DoorStore } from '../hidden/doors.js'
+import { leftOutWords } from '../hidden/objectReads.js'
 import type { QuietOutcome, QuietReader } from '../hidden/quietReader.js'
 import { regionKeyAt } from '../hidden/crypto.js'
 import { KitError, type KitLibrary } from '../kits/library.js'
@@ -41,8 +42,6 @@ export const SCENE_LAYOUT_MAX = 1024
 export const SCENE_READ_MS = 60_000
 /** How far from the origin a camera may be put, in gibsons: past this a double loses the parts of a gibson, and there is nothing to see. */
 const CAMERA_REACH = 2 ** 24
-/** Letters of the public objects a scene reads for what others place, at most: other people wrote them, and read they take some ten times that in memory. */
-const SCENE_MAX_READ_CHARS = 16_000_000
 /** Kinds of thing not read that an answer names, and names in its data. */
 const KINDS_NAMED = 8
 const NAMES_LISTED = 50
@@ -192,11 +191,14 @@ async function gatherPlaced(host: SceneHost, input: SceneInput, origin: Place, r
     keys.set(lookupId, { lookupId, keyHex: bytesToHex(key), height: d.height, base: { x: base.x.toString(), y: base.y.toString(), z: base.z.toString() } })
   }
   const opened = new Set(own.map((d) => d.doorId))
-  const there: Placed = { drawn: 0, left: 0, doors: own.length, tooMuch: 0, unopened: 0, unread: {} }
+  const there: Placed = { drawn: 0, left: 0, doors: own.length, tooMuch: 0, sealed: 0, unread: {} }
   const held = new Held()
   await reader.read(keys, origin.plane, (bag) => {
-    if (bag.entries.length === 0) there.unopened++
+    if (bag.entries.length === 0) there.sealed++
+    // Those left out as too much are counted by the reader.
+    const leftOut = new Set(bag.leftOut.map(entryKey))
     for (const e of unreadEntries(bag)) {
+      if (leftOut.has(entryKey(e))) continue
       const plane = planeOfEntry(e)
       if (plane !== null && plane !== origin.plane) continue
       const what = unreadWords(e), key = what in there.unread || Object.keys(there.unread).length < KINDS_NAMED ? what : 'thing of another kind this server does not read'
@@ -225,8 +227,8 @@ interface Placed {
   doors: number
   /** Things of other people's there was no room to hold. */
   tooMuch: number
-  /** Bags that did not open. */
-  unopened: number
+  /** Bags that did not open with their cube's key. */
+  sealed: number
   /** Entries this server does not read, in words, with how many. */
   unread: Record<string, number>
 }
@@ -241,7 +243,7 @@ function weightOf(h: Hidden): number {
 }
 
 /** The things found, as many as a scene has room for: the agent's own first, then the lightest, so what a stranger made too heavy is what is left out. */
-class Held {
+export class Held {
   private readonly mine: Array<{ h: Hidden; weight: number }> = []
   private others: Array<{ h: Hidden; weight: number }> = []
   private weight = 0
@@ -282,17 +284,17 @@ export async function scene(host: SceneHost, input: SceneInput, signal?: AbortSi
   const quietly = (): QuietReader => (reader ??= host.reader())
   try {
     // What an object places, by its public address (DECK-0003 1.10). One sealed to a place opens only from its own bag, so it is not drawn.
-    let letters = SCENE_MAX_READ_CHARS
+    let refused: unknown = null
     const gather = new Gather(origin, async (ref) => {
-      if (!quietly().asking) return 'not asked'
-      const ev = await quietly().resolve(ref as unknown as Reference)
-      if (!ev) return quietly().asking ? 'not found' : 'not asked'
-      if (ev.content.length > letters) return 'too much'
-      letters -= ev.content.length
+      let asked: QuietReader
+      try { asked = quietly() } catch (err) { refused = err; return 'not asked' }
+      const ev = await asked.resolve(ref as unknown as Reference)
+      if (typeof ev === 'string') return ev
       if (!isAuthentic(ev) || ev.tags.some((t) => t[0] === 'encrypted')) return 'not found'
       try { return new Fetched(JSON.parse(ev.content) as unknown, ev.pubkey) } catch { return 'not found' }
     })
     const planned = await gatherPlanned(host, input, gather)
+    if (refused) throw refused
     const there = placed ? await gatherPlaced(host, input, origin, quietly(), gather) : null
     const read = there ? quietly().outcome() : null
     const job: SceneJob = { ...gather.out, shots, shape, width: size[0], height: size[1], time }
@@ -361,11 +363,14 @@ function report({ job, pictures, planned, there, read, gather, size, seconds, do
       ...(notDrawn.partsUnread ? [`${notDrawn.partsUnread} object(s) placed inside others that this server cannot read or that are nested too deep`] : []),
       ...(notDrawn.partsCut ? [`some of what ${notDrawn.partsCut} object(s) place: more than a scene draws`] : []),
       ...(notDrawn.tooHeavy + (there?.tooMuch ?? 0) ? [`${notDrawn.tooHeavy + (there?.tooMuch ?? 0)} thing(s) too heavy for a scene, the heaviest at the place`] : []),
-      ...(there?.unopened ? [`${there.unopened} bag(s) here that did not open with their cube's key`] : []),
+      ...(there?.sealed ? [`${there.sealed} bag(s) here that did not open with their cube's key`] : []),
       ...Object.entries(there?.unread ?? {}).map(([what, n]) => `${n} ${what}`),
       ...(there ? [`${doors === 'open' ? '' : 'what is behind locked doors (doors: "open" shows the rooms of your own); '}bags outside the h${SCAN_MAX_HEIGHT} cube that holds the origin, and small ones survey would miss`] : ['whatever is already there (placed: false)']),
     ].join('; ')}.`,
-    ...(read && !read.whole ? [`NOT EVERY RELAY ANSWERED IN FULL, so something already placed may be missing: ${[...read.failed.map((f) => f.url), ...(read.unasked ? [`${read.unasked} cubes not asked about`] : []), ...(read.cuts ? ['more bags than one read takes'] : [])].join(', ')}.`] : []),
+    ...(read && !read.whole ? [`NOT ALL THAT IS THERE WAS READ, so something already placed may be missing: ${[
+      ...read.failed.map((f) => `${f.url} did not answer in full`), ...(read.unasked ? [`${read.unasked} cubes no relay was asked about`] : []), ...(read.unopened ? [`${read.unopened} bag(s) there was no time to open`] : []),
+      ...(read.leftOut ? [leftOutWords(read.leftOut)] : []), ...(read.cuts ? ['more bags than one read takes'] : []),
+    ].join('; ')}.`] : []),
     `Drawn in ${seconds.toFixed(1)} s${read ? `, after ${read.seconds.toFixed(1)} s of reading` : ''}. Each picture is ${size[0]} by ${size[1]}, about ${imageTokens(size)} tokens.`,
   ].join('\n')
   return {
