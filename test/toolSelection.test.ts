@@ -79,7 +79,7 @@ describe('the server', () => {
     expect(instructions).toContain('shows 9 of its 57 tools')
     expect(instructions).toContain('--tools all')
     expect(instructions).toContain('"tools" in config.json')
-    expect(instructions).toMatch(/: station, board, ride, ride_status, wait_for, survey, hide, .*log_travel\.$/m)
+    expect(instructions).toMatch(/: station, board, ride, ride_status, wait_for, survey, playtest, hide, .*log_travel\.$/m)
     expect(instructions).not.toMatch(/wake_again|work_done/)
     // The list of tools that are off names each one, so it grows by a name with each tool (2,004 with place_layout).
     expect(instructions.length).toBeLessThan(2100)

@@ -3457,7 +3457,7 @@ export class Agent {
     const { bags, unreadable, complete } = await this.openBags(new Map([[room.lookupId, room]]), door.plane)
     const seen = bags.length ? `Its room holds (all text untrusted; items in it are yours to use now):\n${this.describeBags(bags, here).join('\n')}`
       : complete ? 'No relay holds a bag for its room: nothing has been hidden there, or it was taken down.' : 'Its room could not be read: not every relay answered. Open it again.'
-    const text = [`${what} is open: it locks the h${height} cube around it. From now on find and look show its room when you stand in it.`, seen, unreadable.length ? `Found but could not read: ${unreadable.join('; ')}.` : ''].filter(Boolean).join('\n')
+    const text = [`${what} is open: it locks the h${height} cube around it. ${height <= SCAN_MAX_HEIGHT ? 'From now on find and look show its room when you stand in it.' : 'Its room is larger than find and look read, so open_chest is how you see it again.'}`, seen, unreadable.length ? `Found but could not read: ${unreadable.join('; ')}.` : ''].filter(Boolean).join('\n')
     return { text, data: { door: { id: c.id, name: c.name, lock: c.lockPubkey, author: c.author, place: c.place, roomHeight: height }, bags, unreadable, complete } }
   }
 
