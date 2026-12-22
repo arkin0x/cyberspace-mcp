@@ -23,8 +23,10 @@ import type { Filter } from 'nostr-tools/filter'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { mergeAnswers, type RelayAnswer } from '../nostr/relayOutcome.js'
 import { Relays } from '../nostr/relays.js'
+import type { NostrEvent } from '../nostr/event.js'
 import { quoted } from '../nearby.js'
 import { readBags, type BagKey, type ReadBag } from './bagReader.js'
+import type { Reference } from './bags.js'
 import { ObjectReads } from './objectReads.js'
 import { ReferenceBatcher } from './referenceBatch.js'
 
@@ -61,6 +63,9 @@ export interface QuietOutcome {
   seconds: number
 }
 
+/** The author an object named by no bag counts under: with what strangers place. */
+const NOBODY = ''
+
 export class QuietReader {
   private readonly relays: Relays
   private readonly references: ReferenceBatcher
@@ -75,6 +80,8 @@ export class QuietReader {
   private readonly timer: ReturnType<typeof setTimeout>
   private readonly cancel = (): void => this.over.abort('the call was cancelled')
   private cuts = 0
+  private readonly wanted: Array<{ name: string; ref: Reference; done: () => void }> = []
+  private stepping = false
 
   constructor(private readonly options: QuietReaderOptions) {
     const once = generateSecretKey()
@@ -129,6 +136,32 @@ export class QuietReader {
     this.unasked += left
     this.cuts += cuts
     this.unopened += unopened
+  }
+
+  /** The event a reference names, once a read and within what a read takes in: a public object something placed is made of (scene). Or why there is none. */
+  async resolve(ref: Reference): Promise<NostrEvent | 'not found' | 'not asked' | 'too much'> {
+    const asking = (): boolean => !this.stopped && this.live.length > 0
+    const name = `${ref[0]}:${ref[1]}`
+    if (!this.reads.has(name)) {
+      if (!asking()) return 'not asked'
+      await new Promise<void>((done) => {
+        this.wanted.push({ name, ref, done })
+        if (!this.stepping) { this.stepping = true; setTimeout(() => void this.steps(), 0) }
+      })
+      if (!this.reads.has(name)) return this.reads.room(NOBODY) > 0 ? 'not asked' : 'too much'
+    }
+    return this.reads.get(name) ?? (asking() ? 'not found' : 'not asked')
+  }
+
+  /** Ask for the objects `resolve` wants in growing steps, as unbag asks for a bag's: few until their size is known, and none once there is no room. */
+  private async steps(): Promise<void> {
+    while (this.wanted.length) {
+      await Promise.all(this.wanted.splice(0, this.reads.step(NOBODY)).map(async ({ name, ref, done }) => {
+        if (!this.stopped && this.live.length > 0 && this.reads.room(NOBODY) > 0) await this.reads.take(name, NOBODY, () => this.references.resolve(ref))
+        done()
+      }))
+    }
+    this.stepping = false
   }
 
   outcome(): QuietOutcome {

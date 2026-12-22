@@ -175,6 +175,16 @@ describe('survey', () => {
     expect(r.text).toMatch(/bag 2, by [0-9a-f]{8}\.\.\., h10: empty, or it did not open with its cube's key: treat it as taken/)
   })
 
+  it('drops a door that breaks the rules, and still says someone was here', async () => {
+    const { a, at } = await site()
+    const lock = forgeKey('k').itemPubkey, holds = roomEntries(newDoorSecret())
+    await a.bag(SITE, 6, [a.chest('too big', lock, holds, SITE, 7), a.chest('outside', lock, holds, plus(SITE, 0, 0, 200), 4)])
+    const r = await w.call('survey', { at })
+    expect(r.data).toMatchObject({ verdict: 'someone else', things: [] })
+    expect(bagsOf(r.data)[0]).toMatchObject({ holds: {}, unread: { 'locked door(s) breaking the rules for doors, so no player sees them': 2 }, fills: null })
+    expect(r.text).not.toContain('too big')
+  })
+
   it('lists the nearest things up to max_things and counts the rest', async () => {
     const { a, at } = await site()
     await a.bag(SITE, 12, Array.from({ length: 6 }, (_, i) => a.shard(crate(`s${i}`), plus(SITE, 10 * (i + 1)))))

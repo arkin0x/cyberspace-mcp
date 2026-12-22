@@ -77,6 +77,7 @@ import { bagInPlane, bagKey, newerBag, ITEMS_KEPT, KeyStore, keyItemOfHeld, plan
 import { SURVEY_MIN_DEPTH, surveyKeys } from './space/surveyKeys.js';
 import { StateDir } from './state/dir.js';
 import { SURVEYS_PER_MINUTE, SURVEY_MS, Survey } from './survey.js';
+import { SCENE_READ_MS, scene } from './scene/tool.js';
 import { Stranger } from './playtest.js';
 import { Refusal } from './tool.js';
 import { Transit } from './transit.js';
@@ -3812,6 +3813,36 @@ export class Agent {
             images: [{ data: r.png.toString('base64'), mimeType: 'image/png' }],
             data: { source, name: shard.name, mode: shard.mode, unit: shard.unit, vertices: r.vertices, faces: r.faces, bounds: r.bounds, view: r.view, size: r.size, backFacing: r.backFacing, partsNotDrawn: r.partsNotDrawn, ...(r.eye ? { eye: { ticks: drawnEye(shard), chosen: r.eye.chosen } } : {}), pngBytes: r.png.length, ms: Math.round(r.ms) },
         };
+    }
+    /**
+     * scene: a place as a player would see it, planned pieces and all
+     * (scene/tool.ts). Read as survey reads, so it signs, publishes, holds and
+     * logs nothing, and its answer never says where the place is.
+     */
+    async scene(input = {}, signal) {
+        // One from its reading to its last picture: what it reads stays in memory until it is drawn.
+        if (this.sceneRunning)
+            throw new Refusal('A scene is already running, and one runs at a time. Wait for its answer, then ask again.');
+        this.sceneRunning = true;
+        try {
+            return await scene({
+                here: this.keeper.place(), target: (c, from) => this.target(c, from), me: this.pubkey, quiet: (h) => this.quietHidden(h),
+                reader: () => this.sceneReader(signal), doors: this.doors, kits: this.kits,
+            }, input, signal);
+        }
+        finally {
+            this.sceneRunning = false;
+        }
+    }
+    sceneRunning = false;
+    /** A scene's reader opens the connections a survey does, so the two are counted together. */
+    sceneReader(signal) {
+        const now = Date.now();
+        this.surveysBegun = this.surveysBegun.filter((t) => now - t < 60_000);
+        if (this.surveysBegun.length >= SURVEYS_PER_MINUTE)
+            throw new Refusal(`${SURVEYS_PER_MINUTE} scenes and surveys read your relays in the last minute, the most they are asked for. Draw what is there again in ${Math.ceil((this.surveysBegun[0] + 60_000 - now) / 1000)} s, or your layout alone now with placed: false.`);
+        this.surveysBegun.push(now);
+        return this.quietReader(SCENE_READ_MS, signal);
     }
     // ---- set_avatar (avatar.ts) ----------------------------------------------
     /**
