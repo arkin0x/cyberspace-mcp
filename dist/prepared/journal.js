@@ -182,7 +182,8 @@ export class Journal {
      */
     doubt(step) {
         this.apply(step);
-        this.kept.unsure[step.key.lookupId] = { event: step.event, key: step.key, over: step.over };
+        const id = step.key.lookupId;
+        this.kept.unsure[id] = { event: step.event, key: step.key, over: [...(this.kept.unsure[id]?.over ?? []), ...(step.over ? [step.over] : [])] };
         this.save();
     }
     takeOut(lookupId, piece) {
@@ -210,7 +211,8 @@ export class Journal {
                 continue;
             const { key, ...rest } = o;
             // Beside a newer version of the same piece it is one too many, under a name no plan has.
-            const p = { ...rest, id: k.placed[placeKey(lookupId, o.id)] ? `${o.id}~${key.slice(0, 16)}` : o.id, entry };
+            // Its object may be deleted, or about to be: as no plan has it, so it is made anew where it is wanted.
+            const p = { ...rest, ...(rest.object ? { hash: '', body: '' } : {}), id: k.placed[placeKey(lookupId, o.id)] ? `${o.id}~${key.slice(0, 16)}` : o.id, entry };
             delete k.out[placeKey(lookupId, key)];
             k.placed[placeKey(lookupId, p.id)] = p;
             back.push(p);
@@ -269,7 +271,9 @@ export class Journal {
     leaveOut(url, bags) {
         if (this.kept.left[url])
             return;
-        this.kept.left[url] = { bags, deletions: [] };
+        // What the run that stopped has deleted already may have missed it too.
+        const run = this.run?.kind === 'down' ? this.run.steps.filter((s) => this.isTaken(s)) : [];
+        this.kept.left[url] = { bags: bags + run.filter((s) => s.kind === 'bag' && s.deleted).length, deletions: run.flatMap((s) => (s.kind === 'deletion' ? [s.event] : [])) };
         this.save();
     }
     /** A relay left out before has everything now. */

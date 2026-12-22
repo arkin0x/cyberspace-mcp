@@ -44,8 +44,8 @@ export interface Run {
 /** A piece taken out of a bag, by the entry it was: something else with an old copy of the bag may write it back. */
 export type TakenOut = Omit<PlacedPiece, 'entry'> & { key: string }
 
-/** A bag that went out without a word on whether a relay took it, whole, and the version it was written over. Until it is written over in its turn, it may be there whatever the relays say. */
-export interface Unsure { event: NostrEvent; key: BagKey; over: string | null }
+/** A bag that went out without a word on whether a relay took it, whole, and every version it was written over since the last one known: a relay that shows one of those has not shown this. Until it is written over in its turn, it may be there whatever the relays say. */
+export interface Unsure { event: NostrEvent; key: BagKey; over: string[] }
 
 /** A relay left out of a `down`: how much of the place it had, and the requests to delete objects it still has to get. */
 export interface LeftOut { bags: number; deletions: NostrEvent[] }
@@ -236,7 +236,8 @@ export class Journal {
    */
   doubt(step: BagStep): void {
     this.apply(step)
-    this.kept.unsure[step.key.lookupId] = { event: step.event, key: step.key, over: step.over }
+    const id = step.key.lookupId
+    this.kept.unsure[id] = { event: step.event, key: step.key, over: [...(this.kept.unsure[id]?.over ?? []), ...(step.over ? [step.over] : [])] }
     this.save()
   }
 
@@ -262,7 +263,8 @@ export class Journal {
       if (!o) continue
       const { key, ...rest } = o
       // Beside a newer version of the same piece it is one too many, under a name no plan has.
-      const p = { ...rest, id: k.placed[placeKey(lookupId, o.id)] ? `${o.id}~${key.slice(0, 16)}` : o.id, entry }
+      // Its object may be deleted, or about to be: as no plan has it, so it is made anew where it is wanted.
+      const p = { ...rest, ...(rest.object ? { hash: '', body: '' } : {}), id: k.placed[placeKey(lookupId, o.id)] ? `${o.id}~${key.slice(0, 16)}` : o.id, entry }
       delete k.out[placeKey(lookupId, key)]
       k.placed[placeKey(lookupId, p.id)] = p
       back.push(p)
@@ -318,7 +320,9 @@ export class Journal {
   /** This relay is left out of what is taken down, and keeps what it has: `bags` of the place's. */
   leaveOut(url: string, bags: number): void {
     if (this.kept.left[url]) return
-    this.kept.left[url] = { bags, deletions: [] }
+    // What the run that stopped has deleted already may have missed it too.
+    const run = this.run?.kind === 'down' ? this.run.steps.filter((s) => this.isTaken(s)) : []
+    this.kept.left[url] = { bags: bags + run.filter((s) => s.kind === 'bag' && s.deleted).length, deletions: run.flatMap((s) => (s.kind === 'deletion' ? [s.event] : [])) }
     this.save()
   }
 

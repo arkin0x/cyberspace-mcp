@@ -222,6 +222,8 @@ export async function buildBag(t, current, o) {
         throw new Refusal(`The h${t.height} bag of piece ${t.want[0]?.n ?? 0} would name more than ${MAX_REFERENCES_PER_BAG} objects, the most ONOSENDAI reads in one. Give some of its pieces another height.`);
     if (t.height === ROOM_HEIGHT && final.filter((e) => readWell(e, bag)?.out === false).length > MAX_WELLS)
         throw new Refusal(`One room would hold more than ${MAX_WELLS} of the key's gravity wells, the most a player feels.`);
+    // The same object under another reference to it, as after a move inside the cube, is still named.
+    const named = new Set(final.flatMap((e) => (isReference(e) ? [e[1]] : [])));
     const deleted = final.length === 0;
     let event;
     if (deleted) {
@@ -234,7 +236,7 @@ export async function buildBag(t, current, o) {
         event = signEvent({ ...template, tags: [...template.tags, ...own] }, signer.sk);
     }
     return {
-        target: t, event, deleted, bytes: deleted ? 0 : signedBytes(event), objects, places, retired,
+        target: t, event, deleted, bytes: deleted ? 0 : signedBytes(event), objects, places, retired: retired.filter((l) => !named.has(l.address)),
         card: t.want.some((p) => p.body.type === 'card'),
     };
 }

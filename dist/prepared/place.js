@@ -186,7 +186,7 @@ export class PreparedPlace {
             let event = newestIn(held, id);
             const first = held.get(this.canonical)?.get(id)?.id ?? null;
             let last = this.lastKnown(journal, id);
-            /** Everything known of the bag from now on is past the version no relay has, when that was agreed to. */
+            /** What is known of the bag, from now on without the version only the tools speak of, when that was agreed to. */
             const without = () => {
                 const code = shortHash([id, last.id]);
                 if (!this.agreed.has(code)) {
@@ -208,7 +208,7 @@ export class PreparedPlace {
                     journal.noteGone(id, await this.deletionOn(id, journal.bags[id].id, journal.bags[id].createdAt), last.deletedAt);
             }
             const lost = journal.unsure[id];
-            const unseen = !!lost && (event ? event.id === lost.over : !leaving && !(await this.seenGone(journal, id, { at: lost.event.created_at, id: lost.event.id })));
+            const unseen = !!lost && (event ? lost.over.includes(event.id) : !leaving && !(await this.seenGone(journal, id, { at: lost.event.created_at, id: lost.event.id })));
             if (unseen)
                 event = lost.event;
             last = this.lastKnown(journal, id);
@@ -223,8 +223,11 @@ export class PreparedPlace {
                 continue;
             }
             // Writing over an older version than one known to have been taken would lose what came after.
-            if (last.at > last.deletedAt && event.id !== last.id && !newer(event, { id: last.id, created_at: last.at }) && !without())
+            const older = () => last.at > last.deletedAt && event.id !== last.id && !newer(event, { id: last.id, created_at: last.at });
+            if (older() && last.signedOnly && !without())
                 continue;
+            if (older())
+                throw new Refusal(`The relays gave back an older version of the key's h${key.height} bag than one a relay is known to have had. Nothing more was sent: run it again when they have caught up.`);
             const sealed = ciphertextOf(event);
             const plain = sealed && await decryptForRegion(hexToBytes(key.keyHex), sealed);
             let entries = null;
@@ -242,9 +245,9 @@ export class PreparedPlace {
             const which = (list) => list.map((a) => `h${a.height}`).join(', ');
             const [none, older] = [ahead.filter((a) => a.none), ahead.filter((a) => !a.none)];
             throw new Refusal([
-                ...(older.length ? [`The relays gave back an older version of the key's bag (${which(older)}) than the newest it is known to have signed.`] : []),
+                ...(older.length ? [`The relays gave back an older version of the key's bag (${which(older)}) than the newest the server's own tools signed.`] : []),
                 ...(none.length ? [`The server's own tools signed a bag with this key (${which(none)}) that no relay has.`] : []),
-                `Nothing more was sent. If the relays only have to catch up, run it again later. If the server's tools signed it and it never went out, starting that server sends it. To go on without it, and lose what only it holds, add --edited ${[...this.agreed, ...ahead.map((a) => a.code)].join()}.`,
+                `Nothing more was sent. Whether a relay ever had it is not known. If the relays only have to catch up, run it again later. If it never went out, starting that server sends it. To go on without it, and lose what only it holds, add --edited ${[...this.agreed, ...ahead.map((a) => a.code)].join()}.`,
             ].join('\n'));
         }
         return out;
@@ -743,6 +746,9 @@ export class PreparedPlace {
         const had = Object.values(journal.bags).filter((b) => !b.deleted).length;
         const leave = async () => { for (const url of out)
             journal.leaveOut(url, had); };
+        // One that goes on works nothing out anew, so it is noted before.
+        if (going)
+            await leave();
         const done = await this.carryOut('down', code, null, journal, planFile, { edited: opts.edited, before: leave });
         await leave();
         const even = await this.alike(journal, true);

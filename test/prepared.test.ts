@@ -856,6 +856,31 @@ describe('what was sent stays known, and stays out of an agent\'s hands', () => 
     expect(well.map((e) => e.tags.some((t) => t[0] === 'status' && t[1] === 'out'))).toEqual([true])
   })
 
+  it('two versions refused one after the other, with the plan changed between, leave nothing behind', async () => {
+    const versions: Raw[][][] = [
+      [[shard('a', [0, 0, 0], 9), shard('b', [0, 0, 0], 9), shard('c', [0, 0, 0], 9)], [shard('a', [0, 0, 0], 9), shard('c', [0, 0, 0], 9)], [shard('a', [0, 0, 0], 9)]],
+      // By reference: another object each time.
+      [1, 2, 3].map((n) => [{ id: 'hall', type: 'shard', object: { ...large(), name: `Hall ${n}` }, at: [0, 0, 0], height: 9 }]),
+    ]
+    for (const [first, second, third] of versions) {
+      relay.policy.refuse = () => null
+      write(first)
+      expect((await place()).code).toBe(0)
+      relay.policy.refuse = (e) => (e.kind === HIDDEN_KIND ? 'blocked: no' : null)
+      for (const list of [second, third]) {
+        clock += 100
+        write(list)
+        expect((await place()).code).toBe(1)
+      }
+      relay.policy.refuse = () => null
+      clock += 100
+      const r = await down()
+      expect(r.code, r.text).toBe(0)
+      expect(relay.all().filter((e) => e.kind === HIDDEN_KIND || e.kind === OBJECT_KIND)).toEqual([])
+      clock += 100
+    }
+  })
+
   it('an agent\'s server on the key\'s folder neither lists, opens nor moves any of it', async () => {
     write([shard('a', [0, 0, 0], 9), shard('b', [0, 0, 0], 5, 8)])
     expect((await place()).code).toBe(0)
@@ -990,6 +1015,72 @@ describe('what was sent stays known, and stays out of an agent\'s hands', () => 
     expect(rest.code, rest.text).toBe(0)
     expect([hidden(second).length, objects(second)]).toEqual([0, 0])
     expect((await run('status', file, '--state', state)).code).toBe(0)
+  })
+
+  it('leaves it out of a run that had begun as well, and still owes it every deletion', async () => {
+    const second = network.add(OTHER)
+    write([shard('a', [0, 0, 0], 5), { id: 'hall', type: 'shard', object: large(), at: [0, 0, 0], height: 9 }], { relays: [RELAY, OTHER] })
+    expect((await place()).code).toBe(0)
+    clock += 100
+    const taking = await code()
+    // It stops after the first bag, and then the second relay dies.
+    relay.policy.refuse = (e) => (e.kind === 5 && e.tags[0][1].endsWith(lookup([0, 0, 0], 5)) ? 'error: busy' : null)
+    expect((await run('down', file, ...as(), '--confirm', taking)).code).toBe(1)
+    relay.policy.refuse = () => null
+    second.policy.reachable = false
+    const r = await run('down', file, ...as(), '--confirm', taking, '--without', OTHER)
+    expect(r.text).toContain('Going on with the run that stopped')
+    expect(r.text).toContain('was left out: 2 bag(s) and 1 object(s)')
+    second.policy.reachable = true
+    clock += 100
+    const rest = await down()
+    expect(rest.code, rest.text).toBe(0)
+    expect(second.all().filter((e) => e.kind === HIDDEN_KIND || e.kind === OBJECT_KIND)).toEqual([])
+  })
+
+  it('a large shard written back after its object was deleted is made anew', async () => {
+    const hall = { id: 'hall', type: 'shard', object: large(), at: [0, 0, 0], height: 9 }
+    write([hall, shard('b', [0, 0, 0], 9)])
+    await place()
+    const old = (await entriesOf(bagAt([0, 0, 0], 9), 9)).find(isReference)!
+    clock += 100
+    write([shard('b', [0, 0, 0], 9)])
+    expect((await place()).code).toBe(0)
+    clock += 100
+    await rewrite(9, (es) => [...es, old])
+    clock += 100
+    write([hall, shard('b', [0, 0, 0], 9)])
+    const r = await place()
+    expect(r.code, r.text).toBe(0)
+    expect(r.text).toContain('all 2 pieces are there and open')
+    expect((await entriesOf(bagAt([0, 0, 0], 9), 9)).length).toBe(2)
+    // Moved in its cube it keeps its object, also when the reference before is written back beside it.
+    const now = (await entriesOf(bagAt([0, 0, 0], 9), 9)).find(isReference)!
+    clock += 100
+    write([{ ...hall, at: [1, 0, 0] }, shard('b', [0, 0, 0], 9)])
+    expect((await place()).code).toBe(0)
+    clock += 100
+    await rewrite(9, (es) => [...es, now])
+    clock += 100
+    const again = await place()
+    expect(again.code, again.text).toBe(0)
+    expect((await entriesOf(bagAt([0, 0, 0], 9), 9)).length).toBe(2)
+  })
+
+  it('has no way past an older answer than a version a relay is known to have had', async () => {
+    write([shard('a', [0, 0, 0], 9)])
+    await place()
+    const first = bagAt([0, 0, 0], 9)!
+    clock += 100
+    write([shard('a', [1, 0, 0], 9)])
+    await place()
+    relay.events.clear()
+    relay.seed(first)
+    clock += 100
+    const r = await down()
+    expect(r.code).toBe(1)
+    expect(r.text).toContain('older version')
+    expect(r.text).not.toContain('--edited')
   })
 
   it('an Aurora of the key\'s own in the same room is never taken for the plan\'s', async () => {
