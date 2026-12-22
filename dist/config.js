@@ -39,6 +39,8 @@ Usage: cyberspace-mcp init                     Set up an agent once: key, operat
        cyberspace-mcp wake pause|resume|status  Pause or resume the waker.
        cyberspace-mcp kits add <zip>|list|remove <kit>
                                                 The building kits on this machine (kits --help).
+       cyberspace-mcp prepared check|place|status|down <plan>
+                                                A whole place from one private file (prepared --help).
        cyberspace-mcp [stdio] [--state <dir>] [options]
                                                 The stdio MCP server, for a client that starts it itself.
 

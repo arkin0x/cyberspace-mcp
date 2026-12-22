@@ -86,11 +86,14 @@ describe('the client tag', () => {
       'nostr/event.ts': /finalizeEvent\(attributed\(template\)/,
       // NIP-42 relay auth (kind 22242): a proof handed to one relay, never published.
       'agent.ts': /signAuth: async \(t\) => finalizeEvent\(t, this\.sk\)/,
+      'prepared/command.ts': /signAuth: async \(t\) => finalizeEvent\(t, sk\)/,
       'doctor.ts': /signAuth: async \(t\) => finalizeEvent\(t, secret\)/,
       // Relay auth for a survey, signed with a key made for that one read, never the agent's.
       'hidden/quietReader.ts': /signAuth: async \(t\) => finalizeEvent\(t, once\)/,
       // The NIP-17 seal (empty tags by the NIP) and the gift wrap (reveals nothing).
       'nostr/dm.ts': /finalizeEvent\(\{ kind: (SEAL_KIND|WRAP_KIND),/,
+      // Gravity wells and Auroras: "A writer writes the tags above and no others" (DECK-0010 §8.8.4, §8.12.4). signStanding refuses any other kind.
+      'prepared/gameItems.ts': /const e = finalizeEvent\(template, secretKey\)/,
       // Relay auth and wallet requests, signed with the wallet connection's own key, never the agent's.
       'nwc.ts': /finalizeEvent\(t, sk\)|finalizeEvent\(\{ kind: NWC_REQUEST_KIND,/,
     }

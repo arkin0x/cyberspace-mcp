@@ -284,7 +284,7 @@ export class Placements {
     // Bags hidden before this record existed (2026-10-20): every bag of the
     // agent's that find or hide noted, with the key still held, is its own.
     for (const b of host.keys.bags.values()) {
-      if (b.author !== host.pubkey || host.keys.mine.has(b.lookupId)) continue
+      if (b.author !== host.pubkey || host.keys.mine.has(b.lookupId) || host.keys.isApart(b.lookupId)) continue
       const key = host.keys.byLookupId(b.lookupId)
       if (key) host.keys.noteOwnBag(key, b.createdAt, { bagId: b.bagId })
     }
@@ -361,6 +361,7 @@ export class Placements {
     const address = `${HIDDEN_KIND}:${me}:${lookupId}`
     const deletedAt = Math.max(
       this.host.keys.mine.get(lookupId)?.deletedAt ?? 0,
+      this.host.keys.apart.get(lookupId)?.deletedAt ?? 0,
       ...this.host.outbox.entries.filter((o) => o.event.kind === 5 && o.event.pubkey === me && o.event.tags.some((t) => t[0] === 'a' && t[1] === address) && this.liveDeletion(o)).map((o) => o.event.created_at),
     )
     return deletedAt >= best.created_at ? null : best
@@ -411,9 +412,10 @@ export class Placements {
    * not this server reads it. The canonical relay must answer, since it is
    * where every reader looks and where a rewrite lands (review of #32: a
    * rewrite from a lesser relay's older copy dropped what only the canonical
-   * relay held).
+   * relay held). A bag set apart for a prepared place is refused unread.
    */
   async ownBag(lookupId: string, regionKey: Uint8Array): Promise<{ current: NostrEvent | null; entries: BagEntry[]; silent: string[] }> {
+    if (this.host.keys.isApart(lookupId)) throw new Refusal('That bag is not written by the tools: the person who runs this machine keeps it apart. Nothing was published. Another height or place has a bag of its own.')
     const answers = await this.host.relays.queryEach({ kinds: [HIDDEN_KIND], authors: [this.host.pubkey], '#d': [lookupId] })
     const silent = Placements.silentWords(answers)
     if (!answers.some((a) => a.outcome === 'answered' && normalizeURL(a.url) === this.canonical)) {
@@ -428,7 +430,12 @@ export class Placements {
     return { current, entries, silent }
   }
 
-  /** Every bag of the agent's on the relays (and in its outbox), opened where a key is held, each thing in it as a row. */
+  /**
+   * Every bag of the agent's on the relays (and in its outbox), opened where a
+   * key is held, each thing in it as a row. A bag set apart for a prepared
+   * place is neither among them nor spoken of: it is meant as a surprise, and
+   * what a tool returns goes into a chat.
+   */
   private async readAll(): Promise<Reading> {
     const answers = await this.host.relays.queryEach({ kinds: [HIDDEN_KIND], authors: [this.host.pubkey], limit: MAX_OWN_BAGS })
     if (Placements.answered(answers).length === 0) {
@@ -441,6 +448,7 @@ export class Placements {
     for (const e of events) if (e.kind === HIDDEN_KIND && e.pubkey === this.host.pubkey) ids.add(dOf(e))
     for (const o of this.host.outbox.entries) if (!o.dropped && o.event.kind === HIDDEN_KIND && o.event.pubkey === this.host.pubkey) ids.add(dOf(o.event))
     for (const b of this.host.keys.mine.values()) if (b.lastEvent) ids.add(b.lookupId)
+    for (const d of [...ids]) if (this.host.keys.isApart(d)) ids.delete(d)
     // A version only this server holds, that a deletion on the relays (another session's, or one the outbox no longer carries) took down, is gone.
     const onlyHere = [...ids].map((d) => this.newestOwn(d, events)).filter((e): e is NostrEvent => !!e && !events.some((x) => x.id === e.id))
     const deleted = await this.deletedElsewhere(onlyHere)

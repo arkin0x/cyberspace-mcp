@@ -1,0 +1,776 @@
+{
+ "note": "From the public DECK-0010 vectors (cyberspace decks/gravity-well-vectors.json entries and decks/blueprints-vectors.json card.by_creator).",
+ "room": {
+  "x": "12288",
+  "y": "8192",
+  "z": "28672"
+ },
+ "entries": [
+  {
+   "name": "standing",
+   "bag_created_at": 1797600000,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "cores",
+      "4"
+     ],
+     [
+      "strength",
+      "1"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ],
+     [
+      "-"
+     ]
+    ]
+   },
+   "valid": true,
+   "standing": true
+  },
+  {
+   "name": "strength changed",
+   "bag_created_at": 1797600600,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600600,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "cores",
+      "4"
+     ],
+     [
+      "strength",
+      "2"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ],
+     [
+      "-"
+     ]
+    ]
+   },
+   "valid": true,
+   "standing": true
+  },
+  {
+   "name": "picked up",
+   "bag_created_at": 1797600900,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600900,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "cores",
+      "4"
+     ],
+     [
+      "strength",
+      "1"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ],
+     [
+      "status",
+      "out"
+     ],
+     [
+      "-"
+     ]
+    ]
+   },
+   "valid": true,
+   "standing": false
+  },
+  {
+   "name": "unknown tag",
+   "bag_created_at": 1797600000,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "cores",
+      "4"
+     ],
+     [
+      "strength",
+      "1"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ],
+     [
+      "-"
+     ],
+     [
+      "x-later",
+      "anything"
+     ]
+    ]
+   },
+   "valid": true,
+   "standing": true
+  },
+  {
+   "name": "no protected tag",
+   "bag_created_at": 1797600000,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "cores",
+      "4"
+     ],
+     [
+      "strength",
+      "1"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ]
+    ]
+   },
+   "valid": true,
+   "standing": true
+  },
+  {
+   "name": "three cores",
+   "bag_created_at": 1797600000,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "cores",
+      "3"
+     ],
+     [
+      "strength",
+      "1"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ],
+     [
+      "-"
+     ]
+    ]
+   },
+   "valid": false,
+   "reason": "cores not a step"
+  },
+  {
+   "name": "sixty-four cores",
+   "bag_created_at": 1797600000,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "cores",
+      "64"
+     ],
+     [
+      "strength",
+      "1"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ],
+     [
+      "-"
+     ]
+    ]
+   },
+   "valid": false,
+   "reason": "cores not a step"
+  },
+  {
+   "name": "strength 1.0",
+   "bag_created_at": 1797600000,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "cores",
+      "4"
+     ],
+     [
+      "strength",
+      "1.0"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ],
+     [
+      "-"
+     ]
+    ]
+   },
+   "valid": false,
+   "reason": "strength not a step"
+  },
+  {
+   "name": "strength 1.5",
+   "bag_created_at": 1797600000,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "cores",
+      "4"
+     ],
+     [
+      "strength",
+      "1.5"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ],
+     [
+      "-"
+     ]
+    ]
+   },
+   "valid": false,
+   "reason": "strength not a step"
+  },
+  {
+   "name": "placed with a leading zero",
+   "bag_created_at": 1797600000,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "cores",
+      "4"
+     ],
+     [
+      "strength",
+      "1"
+     ],
+     [
+      "placed",
+      "01797600000"
+     ],
+     [
+      "-"
+     ]
+    ]
+   },
+   "valid": false,
+   "reason": "placed malformed"
+  },
+  {
+   "name": "placed after created_at",
+   "bag_created_at": 1797600000,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "cores",
+      "4"
+     ],
+     [
+      "strength",
+      "1"
+     ],
+     [
+      "placed",
+      "1797600001"
+     ],
+     [
+      "-"
+     ]
+    ]
+   },
+   "valid": false,
+   "reason": "placed after created_at"
+  },
+  {
+   "name": "created_at after the bag",
+   "bag_created_at": 1797599999,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "cores",
+      "4"
+     ],
+     [
+      "strength",
+      "1"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ],
+     [
+      "-"
+     ]
+    ]
+   },
+   "valid": false,
+   "reason": "created_at after the bag"
+  },
+  {
+   "name": "C in the next room",
+   "bag_created_at": 1797600000,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000002b20b6da2800"
+     ],
+     [
+      "cores",
+      "4"
+     ],
+     [
+      "strength",
+      "1"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ],
+     [
+      "-"
+     ]
+    ]
+   },
+   "valid": false,
+   "reason": "C outside the room and its twin"
+  },
+  {
+   "name": "C in the twin",
+   "bag_created_at": 1797600000,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa801"
+     ],
+     [
+      "cores",
+      "4"
+     ],
+     [
+      "strength",
+      "1"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ],
+     [
+      "-"
+     ]
+    ]
+   },
+   "valid": true,
+   "standing": true
+  },
+  {
+   "name": "version 2",
+   "bag_created_at": 1797600000,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "2"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "cores",
+      "4"
+     ],
+     [
+      "strength",
+      "1"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ],
+     [
+      "-"
+     ]
+    ]
+   },
+   "valid": false,
+   "reason": "unknown version"
+  },
+  {
+   "name": "missing cores",
+   "bag_created_at": 1797600000,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "strength",
+      "1"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ],
+     [
+      "-"
+     ]
+    ]
+   },
+   "valid": false,
+   "reason": "missing cores"
+  },
+  {
+   "name": "cores twice",
+   "bag_created_at": 1797600000,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "cores",
+      "4"
+     ],
+     [
+      "strength",
+      "1"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ],
+     [
+      "-"
+     ],
+     [
+      "cores",
+      "4"
+     ]
+    ]
+   },
+   "valid": false,
+   "reason": "cores twice"
+  },
+  {
+   "name": "status in",
+   "bag_created_at": 1797600000,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "cores",
+      "4"
+     ],
+     [
+      "strength",
+      "1"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ],
+     [
+      "-"
+     ],
+     [
+      "status",
+      "in"
+     ]
+    ]
+   },
+   "valid": false,
+   "reason": "status malformed"
+  },
+  {
+   "name": "other signer",
+   "bag_created_at": 1797600000,
+   "entry": {
+    "kind": 3345,
+    "pubkey": "2222222222222222222222222222222222222222222222222222222222222222",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "cores",
+      "4"
+     ],
+     [
+      "strength",
+      "1"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ],
+     [
+      "-"
+     ]
+    ]
+   },
+   "valid": false,
+   "reason": "signer is not the bag author"
+  },
+  {
+   "name": "aurora kind",
+   "bag_created_at": 1797600000,
+   "entry": {
+    "kind": 3344,
+    "pubkey": "1111111111111111111111111111111111111111111111111111111111111111",
+    "created_at": 1797600000,
+    "content": "",
+    "tags": [
+     [
+      "version",
+      "1"
+     ],
+     [
+      "C",
+      "00000000000000000000000000000000000000000000000000000fa2fffaa800"
+     ],
+     [
+      "cores",
+      "4"
+     ],
+     [
+      "strength",
+      "1"
+     ],
+     [
+      "placed",
+      "1797600000"
+     ],
+     [
+      "-"
+     ]
+    ]
+   },
+   "valid": false,
+   "reason": "kind"
+  }
+ ],
+ "card": {
+  "kind": 3343,
+  "created_at": 1795003600,
+  "content": "{\"id\":\"d6757720f7ad9d45fbde6b70dcf9c676bbfbd3075218d99f706782e154faec28\",\"pubkey\":\"f50b277a1e14106ee9aa0ad0408cbb8e6202499e049643b562e92668bad86aa6\",\"created_at\":1795000000,\"kind\":33343,\"tags\":[[\"d\",\"84b131f9c9fd4fe30f118e8c115e7dfd86c7debd3d2f7cef26ddddae053f8564\"],[\"version\",\"1\"],[\"encrypted\",\"aes-256-gcm\",\"izQS9Jq9GR560MqHGeWGn4q4dWyhc6TSjlCi/quxI3+Eqk+vwQQqkv8RYxCZNs9albU6FCfJUDMW3Oy2JCPxxpvXQ9bFpTyH5vSQpAi6URwMDXX1FQW98LckNI5QV1dDS8Cbya1KhAC25tZjXoyaZez5NXuG3wyA2f0GoHsLm+k6x6QHjWfBnqOgE/jpoH/4mgf8JHGswBvyXzBDN7p3glW2P4JTm2A29c4SepiaugYliv2KguekbiC6f2kj8wvt7fhplAZIw+AGXa9qmx25+PMDakw=\",\"cyberspace:blueprint\"],[\"title\",\"First prism\"],[\"alt\",\"A Cyberspace blueprint. Build it to find out what it makes: https://onosendai.tech\"]],\"content\":\"{\\\"size\\\":{\\\"x\\\":3,\\\"y\\\":3,\\\"z\\\":1},\\\"pal\\\":[0,null,42],\\\"cells\\\":[0,1,0,-1,1,0,1,2,1],\\\"lock\\\":\\\"standard\\\",\\\"prize\\\":{\\\"reveal\\\":\\\"description\\\",\\\"text\\\":\\\"A small prism that catches the light.\\\"}}\",\"sig\":\"4eeb5564812e27bf95effb38d2c26c2104efb9b4afbc31b7ec0c9c6aee25147d3d5317c6acdefeacdaf3672a31589f03b05700c0b429a6bab6af7b8b8ccddc5a\"}",
+  "tags": [
+   [
+    "C",
+    "0000000000000000000000000000000000000000000000000000000000000000"
+   ],
+   [
+    "-"
+   ]
+  ],
+  "pubkey": "f50b277a1e14106ee9aa0ad0408cbb8e6202499e049643b562e92668bad86aa6",
+  "id": "db5d1bd5bf8130c35320ddc610c5ae269fa8620b732f1eae10072625dcbf6f5b",
+  "sig": "c71a491b99c961b6f82b7f01481faba0ea1b392b512115c16fc8fd09659789cb4e5990816d35cf6a90b1e6c9d3736d4376351cd3282573e0cc5518e8e3cc45a3"
+ }
+}

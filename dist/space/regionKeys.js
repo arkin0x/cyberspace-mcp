@@ -111,6 +111,7 @@ const ITEMS_FILE = 'keys/items.json';
 const TAKEN_FILE = 'keys/taken.json';
 const CHESTS_FILE = 'keys/chests.json';
 const MINE_FILE = 'keys/mine.json';
+const APART_FILE = 'keys/apart.json';
 /** How many seen chests are kept; the oldest seen go first. */
 const CHESTS_KEPT = 1000;
 function alignedBaseOf(p, height) {
@@ -138,6 +139,8 @@ export class KeyStore {
     chests = new Map();
     /** The agent's own bags, by lookup id: never trimmed. */
     mine = new Map();
+    /** Bags of the same key's that prepared places write, by lookup id. */
+    apart = new Map();
     /** The thing placed or moved most recently, kept with the own bags. */
     lastPlaced = null;
     /** Move rollbacks not yet settled. */
@@ -150,6 +153,12 @@ export class KeyStore {
                 this.mine.set(b.lookupId, b);
         this.lastPlaced = own?.last ?? null;
         this.putBacks = own?.putBacks ?? [];
+        // Lost without a word, the tools would list what they must not.
+        const apart = dir.readJson(APART_FILE, null);
+        if (apart?.version !== 1 && dir.exists(APART_FILE))
+            throw new Error(`${dir.file(APART_FILE)} is damaged. Put it back from a backup.`);
+        for (const b of apart?.bags ?? [])
+            this.apart.set(b.lookupId, b);
         const keys = dir.readJson(KEYS_FILE, null);
         if (keys?.version === 1)
             for (const k of keys.keys)
@@ -464,6 +473,9 @@ export class KeyStore {
      * nothing is lost. `taken`: a relay took it, so it also counts as done.
      */
     noteOwnDeletion(lookupId, at, taken) {
+        const apart = this.apart.get(lookupId);
+        if (apart && taken && at > (apart.deletedAt ?? 0))
+            this.saveApart({ ...apart, deletedAt: at });
         const row = this.mine.get(lookupId);
         if (!row)
             return;
@@ -478,7 +490,33 @@ export class KeyStore {
     /** The least created_at the next version of an own bag may carry: newer than every version and deletion this server signed. */
     ownBagFloor(lookupId) {
         const b = this.mine.get(lookupId);
-        return b ? Math.max(b.lastAt, b.deletedAt ?? 0) + 1 : 0;
+        const a = this.apart.get(lookupId);
+        return a || b ? Math.max(b?.lastAt ?? 0, b?.deletedAt ?? 0, a?.sentAt ?? 0, a?.deletedAt ?? 0) + 1 : 0;
+    }
+    /** Whether a prepared place has something in this bag, or may have: the tools leave it be. */
+    isApart(lookupId) {
+        return (this.apart.get(lookupId)?.places.length ?? 0) > 0;
+    }
+    /** A version of a bag, or a request to delete it, goes out for a prepared place: set apart before it does. */
+    setApart(lookupId, place, sentAt) {
+        const was = this.apart.get(lookupId);
+        this.saveApart({ ...was, lookupId, sentAt: Math.max(was?.sentAt ?? 0, sentAt), places: [...new Set([...(was?.places ?? []), place])] });
+    }
+    /** A relay took this version of a bag set apart. */
+    noteApart(lookupId, bagId, at) {
+        const was = this.apart.get(lookupId);
+        if (was && at >= (was.at ?? 0))
+            this.saveApart({ ...was, at, bagId });
+    }
+    /** The place has nothing in this bag any more. */
+    leaveApart(lookupId, place) {
+        const was = this.apart.get(lookupId);
+        if (was?.places.includes(place))
+            this.saveApart({ ...was, places: was.places.filter((p) => p !== place) });
+    }
+    saveApart(row) {
+        this.apart.set(row.lookupId, row);
+        this.dir.writeJson(APART_FILE, { version: 1, bags: [...this.apart.values()] });
     }
     /** An item the agent holds moved with the key item that carries it: the row follows the new event and place. */
     movedItem(oldEventId, newEventId, place) {
