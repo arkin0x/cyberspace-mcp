@@ -91,7 +91,7 @@ export function takenRow(t) {
 export function chestStatus(c, keys, me) {
     const item = keys.items.get(c.lockPubkey);
     if (item)
-        return { canOpen: true, words: `sealed to your item ${quoted(item.name, 60)}: open_chest ${handle(c.id)}` };
+        return { canOpen: true, words: `${c.door !== undefined ? 'a locked door, ' : ''}sealed to your item ${quoted(item.name, 60)}: open_chest ${handle(c.id)}` };
     if (c.lockPubkey === me)
         return { canOpen: true, words: `sealed to you: open_chest ${handle(c.id)}` };
     if (c.author === me)

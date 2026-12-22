@@ -20,10 +20,13 @@
 // of the doors it sealed in its state directory (keys/doors.json, mode 600, like
 // the agent's key and its items), so it can hide more in a room later; it
 // never shows one in a tool's answer and never writes one anywhere else. A
-// finder learns it only by opening the door. One secret per room: a second
-// door of the same signer, height, region and plane reuses it (§3.7.5); a
-// room in the other plane gets a secret of its own.
+// finder learns it only by opening the door, and this server keeps what it
+// learned that way beside its own (keys/found-doors.json), with the same care.
+// One secret per room: a second door of the same signer, height, region and
+// plane reuses it (§3.7.5); a room in the other plane gets a secret of its own.
 import { createHash, randomBytes } from 'node:crypto';
+import { v2 as nip44 } from 'nostr-tools/nip44';
+import { bytesToHex, hexToBytes } from '../nostr/event.js';
 /** The domain prefix of a room key (§3.7.2): 15 ASCII bytes. */
 export const DOOR_KDF_PREFIX = 'cyberspace:door';
 /** The largest look written, in bytes of its payload (ONOSENDAI looks.ts MAX_LOOK_BYTES; §3.6 Size). */
@@ -80,6 +83,33 @@ export function doorHeightOf(tags) {
     const h = doors[0][1];
     return doors.length === 1 && typeof h === 'string' && /^[1-9][0-9]{0,2}$/.test(h) ? Number(h) : 'malformed';
 }
+/** The door secret sealed in a door, read with the secret half of its lock; null when it holds none. Throws on the wrong key, as a chest does. */
+export function doorSecretWithKey(door, secretHex) {
+    return doorSecretOf(nip44.decrypt(door.payload, nip44.utils.getConversationKey(hexToBytes(secretHex), door.senderPubkey)));
+}
+/**
+ * Whether a chest's `door` tag breaks a rule a reader MUST drop it for
+ * (§3.7.1; ONOSENDAI doorRefusal and hidden.ts fromInner): a malformed
+ * height, one above the bag it was found in, one not below the room it
+ * stands in, or a place outside its bag's cube. False for a plain chest.
+ */
+export function doorMisplaced(tags, at, bag, inARoom) {
+    const h = doorHeightOf(tags);
+    if (h === null)
+        return false;
+    if (h === 'malformed' || h > bag.height || (inARoom && h >= bag.height))
+        return true;
+    return !inRoom({ x: BigInt(bag.base.x), y: BigInt(bag.base.y), z: BigInt(bag.base.z) }, bag.height, at);
+}
+/** The bag of the room behind an opened door. `locationKey` is the key of the room's region: the cube of the door's height holding the door. */
+export function roomBagOf(door, locationKey) {
+    const key = roomKey(locationKey, hexToBytes(door.secret));
+    const base = regionBase(door.at, door.height);
+    return {
+        lookupId: roomLookupId(key), keyHex: bytesToHex(key), height: door.height,
+        base: { x: base.x.toString(), y: base.y.toString(), z: base.z.toString() }, room: { signer: door.signer, plane: door.plane },
+    };
+}
 /** Whether a point is inside the room of a door standing at `door` with height `h` (the same plane is the caller's to check). */
 export function inRoom(door, h, p) {
     const s = BigInt(h);
@@ -89,6 +119,59 @@ export function inRoom(door, h, p) {
 export function regionBase(at, h) {
     const s = BigInt(h);
     return { x: (at.x >> s) << s, y: (at.y >> s) << s, z: (at.z >> s) << s };
+}
+const FOUND_DOORS_FILE = 'keys/found-doors.json';
+/**
+ * The most opened doors kept, and the most of them that a look only passed
+ * (as items.json bounds seen items): past either, the longest known of those
+ * a look passed go. One the agent opened itself never makes room: with no
+ * room left a new door is not kept, and is opened again when it is met.
+ */
+export const FOUND_DOORS_KEPT = 1000;
+export const FOUND_DOORS_PASSED = 200;
+/** The doors of others this agent opened, kept as DoorStore keeps its own (mode 600, never shown). */
+export class FoundDoorStore {
+    dir;
+    doors;
+    constructor(dir) {
+        this.dir = dir;
+        const f = dir.readJson(FOUND_DOORS_FILE, null);
+        this.doors = f?.version === 1 && Array.isArray(f.doors) ? f.doors.filter((d) => HEX64.test(d.secret)) : [];
+    }
+    all() { return this.doors; }
+    /** One of these doors, by its event id. */
+    byId(doorId) {
+        return this.doors.find((d) => d.doorId === doorId) ?? null;
+    }
+    /** Keep a door just opened. The same door read again changes nothing, but one a look had passed is the agent's own find once it opens it itself. `defer`: written by flush, once a bag-opening pass ends. */
+    add(door, defer = false) {
+        const had = this.byId(door.doorId);
+        if (had && (!had.passed || door.passed))
+            return;
+        const kept = this.doors.filter((d) => d !== had);
+        const passed = kept.filter((d) => d.passed);
+        if (kept.length >= FOUND_DOORS_KEPT || (door.passed && passed.length >= FOUND_DOORS_PASSED)) {
+            if (!passed.length)
+                return;
+            kept.splice(kept.indexOf(passed[0]), 1);
+        }
+        const { passed: only, ...rest } = door;
+        this.doors = [...kept, only ? { ...rest, passed: only } : rest];
+        this.dirty = true;
+        if (!defer)
+            this.flush();
+    }
+    dirty = false;
+    flush() {
+        if (!this.dirty)
+            return;
+        this.dirty = false;
+        this.dir.writeJson(FOUND_DOORS_FILE, { version: 1, doors: this.doors });
+    }
+}
+/** A kept door as roomBagOf takes it. */
+export function openedDoorOf(d, me) {
+    return { signer: 'signer' in d ? d.signer : me, at: toPos(d.at), plane: d.plane, height: d.height, secret: d.secret };
 }
 const DOORS_FILE = 'keys/doors.json';
 /** The doors this server sealed, with their secrets, kept in the state directory (mode 600). */

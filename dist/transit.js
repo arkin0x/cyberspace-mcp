@@ -1193,6 +1193,10 @@ export class Transit {
             data: { accepted: published.entry.accepted, refused: published.entry.refused ?? {}, canonicalPending: !published.entry.accepted.includes(this.body.canonical) },
         };
     }
+    /** The coordinate of a block's stop, or null when the line is not verified that far in this session. */
+    stopCoordHex(height) {
+        return this.store.line.stopCoordHex(height);
+    }
     /** Where the agent stands after a ride to `to`, in words and data. */
     arrivalWords(to) {
         const line = this.store.line;

@@ -83,7 +83,7 @@ export interface EntrySummary {
   /** A key item: its public half and sentence. The secret is held in keys/items.json and never reported. */
   key?: { itemPubkey: string; about: string }
   /** A chest: whether this server could open it, and what it holds when it could. */
-  chest?: { lock: string; requires: string; opened: boolean; openedWith?: 'own key' | 'held item'; contents?: Array<{ type: HiddenType; label: string; author: string; verified: boolean }> }
+  chest?: { lock: string; requires: string; opened: boolean; /** A locked door (DECK-0004 §3.7): its room is the cube of this height that holds it. */ door?: number; openedWith?: 'own key' | 'held item'; contents?: Array<{ type: HiddenType; label: string; author: string; verified: boolean }> }
 }
 
 /**
@@ -185,6 +185,8 @@ export interface SeenChest {
   requires: string
   /** The NIP-44 payload, still sealed. */
   payload: string
+  /** Set on a locked door (DECK-0004 §3.7): its room is the cube of this height that holds it. */
+  door?: number
   /** Who hid it. */
   author: string
   place: ItemPlace
@@ -242,6 +244,8 @@ export interface OpenedBag {
   plane?: Plane
   /** Entries the bag holds in the other plane, not listed (spec §7.6 Planes). */
   elsewhere?: number
+  /** The bag of a room behind a locked door (DECK-0004 §3.7). */
+  room?: true
 }
 
 /** The entries placed by reference that `left` still names, by what each places and where it stands: one entry for each reference. */
@@ -469,15 +473,19 @@ export class KeyStore {
 
   /**
    * Remember a chest seen, sealed. A chest seen again keeps where it was
-   * first seen; it only gains `vouches` when a later sighting proves its
+   * first seen; it only gains `door`, and `vouches` when a later sighting proves its
    * author (a first sighting may have been an unsigned copy, whose id is the
    * same hash).
    */
   noteChest(chest: SeenChest): void {
     const seen = this.chests.get(chest.id)
     if (seen) {
-      if (chest.vouches && !seen.vouches && seen.inChest) {
-        seen.vouches = true
+      const vouches = chest.vouches && !seen.vouches && seen.inChest
+      // A door seen before this server read doors is one from now on.
+      const door = chest.door !== undefined && seen.door === undefined
+      if (vouches || door) {
+        if (vouches) seen.vouches = true
+        if (door) seen.door = chest.door
         this.dir.writeJson(CHESTS_FILE, { version: 1, chests: [...this.chests.values()] } satisfies ChestsFile)
       }
       return
