@@ -235,15 +235,21 @@ export class KeyStore {
     }
     /**
      * Remember a chest seen, sealed. A chest seen again keeps where it was
-     * first seen; it only gains `vouches` when a later sighting proves its
+     * first seen; it only gains `door`, and `vouches` when a later sighting proves its
      * author (a first sighting may have been an unsigned copy, whose id is the
      * same hash).
      */
     noteChest(chest) {
         const seen = this.chests.get(chest.id);
         if (seen) {
-            if (chest.vouches && !seen.vouches && seen.inChest) {
-                seen.vouches = true;
+            const vouches = chest.vouches && !seen.vouches && seen.inChest;
+            // A door seen before this server read doors is one from now on.
+            const door = chest.door !== undefined && seen.door === undefined;
+            if (vouches || door) {
+                if (vouches)
+                    seen.vouches = true;
+                if (door)
+                    seen.door = chest.door;
                 this.dir.writeJson(CHESTS_FILE, { version: 1, chests: [...this.chests.values()] });
             }
             return;
