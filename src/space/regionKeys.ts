@@ -319,7 +319,25 @@ export interface PendingPutBack {
   newBagId: string
 }
 
+/**
+ * A bag of the same key's that a prepared place writes (src/prepared/). It is
+ * apart from the agent's own: only its versions are known here, never its key,
+ * its cube or what it holds, so no tool can list, open or write it. `places`
+ * names the places that have something in it, by hash; with none left the
+ * tools treat it as any other bag. `sentAt` is the newest created_at sent for
+ * it, taken or not; `at` and `bagId` are the newest version a relay took.
+ */
+export interface ApartBag {
+  lookupId: string
+  sentAt: number
+  at?: number
+  bagId?: string
+  deletedAt?: number
+  places: string[]
+}
+
 interface KeysFile { version: 1; keys: HeldKey[] }
+interface ApartFile { version: 1; bags: ApartBag[] }
 interface MineFile { version: 1; bags: OwnBag[]; last?: LastPlaced; putBacks?: PendingPutBack[] }
 
 /** The thing the agent placed or moved most recently: what "last" and "this" name. */
@@ -335,6 +353,7 @@ const ITEMS_FILE = 'keys/items.json'
 const TAKEN_FILE = 'keys/taken.json'
 const CHESTS_FILE = 'keys/chests.json'
 const MINE_FILE = 'keys/mine.json'
+const APART_FILE = 'keys/apart.json'
 /** How many seen chests are kept; the oldest seen go first. */
 const CHESTS_KEPT = 1000
 
@@ -365,6 +384,8 @@ export class KeyStore {
   readonly chests = new Map<string, SeenChest>()
   /** The agent's own bags, by lookup id: never trimmed. */
   readonly mine = new Map<string, OwnBag>()
+  /** Bags of the same key's that prepared places write, by lookup id. */
+  readonly apart = new Map<string, ApartBag>()
   /** The thing placed or moved most recently, kept with the own bags. */
   lastPlaced: LastPlaced | null = null
   /** Move rollbacks not yet settled. */
@@ -375,6 +396,10 @@ export class KeyStore {
     if (own?.version === 1) for (const b of own.bags) this.mine.set(b.lookupId, b)
     this.lastPlaced = own?.last ?? null
     this.putBacks = own?.putBacks ?? []
+    // Lost without a word, the tools would list what they must not.
+    const apart = dir.readJson<ApartFile | null>(APART_FILE, null)
+    if (apart?.version !== 1 && dir.exists(APART_FILE)) throw new Error(`${dir.file(APART_FILE)} is damaged. Put it back from a backup.`)
+    for (const b of apart?.bags ?? []) this.apart.set(b.lookupId, b)
     const keys = dir.readJson<KeysFile | null>(KEYS_FILE, null)
     if (keys?.version === 1) for (const k of keys.keys) this.keys.set(k.lookupId, k)
     const bags = dir.readJson<BagsFile | null>(BAGS_FILE, null)
@@ -679,6 +704,8 @@ export class KeyStore {
    * nothing is lost. `taken`: a relay took it, so it also counts as done.
    */
   noteOwnDeletion(lookupId: string, at: number, taken: boolean): void {
+    const apart = this.apart.get(lookupId)
+    if (apart && taken && at > (apart.deletedAt ?? 0)) this.saveApart({ ...apart, deletedAt: at })
     const row = this.mine.get(lookupId)
     if (!row) return
     const next: OwnBag = { ...row }
@@ -691,7 +718,36 @@ export class KeyStore {
   /** The least created_at the next version of an own bag may carry: newer than every version and deletion this server signed. */
   ownBagFloor(lookupId: string): number {
     const b = this.mine.get(lookupId)
-    return b ? Math.max(b.lastAt, b.deletedAt ?? 0) + 1 : 0
+    const a = this.apart.get(lookupId)
+    return a || b ? Math.max(b?.lastAt ?? 0, b?.deletedAt ?? 0, a?.sentAt ?? 0, a?.deletedAt ?? 0) + 1 : 0
+  }
+
+  /** Whether a prepared place has something in this bag, or may have: the tools leave it be. */
+  isApart(lookupId: string): boolean {
+    return (this.apart.get(lookupId)?.places.length ?? 0) > 0
+  }
+
+  /** A version of a bag, or a request to delete it, goes out for a prepared place: set apart before it does. */
+  setApart(lookupId: string, place: string, sentAt: number): void {
+    const was = this.apart.get(lookupId)
+    this.saveApart({ ...was, lookupId, sentAt: Math.max(was?.sentAt ?? 0, sentAt), places: [...new Set([...(was?.places ?? []), place])] })
+  }
+
+  /** A relay took this version of a bag set apart. */
+  noteApart(lookupId: string, bagId: string, at: number): void {
+    const was = this.apart.get(lookupId)
+    if (was && at >= (was.at ?? 0)) this.saveApart({ ...was, at, bagId })
+  }
+
+  /** The place has nothing in this bag any more. */
+  leaveApart(lookupId: string, place: string): void {
+    const was = this.apart.get(lookupId)
+    if (was?.places.includes(place)) this.saveApart({ ...was, places: was.places.filter((p) => p !== place) })
+  }
+
+  private saveApart(row: ApartBag): void {
+    this.apart.set(row.lookupId, row)
+    this.dir.writeJson(APART_FILE, { version: 1, bags: [...this.apart.values()] } satisfies ApartFile)
   }
 
   /** An item the agent holds moved with the key item that carries it: the row follows the new event and place. */

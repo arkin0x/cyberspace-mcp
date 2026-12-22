@@ -47,13 +47,20 @@ At the end every relay is asked for every bag. One that lacks a bag, or has an o
 
 When something is unsure it stops, sends nothing more, and says why. It never takes a thing for gone because an answer did not name it.
 
-- **A relay does not answer.** Every relay the place is on has to, before a bag is written. A second relay that is gone for good therefore keeps the place as it is until it is back.
-- **The relays say a bag is not there, or give an older version** than the last one this key is known to have sent, by this command or by the server's own tools. Only the key's own request to delete it, held by a relay, counts as gone.
-- **Something else with the same key changed the place**, such as the app. It counts what was changed in its bag and what left it. `--edited <code>`, which it prints, goes on: what was changed is written over or taken down, and what left its bag is let go. If that was moved to another cube, it still stands there. When an old copy of a bag is written back while a run goes on, it says so, and the same command again puts it right.
+- **A relay does not answer.** Every relay the place is on has to, before a bag is written. A second relay that is gone for good therefore keeps the place as it is until it is back. `down --without <relay>` takes the place down on the others and leaves that one out. It says what stays up there, for anyone who reads that relay, and fails until a later `down` without it has cleared that one too. The first relay cannot be left out.
+- **The answer to a bag was lost.** It may be there though the relays say it is not. It stays in the record until a newer version of it, or a request to delete it, is taken.
+- **The relays say a bag is not there, or give an older version** than the last one this key is known to have sent, by this command or by the server's own tools. Only the key's own request to delete it, held by a relay, counts as gone. For a newer version that no relay has, it prints `--edited <code>`: that goes on without it, and what only that version held is lost. If the server's own tools signed it, starting that server sends it instead.
+- **Something else with the same key changed the place**, such as the app. It counts what was changed in its bag and what left it. `--edited <code>`, which it prints, goes on: what was changed is written over or taken down, and what left its bag is let go. If that was moved to another cube, it still stands there. A well or an Aurora of the key's own in the same room is never taken for the plan's. When an old copy of a bag is written back while a run goes on, it says so, and the same command again puts it right.
 - **The plan names other relays** than the place is on. Take it down first, then place it anew. A place that had wells or Auroras stays on its relays: their rooms' bags are never deleted.
 - **The record in the key's folder is damaged.** Put the `prepared` folder back from a backup.
 
 A relay's own words go into `place.json.check/relay.txt`, not onto the screen.
+
+## The key and its folder
+
+Give a place a key of its own, in a folder no agent's server is started on. An agent has the key in its own folder, so it could come upon the place and speak of it. `check` and `place` refuse a folder a server has run on; `status` and `down` still work there, so nothing is ever stranded. `cyberspace-mcp init --client none --state <folder>` makes a key without starting anything.
+
+If a server is started on the folder later all the same, its tools leave the place alone. The folder's `keys/apart.json` names the bags the place writes, with the time of their newest version and nothing else: no key, no cube, nothing of what they hold. The tools do not list, open, move, delete or write those bags, and do not say that there are any. An agent that goes to the place itself sees what any visitor sees. One that hides something there, in the very cube of such a bag, is told that this bag is not written by the tools. A server on another folder with a copy of the same key knows nothing of this.
 
 ## The plan
 
@@ -103,3 +110,4 @@ A bag it makes says nothing in public of its height, its place or what is in it,
 - Judge wells, Auroras and cards in the playtest or draw them in the pictures.
 - Notice every small thing of someone else's. It looks in every cube down to h9 of the rooms the plan enters, in the h13 to h16 cubes around its pieces, and in the smaller cubes they stand in, 4,096 of those at most.
 - Check a second relay for the objects of large shards: only for the bags.
+- Undo a wrong clock. If this machine's clock was far ahead when a bag was sent, that bag cannot be written again until that date has passed.

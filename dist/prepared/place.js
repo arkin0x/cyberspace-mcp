@@ -27,7 +27,7 @@ import { KeyStore } from '../space/regionKeys.js';
 import { surveyKeys, SURVEY_MIN_DEPTH } from '../space/surveyKeys.js';
 import { unreadEntries, unreadWords } from '../survey.js';
 import { Refusal } from '../tool.js';
-import { NO_BAG, buildBag, deletionOf, editedElsewhere, inOrder, targetsOf, untouched } from './bags.js';
+import { NO_BAG, buildBag, deletionOf, editedElsewhere, inOrder, newer, targetsOf, untouched } from './bags.js';
 import { ROOM_HEIGHT } from './gameItems.js';
 import { Journal } from './journal.js';
 import { MAX_PIECE_HEIGHT, PIECE_WORDS, countWords, cubeName, fingerprintOf, pieceHash, planText } from './plan.js';
@@ -49,7 +49,6 @@ const CUBES_ASKED = 4096;
 export const NEEDS_LEAVE = ['well', 'aurora', 'card'];
 const bagKeyOf = (t) => ({ lookupId: t.lookupId, keyHex: bytesToHex(t.key.key), height: t.height, base: { x: String(t.base.x), y: String(t.base.y), z: String(t.base.z) } });
 const keysOf = (targets) => new Map([...targets].map((t) => [t.lookupId, bagKeyOf(t)]));
-const newer = (a, b) => !b || a.created_at > b.created_at || (a.created_at === b.created_at && a.id < b.id);
 const dOf = (e) => e.tags.find((t) => t[0] === 'd')?.[1] ?? '';
 const newestIn = (held, d) => [...held.values()].reduce((best, m) => { const e = m.get(d); return e && newer(e, best ?? undefined) ? e : best; }, null);
 /** The types in a plan that are not allowed yet. */
@@ -74,6 +73,8 @@ export class PreparedPlace {
     now;
     keys;
     nextAt = 0;
+    /** What the person said to go on in spite of, by its code. */
+    agreed = new Set();
     constructor(host) {
         this.host = host;
         this.now = host.now ?? nowSeconds;
@@ -140,40 +141,79 @@ export class PreparedPlace {
         }
         return best;
     }
-    /** The newest version of a bag known to have reached a relay, and the newest time it was deleted: by this place's journal, and by what the server's own tools keep of the same key. */
+    /**
+     * The newest version of a bag this key is known to have signed, and the
+     * newest time it was deleted: by this place's journal, by another place's,
+     * and by what the server's own tools keep. `signedOnly`: the tools signed
+     * it, and whether a relay ever took it is not known.
+     */
     lastKnown(journal, lookupId) {
         const ours = journal.bags[lookupId];
         const tools = this.keys.mine.get(lookupId);
-        const live = [...(ours && !ours.deleted ? [{ created_at: ours.createdAt, id: ours.id }] : []), ...(tools?.lastBagId ? [{ created_at: tools.lastAt, id: tools.lastBagId }] : [])];
+        const apart = this.keys.apart.get(lookupId);
+        const live = [
+            ...(ours && !ours.deleted ? [{ created_at: ours.createdAt, id: ours.id, signedOnly: false }] : []),
+            ...(apart?.bagId ? [{ created_at: apart.at, id: apart.bagId, signedOnly: false }] : []),
+            ...(tools?.lastBagId ? [{ created_at: tools.lastAt, id: tools.lastBagId, signedOnly: true }] : []),
+        ].filter((v) => v.id !== journal.passed[lookupId]);
         const best = live.reduce((a, b) => (newer(b, a) ? b : a), undefined);
-        return { at: best?.created_at ?? -1, id: best?.id ?? '', deletedAt: Math.max(ours?.deleted ? ours.createdAt : -1, tools?.deletedAt ?? -1) };
+        return { at: best?.created_at ?? -1, id: best?.id ?? '', signedOnly: best?.signedOnly ?? false, deletedAt: Math.max(ours?.deleted ? ours.createdAt : -1, tools?.deletedAt ?? -1, apart?.deletedAt ?? -1) };
+    }
+    /** Whether a relay holds a request of the key's to delete this bag, newer than the version last known: then the journal has it as gone. */
+    async seenGone(journal, lookupId, last) {
+        const gone = await this.deletionOn(lookupId, last.id, last.at);
+        if (!gone)
+            return false;
+        const at = Math.max(gone.created_at, last.at);
+        this.keys.noteOwnDeletion(lookupId, at, true);
+        journal.noteGone(lookupId, gone, at);
+        return true;
     }
     /**
      * The key's own bags as the relays hold them now, each opened. It stops
      * when a relay does not answer, when a bag this key is known to have there
      * is missing with no deletion to show for it, and when all that comes back
      * is an older version. `leaving`: a deletion of this bag was sent and its
-     * answer lost, so a missing bag is what was asked for.
+     * answer lost, so a missing bag is what was asked for. A bag that was sent
+     * and is not to be seen is taken as it was sent: it may be there all the
+     * same, and what is written over it then takes its place.
      */
     async currents(keys, journal, leaving = false) {
         const held = await this.ask(HIDDEN_KIND, [...keys.keys()]);
         const out = new Map();
+        const ahead = [];
         for (const [id, key] of keys) {
-            const event = newestIn(held, id);
+            let event = newestIn(held, id);
             const first = held.get(this.canonical)?.get(id)?.id ?? null;
-            const last = this.lastKnown(journal, id);
-            let floor = Math.max(journal.floor(id), this.keys.ownBagFloor(id) - 1, last.deletedAt);
-            const standing = last.at > last.deletedAt;
-            if (!event) {
-                if (standing && !leaving) {
-                    const gone = await this.deletionOn(id, last.id, last.at);
-                    if (!gone)
-                        throw new Refusal(`The relays say there is nothing where this key has an h${key.height} bag, and hold no request to delete it. That may be a wrong answer, and writing there now could destroy what the bag holds. Nothing more was sent. Run it again later.`);
-                    const at = Math.max(gone.created_at, last.at);
-                    floor = Math.max(floor, at);
-                    this.keys.noteOwnDeletion(id, at, true);
-                    journal.noteGone(id, gone, at);
+            let last = this.lastKnown(journal, id);
+            /** Everything known of the bag from now on is past the version no relay has, when that was agreed to. */
+            const without = () => {
+                const code = shortHash([id, last.id]);
+                if (!this.agreed.has(code)) {
+                    ahead.push({ code, height: key.height, none: !event });
+                    return false;
                 }
+                journal.passOver(id, last.id);
+                last = this.lastKnown(journal, id);
+                return true;
+            };
+            if (!event && !leaving && last.at > last.deletedAt && last.signedOnly && !(await this.seenGone(journal, id, last)) && !without())
+                continue;
+            if (!event) {
+                last = this.lastKnown(journal, id);
+                if (!leaving && last.at > last.deletedAt && !(await this.seenGone(journal, id, last)))
+                    throw new Refusal(`The relays say there is nothing where this key has an h${key.height} bag, and hold no request to delete it. That may be a wrong answer, and writing there now could destroy what the bag holds. Nothing more was sent. Run it again later.`);
+                // Known to be gone by the tools alone: the journal has it so too.
+                else if (journal.bags[id] && !journal.bags[id].deleted && last.deletedAt >= journal.bags[id].createdAt)
+                    journal.noteGone(id, await this.deletionOn(id, journal.bags[id].id, journal.bags[id].createdAt), last.deletedAt);
+            }
+            const lost = journal.unsure[id];
+            const unseen = !!lost && (event ? event.id === lost.over : !leaving && !(await this.seenGone(journal, id, { at: lost.event.created_at, id: lost.event.id })));
+            if (unseen)
+                event = lost.event;
+            last = this.lastKnown(journal, id);
+            const floor = Math.max(journal.floor(id), this.keys.ownBagFloor(id) - 1, last.deletedAt);
+            if (!event) {
                 out.set(id, { ...NO_BAG, floor });
                 continue;
             }
@@ -183,8 +223,8 @@ export class PreparedPlace {
                 continue;
             }
             // Writing over an older version than one known to have been taken would lose what came after.
-            if (standing && event.id !== last.id && !newer(event, { id: last.id, created_at: last.at }))
-                throw new Refusal(`The relays gave back an older version of the key's h${key.height} bag than the last one it has there. Nothing more was sent: run it again when they have caught up.`);
+            if (last.at > last.deletedAt && event.id !== last.id && !newer(event, { id: last.id, created_at: last.at }) && !without())
+                continue;
             const sealed = ciphertextOf(event);
             const plain = sealed && await decryptForRegion(hexToBytes(key.keyHex), sealed);
             let entries = null;
@@ -194,8 +234,18 @@ export class PreparedPlace {
             catch { /* said below */ }
             if (!Array.isArray(entries))
                 throw new Refusal(`The key's h${key.height} bag there does not open, so writing over it could destroy what it holds. Nothing more was sent.`);
-            journal.noteSeen(id, event, entries);
+            if (!unseen)
+                journal.noteSeen(id, event, entries);
             out.set(id, { event, entries: entries, first, floor });
+        }
+        if (ahead.length) {
+            const which = (list) => list.map((a) => `h${a.height}`).join(', ');
+            const [none, older] = [ahead.filter((a) => a.none), ahead.filter((a) => !a.none)];
+            throw new Refusal([
+                ...(older.length ? [`The relays gave back an older version of the key's bag (${which(older)}) than the newest it is known to have signed.`] : []),
+                ...(none.length ? [`The server's own tools signed a bag with this key (${which(none)}) that no relay has.`] : []),
+                `Nothing more was sent. If the relays only have to catch up, run it again later. If the server's tools signed it and it never went out, starting that server sends it. To go on without it, and lose what only it holds, add --edited ${[...this.agreed, ...ahead.map((a) => a.code)].join()}.`,
+            ].join('\n'));
         }
         return out;
     }
@@ -270,21 +320,21 @@ export class PreparedPlace {
         return { words, code: shortHash([...seen.map((s) => s.key).sort(), ...(more ? ['more'] : [])]) };
     }
     // ---- working it out --------------------------------------------------------------
-    /** Stop when pieces are not as this command left them, unless `edited` names exactly that; then let go of those that are not in their bag. */
-    agreeEdits(journal, targets, currents, edited) {
+    /** Stop when pieces are not as this command left them, unless --edited names exactly that; then let go of those that are not in their bag. */
+    agreeEdits(journal, targets, currents) {
         const found = [...targets].map((t) => ({ t, ...editedElsewhere(t, currents.get(t.lookupId)) }));
         const changed = found.flatMap((f) => f.changed);
         const gone = found.flatMap((f) => f.gone);
         if (changed.length + gone.length === 0)
             return;
         const code = shortHash(found.filter((f) => f.changed.length + f.gone.length > 0).map((f) => `${f.t.lookupId}/${currents.get(f.t.lookupId).event?.id ?? ''}`).sort());
-        if (edited !== code) {
+        if (!this.agreed.has(code)) {
             const words = (ps) => countWords(ps.map((p) => p.type));
             throw new Refusal([
                 'Nothing more was sent: something else with this key has changed the place since.',
                 ...(changed.length ? [`  moved or changed in its bag: ${words(changed)}`] : []),
                 ...(gone.length ? [`  no longer in its bag: ${words(gone)}`] : []),
-                `To go on, add --edited ${code}. What was changed is then written over or taken down like the rest.${gone.length ? ' What left its bag is let go: if it was moved to another cube it still stands there, and only the app or the tools can take it down.' : ''}`,
+                `To go on, add --edited ${[...this.agreed, code].join()}. What was changed is then written over or taken down like the rest.${gone.length ? ' What left its bag is let go: if it was moved to another cube it still stands there, and only the app or the tools can take it down.' : ''}`,
             ].join('\n'));
         }
         if (gone.length === 0)
@@ -304,9 +354,13 @@ export class PreparedPlace {
             const current = currents.get(t.lookupId);
             if (untouched(t, current, plane)) {
                 // As it should be, but the canonical relay has not got this version: it is sent there again, as it is.
-                if (current.event && t.want.length > 0 && current.first !== current.event.id)
+                if (current.event && t.want.length > 0 && current.first !== current.event.id) {
                     bags.push({ target: t, event: current.event, deleted: false, bytes: 0, objects: [], places: new Map(), retired: [], card: t.want.some((p) => p.body.type === 'card') });
-                continue;
+                    continue;
+                }
+                // One whose answer was lost is always written over: only then is it known what is there.
+                if (!journal.unsure[t.lookupId])
+                    continue;
             }
             bags.push(await buildBag(t, current, { signer, plane, now, relayHint: this.canonical, elsewhere: (id) => placed.find((p) => p.id === id && p.lookupId !== t.lookupId) }));
         }
@@ -367,11 +421,17 @@ export class PreparedPlace {
         }
         throw new Refusal(`The canonical relay did not take an event. What it said is in ${this.host.aside('relay.txt', reason)}. What went out stays out, and nothing there names it before its bag does. Run the same command again: it goes on from here with the same events.`);
     }
-    /** The canonical relay took a step: into the journal, and a bag into what the server's own tools know of this key's bags. */
+    /** The relays the place is on that this run leaves out. */
+    leftOut(journal) { return journal.relays.filter((u) => !this.host.relays.urls.includes(u)); }
+    /** The canonical relay took a step: into the journal, and a bag's version, no more, into what the server's own tools go by. */
     taken(journal, step) {
-        if (step.kind === 'bag')
-            this.keys.noteOwnBag(step.key, step.event.created_at, step.deleted ? { deleted: true } : { bagId: step.event.id, event: step.event });
-        journal.noteTaken(step);
+        if (step.kind === 'bag') {
+            if (step.deleted)
+                this.keys.noteOwnDeletion(step.key.lookupId, step.event.created_at, true);
+            else
+                this.keys.noteApart(step.key.lookupId, step.event.id, step.event.created_at);
+        }
+        journal.noteTaken(step, this.leftOut(journal));
     }
     /** Send what a run still owes, in order. False when a bag changed since the run was worked out, so it must be worked out again. */
     async go(journal) {
@@ -390,6 +450,9 @@ export class PreparedPlace {
                 if (id !== step.over && id !== step.event.id && !lost)
                     return false;
             }
+            // Set apart before it goes: from the moment a relay may have it, no tool speaks of it.
+            if (step.kind === 'bag')
+                this.keys.setApart(step.key.lookupId, journal.name, step.event.created_at);
             journal.noteSent(step);
             await this.send(step.event);
             this.taken(journal, step);
@@ -403,7 +466,8 @@ export class PreparedPlace {
     /**
      * Give up a run that broke, for another plan to start from what it did. An
      * object that was sent counts as out. A bag whose answer was lost is looked
-     * at: it is there, or it is not, or what is there now says which pieces are.
+     * at: it is there, or something newer is, or it is not to be seen, which is
+     * no proof that it is not there.
      */
     async settle(journal) {
         const unsure = journal.run.steps.filter((s) => journal.wasSent(s) && !journal.isTaken(s));
@@ -415,8 +479,15 @@ export class PreparedPlace {
             const now = (await this.currents(new Map([[step.key.lookupId, step.key]]), journal)).get(step.key.lookupId);
             if (!step.deleted && now.first === step.event.id)
                 this.taken(journal, step);
-            else
+            else if (step.deleted || (now.event && !newer(step.event, now.event)))
                 journal.absorb(step, now.event, now.entries);
+            else if (!now.event || now.event.id === step.over)
+                journal.doubt(step);
+            // Written by something else over the version before: what that holds is what is known, and ours may still be there.
+            else {
+                journal.doubt(step);
+                journal.absorb(step, now.event, now.entries);
+            }
         }
         journal.close();
     }
@@ -424,6 +495,7 @@ export class PreparedPlace {
     async carryOut(kind, code, plan, journal, planFile, opts) {
         let saved = null;
         let { before } = opts;
+        this.agreed = new Set((opts.edited ?? '').split(',').map((s) => s.trim()).filter(Boolean));
         try {
             for (let round = 0; round < 3; round++) {
                 if (journal.run && journal.run.kind === kind && journal.run.code === code) {
@@ -441,11 +513,11 @@ export class PreparedPlace {
                 if (journal.run)
                     await this.settle(journal);
                 const plane = plan?.anchor.plane ?? planeOf(journal);
-                const read = targetsOf(plan, journal.placed, journal.out);
+                const read = targetsOf(plan, journal.placed, [...journal.out, ...journal.unsureAt]);
                 const currents = await this.currents(keysOf(read.values()), journal);
                 // Worked out after the read: what somebody wrote back into a bag stands again.
-                const targets = targetsOf(plan, journal.placed);
-                this.agreeEdits(journal, targets.values(), currents, opts.edited);
+                const targets = targetsOf(plan, journal.placed, journal.unsureAt);
+                this.agreeEdits(journal, targets.values(), currents);
                 const steps = await this.work(journal, targets, currents, plane, kind === 'down');
                 if (steps.length === 0) {
                     if (journal.savedIn)
@@ -469,18 +541,45 @@ export class PreparedPlace {
     }
     /**
      * Whether every relay the place went to has each of its bags as it is meant
-     * to be there now: the newest version, or none once it was deleted. With
-     * `mend`, one that is behind is sent what it missed, and looked at again.
+     * to be there now: the newest version, or none once it was deleted. Every
+     * bag ever sent is looked at, and one that no relay is known to have taken
+     * is never passed over in silence. With `mend`, a relay that is behind is
+     * sent what it missed, and looked at again.
      */
     async alike(journal, mend) {
-        const ids = Object.keys(journal.bags);
+        const ids = [...new Set([...Object.keys(journal.bags), ...journal.sentTo, ...Object.keys(journal.unsure)])];
         if (ids.length === 0)
             return { text: '', good: true };
+        // Gone since by the key's own request, as when the tools or the app took down what a bag of the place's still held.
+        const there = await this.askEach(HIDDEN_KIND, ids);
+        for (const id of ids) {
+            const last = journal.bags[id];
+            const newest = newestIn(there.held, id);
+            if (last && !last.deleted && (!newest || newest.created_at <= last.createdAt) && [...there.held.values()].some((m) => !m.has(id)))
+                await this.seenGone(journal, id, { at: last.createdAt, id: last.id });
+        }
+        /** Relays left out before that did not take what they missed. */
+        const keeps = new Set();
+        if (mend) {
+            for (const url of this.host.relays.urls) {
+                for (const e of journal.left[url]?.deletions ?? []) {
+                    await this.pace();
+                    if (!(await this.host.relays.publishMany([url], e)).ok)
+                        keeps.add(url);
+                }
+            }
+        }
+        let unknown = 0;
         const look = async () => {
             const { held, unsure } = await this.askEach(HIDDEN_KIND, ids);
             const owed = [];
+            unknown = 0;
             for (const id of ids) {
                 const last = journal.bags[id];
+                if (!last || journal.unsure[id])
+                    unknown++;
+                if (!last)
+                    continue;
                 const newest = newestIn(held, id);
                 const deleted = last.deleted && !(newest && newest.created_at > last.createdAt);
                 if (newest && !deleted && newest.id !== last.id && newest.created_at >= last.createdAt)
@@ -520,13 +619,27 @@ export class PreparedPlace {
             if (its.length > old)
                 lines.push(`${url} is missing ${its.length - old} bag(s).`);
         }
+        if (unknown)
+            lines.push(`${unknown} bag(s) were sent that no relay said it took, so they may be there.`);
+        for (const url of keeps)
+            lines.push(`${url} did not take a request to delete objects it still has.`);
         for (const url of found.unsure)
             lines.push(`${url} did not answer, so what it still serves is not known.`);
         // Read whole when this run began, so written since; at any other time that is only somebody else's thing in the same bag.
         if (mend && written.size)
             lines.push(`Something else with this key wrote ${written.size} bag(s) again while this ran, so what was taken out may be back.`);
-        if (mend)
-            journal.noteBehind(lines.length > 0);
+        if (mend) {
+            for (const url of this.host.relays.urls)
+                if (!lines.some((l) => l.startsWith(url)))
+                    journal.caughtUp(url);
+            const out = this.leftOut(journal);
+            journal.noteBehind(lines.length > 0 || out.length > 0);
+            // Nothing of the place is in it any more, on any relay: it is a bag like any other.
+            if (lines.length === 0 && out.length === 0)
+                for (const id of ids)
+                    if (!journal.holds(id))
+                        this.keys.leaveApart(id, journal.name);
+        }
         return { text: lines.join('\n'), good: lines.length === 0 };
     }
     // ---- the commands ------------------------------------------------------------------
@@ -599,9 +712,18 @@ export class PreparedPlace {
             lines.push(`A run stopped part way: ${journal.run.steps.filter((s) => !journal.isTaken(s)).length} of ${journal.run.steps.length} events left. Run the same ${journal.run.kind} again to go on.`);
         if (journal.loose.length)
             lines.push(`${journal.loose.length} object(s) are out that no bag names: the next run deletes them.`);
-        if (journal.behind)
+        if (Object.keys(journal.unsure).length)
+            lines.push(`${Object.keys(journal.unsure).length} bag(s) were sent that no relay said it took, so they may be there.`);
+        for (const url of Object.keys(journal.left))
+            lines.push(`Still up on ${url}, which was left out: ${this.leftWords(journal, url)}. Run down again without --without once it answers.`);
+        if (journal.behind && !Object.keys(journal.left).length)
             lines.push('Not every bag was as it should be when last looked at: run the last command again to put that right.');
-        return { lines, code: journal.standing(), pieces: placed.length + journal.loose.length + (journal.run ? 1 : 0) + (journal.behind ? 1 : 0) };
+        return { lines, code: journal.standing(), pieces: placed.length + journal.loose.length + (journal.run ? 1 : 0) + Object.keys(journal.unsure).length + (journal.behind ? 1 : 0) };
+    }
+    leftWords(journal, url) {
+        const { bags, deletions } = journal.left[url];
+        const objects = deletions.reduce((n, e) => n + e.tags.filter((t) => t[0] === 'e').length, 0);
+        return `${bags} bag(s)${objects ? ` and ${objects} object(s)` : ''}`;
     }
     /** What stands, looked at on the relays. Sends nothing. */
     async status(planId, plan) {
@@ -609,19 +731,25 @@ export class PreparedPlace {
         const { lines } = this.standing(planId);
         const back = journal.placed.size || plan ? await this.check(journal.placed.size ? plan : null, journal) : null;
         const even = await this.alike(journal, false);
-        return { text: [...lines, ...(back && journal.placed.size ? [back.text] : []), ...(even.good ? [] : [even.text])].join('\n'), good: (back?.good ?? true) && even.good && !journal.run };
+        return { text: [...lines, ...(back && journal.placed.size ? [back.text] : []), ...(even.good ? [] : [even.text])].join('\n'), good: (back?.good ?? true) && even.good && !journal.run && !Object.keys(journal.left).length };
     }
-    /** Take everything of the place down. */
+    /** Take everything of the place down, on every relay it is on that the host is connected to. */
     async down(planId, planFile, code, opts = {}) {
         const journal = this.journal(planId);
         const going = journal.run?.kind === 'down' && journal.run.code === code;
         if (!going && code !== journal.standing())
             throw new Refusal('Nothing was taken down: that code is not the one of what stands now. Run down without --confirm to see it.');
-        const done = await this.carryOut('down', code, null, journal, planFile, { edited: opts.edited });
+        const out = this.leftOut(journal);
+        const had = Object.values(journal.bags).filter((b) => !b.deleted).length;
+        const leave = async () => { for (const url of out)
+            journal.leaveOut(url, had); };
+        const done = await this.carryOut('down', code, null, journal, planFile, { edited: opts.edited, before: leave });
+        await leave();
         const even = await this.alike(journal, true);
-        const first = !even.good ? 'Not all of it is down.' : done.steps === 0 ? 'Nothing is left to take down, on any relay it went to.' : 'Taken down, on every relay it went to.';
+        const first = !even.good ? 'Not all of it is down.' : out.length ? 'Taken down, on every relay but what was left out.' : done.steps === 0 ? 'Nothing is left to take down, on any relay it went to.' : 'Taken down, on every relay it went to.';
         const { code: next } = this.standing(planId);
-        return { text: [first, ...(even.good ? [] : [even.text, `Run it again with --confirm ${next} to put that right.`]), ...(done.saved ? [`${keptWords(done.saved, planFile)} Place its plan.json to put it back.`] : [])].join('\n'), good: even.good };
+        const stays = out.map((url) => `${url} was left out: ${this.leftWords(journal, url)} of this place stay up there, for anyone who reads it. Run down again without --without once it answers.`);
+        return { text: [first, ...stays, ...(even.good ? [] : [even.text, `Run it again with --confirm ${next} to put that right.`]), ...(done.saved ? [`${keptWords(done.saved, planFile)} Place its plan.json to put it back.`] : [])].join('\n'), good: even.good && out.length === 0 };
     }
 }
 const shortHash = (parts) => createHash('sha256').update(parts.join()).digest('hex').slice(0, 12);

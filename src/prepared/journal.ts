@@ -8,7 +8,7 @@
 // the two still knows of the copy it left behind.
 //
 // One folder per place, <state>/prepared/<hash of the plan's id>/, mode 600.
-// It names the place, as the key's own bags do. Nothing in it is published.
+// It names the place. Nothing in it is published, and no tool reads it.
 // A record that cannot be read is refused, never taken for an empty one.
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
@@ -16,9 +16,10 @@ import { join } from 'node:path'
 import type { BagKey } from '../hidden/bagReader.js'
 import { entryKey, type BagEntry } from '../hidden/bags.js'
 import type { NostrEvent } from '../nostr/event.js'
+import { positionHex } from '../space/coords.js'
 import type { StateDir } from '../state/dir.js'
 import { Refusal } from '../tool.js'
-import { findPiece, type Loose, type PlacedPiece } from './bags.js'
+import { findPiece, newer, type Loose, type PlacedPiece } from './bags.js'
 import { sha256Hex } from './plan.js'
 
 export const PREPARED_DIR = 'prepared'
@@ -43,6 +44,12 @@ export interface Run {
 /** A piece taken out of a bag, by the entry it was: something else with an old copy of the bag may write it back. */
 export type TakenOut = Omit<PlacedPiece, 'entry'> & { key: string }
 
+/** A bag that went out without a word on whether a relay took it, whole, and the version it was written over. Until it is written over in its turn, it may be there whatever the relays say. */
+export interface Unsure { event: NostrEvent; key: BagKey; over: string | null }
+
+/** A relay left out of a `down`: how much of the place it had, and the requests to delete objects it still has to get. */
+export interface LeftOut { bags: number; deletions: NostrEvent[] }
+
 interface KeptBag { id: string; createdAt: number; deleted: boolean; /** The request that deleted it, for a relay that missed it. */ deletion?: NostrEvent }
 
 interface Kept {
@@ -58,6 +65,12 @@ interface Kept {
   bags: Record<string, KeptBag>
   /** The newest created_at ever sent for each bag, taken or not. */
   sent: Record<string, number>
+  /** Bags sent whose answer was lost, by lookup id. */
+  unsure: Record<string, Unsure>
+  /** Versions, by lookup id, that no relay has and the person said to go on without. */
+  passed: Record<string, string>
+  /** By relay. */
+  left: Record<string, LeftOut>
   /** Objects out that no bag names. */
   loose: Loose[]
   /** The plan the pieces came from, whole. */
@@ -69,7 +82,7 @@ interface Kept {
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
-const isKept = (v: unknown): v is Kept => isObject(v) && v.version === 1 && typeof v.pubkey === 'string' && Array.isArray(v.relays) && isObject(v.placed) && isObject(v.out) && isObject(v.bags) && isObject(v.sent) && Array.isArray(v.loose)
+const isKept = (v: unknown): v is Kept => isObject(v) && v.version === 1 && typeof v.pubkey === 'string' && Array.isArray(v.relays) && isObject(v.placed) && isObject(v.out) && isObject(v.bags) && isObject(v.sent) && isObject(v.unsure) && isObject(v.passed) && isObject(v.left) && Array.isArray(v.loose)
 const isRun = (v: unknown): v is Run => isObject(v) && (v.kind === 'place' || v.kind === 'down') && typeof v.code === 'string' && Array.isArray(v.steps)
 const placeKey = (lookupId: string, id: string): string => `${lookupId}/${id}`
 
@@ -82,17 +95,20 @@ export class Journal {
   private readonly sent = new Set<string>()
   private readonly taken = new Set<string>()
   private readonly folder: string
+  /** What the key's folder calls this place: a hash of its id. */
+  readonly name: string
   /** The last line of the marks was cut short by a stop: the next starts on its own. */
   private torn = false
 
   constructor(private readonly dir: StateDir, planId: string, pubkey: string) {
-    this.folder = join(PREPARED_DIR, sha256Hex(planId).slice(0, 24))
+    this.name = sha256Hex(planId).slice(0, 24)
+    this.folder = join(PREPARED_DIR, this.name)
     const kept = this.read('state.json')
     const run = this.read('run.json')
     const marks = this.text('marks') ?? ''
     if ((kept !== undefined && !isKept(kept)) || (run !== undefined && run !== null && !isRun(run)) || (kept === undefined && (run !== undefined || marks))) this.damaged()
     this.known = kept !== undefined
-    this.kept = (kept as Kept | undefined) ?? { version: 1, pubkey, relays: [], placed: {}, out: {}, bags: {}, sent: {}, loose: [], plan: null, savedIn: null, behind: false }
+    this.kept = (kept as Kept | undefined) ?? { version: 1, pubkey, relays: [], placed: {}, out: {}, bags: {}, sent: {}, unsure: {}, passed: {}, left: {}, loose: [], plan: null, savedIn: null, behind: false }
     this.run = (run as Run | null | undefined) ?? null
     this.torn = marks !== '' && !marks.endsWith('\n')
     for (const line of marks.split('\n')) {
@@ -126,15 +142,28 @@ export class Journal {
   get placed(): ReadonlyMap<string, PlacedPiece> { return new Map(Object.entries(this.kept.placed)) }
   get out(): readonly TakenOut[] { return Object.values(this.kept.out) }
   get bags(): Readonly<Kept['bags']> { return this.kept.bags }
+  get sentTo(): readonly string[] { return Object.keys(this.kept.sent) }
+  get unsure(): Readonly<Kept['unsure']> { return this.kept.unsure }
+  /** Where the unsure bags are, as targetsOf takes them. */
+  get unsureAt(): Array<{ C: string; height: number }> {
+    return Object.values(this.kept.unsure).map(({ key }) => ({ C: positionHex({ x: BigInt(key.base.x), y: BigInt(key.base.y), z: BigInt(key.base.z) }, 0), height: key.height }))
+  }
+  get passed(): Readonly<Kept['passed']> { return this.kept.passed }
+  get left(): Readonly<Kept['left']> { return this.kept.left }
   get loose(): readonly Loose[] { return this.kept.loose }
   get plan(): string | null { return this.kept.plan }
   get savedIn(): string | null { return this.kept.savedIn }
   get behind(): boolean { return this.kept.behind }
   /** Whether anything of the place may be out. */
-  get stands(): boolean { return Object.keys(this.kept.placed).length > 0 || this.kept.loose.length > 0 || this.run !== null }
+  get stands(): boolean { return Object.keys(this.kept.placed).length > 0 || Object.keys(this.kept.unsure).length > 0 || this.kept.loose.length > 0 || this.run !== null }
 
   /** Whether a bag it wrote is still there, if only with what is never taken out of one. */
   get hasBags(): boolean { return Object.values(this.kept.bags).some((b) => !b.deleted) }
+  /** Whether something of the place is in this bag, or may be: a well or an Aurora stays in its own, marked picked up. */
+  holds(lookupId: string): boolean {
+    return !!this.kept.unsure[lookupId] || Object.values(this.kept.placed).some((p) => p.lookupId === lookupId)
+      || (!this.kept.bags[lookupId]?.deleted && this.out.some((p) => p.lookupId === lookupId && (p.type === 'well' || p.type === 'aurora')))
+  }
   /** The least created_at a new version of a bag has to pass. */
   floor(lookupId: string): number { return Math.max(this.kept.sent[lookupId] ?? 0, this.kept.bags[lookupId]?.createdAt ?? 0) }
 
@@ -153,7 +182,8 @@ export class Journal {
   begin(run: Run, relays: readonly string[], savedIn: string): void {
     mkdirSync(this.dir.file(this.folder), { recursive: true, mode: 0o700 })
     this.kept.savedIn ??= savedIn
-    this.kept.relays = [...relays]
+    // What is taken down may leave a relay out, and the place is still on it.
+    if (run.kind === 'place') this.kept.relays = [...relays]
     this.save()
     this.dir.writeJson(this.at('run.json'), run)
     this.run = run
@@ -169,22 +199,45 @@ export class Journal {
   }
 
   /** The canonical relay has it: what it changes is so from now on. */
-  noteTaken(step: Step): void {
+  noteTaken(step: Step, leftOut: readonly string[] = []): void {
     const k = this.kept
     if (step.kind === 'object') k.loose = [...this.looseWithout([step.loose]), step.loose]
-    else if (step.kind === 'deletion') k.loose = this.looseWithout(step.loose)
-    else {
+    else if (step.kind === 'deletion') {
+      k.loose = this.looseWithout(step.loose)
+      for (const url of leftOut) k.left[url]?.deletions.push(step.event)
+    } else {
       const id = step.key.lookupId
-      for (const [piece, p] of Object.entries(step.places)) {
-        if (p) { k.placed[placeKey(id, piece)] = p; delete k.out[placeKey(id, entryKey(p.entry))] }
-        else this.takeOut(id, piece)
-      }
-      const named = Object.values(step.places).flatMap((p) => (p?.object ? [p.object] : []))
-      k.loose = [...this.looseWithout([...named, ...step.retired]), ...step.retired]
+      this.apply(step)
+      delete k.unsure[id]
       k.bags[id] = { id: step.event.id, createdAt: step.event.created_at, deleted: step.deleted, ...(step.deleted ? { deletion: step.event } : {}) }
     }
     this.save()
     this.mark('taken', step)
+  }
+
+  /** What a bag step changes, once it is so. */
+  private apply(step: BagStep): void {
+    const k = this.kept
+    const id = step.key.lookupId
+    for (const [piece, p] of Object.entries(step.places)) {
+      const was = k.placed[placeKey(id, piece)]
+      // The version before is out of the bag now, and known if somebody writes it back.
+      if (was && !(p && entryKey(was.entry) === entryKey(p.entry))) this.takeOut(id, piece)
+      if (p) { k.placed[placeKey(id, piece)] = p; delete k.out[placeKey(id, entryKey(p.entry))] }
+    }
+    const named = Object.values(step.places).flatMap((p) => (p?.object ? [p.object] : []))
+    k.loose = [...this.looseWithout([...named, ...step.retired]), ...step.retired]
+  }
+
+  /**
+   * A bag whose answer was lost, and no relay shows it: it may be there all
+   * the same, so what it did counts as done, and the bag is kept whole until
+   * a newer version of it, or a request to delete it, is taken.
+   */
+  doubt(step: BagStep): void {
+    this.apply(step)
+    this.kept.unsure[step.key.lookupId] = { event: step.event, key: step.key, over: step.over }
+    this.save()
   }
 
   private takeOut(lookupId: string, piece: string): void {
@@ -198,16 +251,20 @@ export class Journal {
   /** The newest version of a bag as read, whoever wrote it. What was taken out and is in it again stands again: returned. */
   noteSeen(lookupId: string, bag: NostrEvent, entries: readonly BagEntry[]): PlacedPiece[] {
     const k = this.kept
-    if (!k.bags[lookupId] || k.bags[lookupId].id === bag.id) return []
+    const lost = k.unsure[lookupId]
+    if (!(k.bags[lookupId] || lost) || k.bags[lookupId]?.id === bag.id) return []
     k.bags[lookupId] = { id: bag.id, createdAt: bag.created_at, deleted: false }
+    // Seen at last, or written over since.
+    if (lost && (lost.event.id === bag.id || newer(bag, lost.event))) delete k.unsure[lookupId]
     const back: PlacedPiece[] = []
     for (const entry of entries) {
       const o = k.out[placeKey(lookupId, entryKey(entry))]
-      if (!o || k.placed[placeKey(lookupId, o.id)]) continue
+      if (!o) continue
       const { key, ...rest } = o
-      const p = { ...rest, entry }
+      // Beside a newer version of the same piece it is one too many, under a name no plan has.
+      const p = { ...rest, id: k.placed[placeKey(lookupId, o.id)] ? `${o.id}~${key.slice(0, 16)}` : o.id, entry }
       delete k.out[placeKey(lookupId, key)]
-      k.placed[placeKey(lookupId, o.id)] = p
+      k.placed[placeKey(lookupId, p.id)] = p
       back.push(p)
     }
     this.save()
@@ -239,14 +296,36 @@ export class Journal {
         if (was.object) k.loose = [...this.looseWithout([was.object]), was.object]
       }
     }
-    if (bag && bag.created_at >= (k.bags[id]?.createdAt ?? 0)) k.bags[id] = { id: bag.id, createdAt: bag.created_at, deleted: false }
+    if (bag && bag.id !== k.unsure[id]?.event.id && bag.created_at >= (k.bags[id]?.createdAt ?? 0)) k.bags[id] = { id: bag.id, createdAt: bag.created_at, deleted: false }
     this.save()
   }
 
-  /** A bag of the place's that a request of this key's deleted, sent by something else or with its answer lost. */
-  noteGone(lookupId: string, deletion: NostrEvent, at: number): void {
-    if (!this.kept.bags[lookupId]) return
-    this.kept.bags[lookupId] = { id: deletion.id, createdAt: at, deleted: true, deletion }
+  /** A bag of the place's that a request of this key's deleted, sent by something else or with its answer lost. `deletion`: when a relay has it to show. */
+  noteGone(lookupId: string, deletion: NostrEvent | null, at: number): void {
+    const { bags, unsure } = this.kept
+    if (!bags[lookupId] && !unsure[lookupId]) return
+    bags[lookupId] = { id: deletion?.id ?? bags[lookupId]?.id ?? '', createdAt: at, deleted: true, ...(deletion ? { deletion } : {}) }
+    if (unsure[lookupId] && unsure[lookupId].event.created_at <= at) delete unsure[lookupId]
+    this.save()
+  }
+
+  /** Go on without a version that no relay has. */
+  passOver(lookupId: string, bagId: string): void {
+    this.kept.passed[lookupId] = bagId
+    this.save()
+  }
+
+  /** This relay is left out of what is taken down, and keeps what it has: `bags` of the place's. */
+  leaveOut(url: string, bags: number): void {
+    if (this.kept.left[url]) return
+    this.kept.left[url] = { bags, deletions: [] }
+    this.save()
+  }
+
+  /** A relay left out before has everything now. */
+  caughtUp(url: string): void {
+    if (!this.kept.left[url]) return
+    delete this.kept.left[url]
     this.save()
   }
 
@@ -283,6 +362,6 @@ export class Journal {
 
   /** What stands now, as a code: what `down` has to be told, so it takes down what was looked at. */
   standing(): string {
-    return sha256Hex(JSON.stringify([this.kept.pubkey, Object.entries(this.kept.placed).map(([id, p]) => [id, entryKey(p.entry), p.C]).sort(), this.kept.loose.map((l) => l.address).sort()])).slice(0, 16)
+    return sha256Hex(JSON.stringify([this.kept.pubkey, Object.entries(this.kept.placed).map(([id, p]) => [id, entryKey(p.entry), p.C]).sort(), this.kept.loose.map((l) => l.address).sort(), Object.values(this.kept.unsure).map((u) => u.event.id).sort()])).slice(0, 16)
   }
 }

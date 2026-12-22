@@ -26,6 +26,8 @@ const NO_BROADCAST_BYTES = JSON.stringify(NO_BROADCAST).length + 1;
 const WRITTEN_TAGS = new Set(['d', 'encrypted', 'version', 'H', 'h', 'contents', 'client']);
 /** A bag nobody of this key's has written yet. */
 export const NO_BAG = { event: null, entries: [], first: null, floor: 0 };
+/** Which of two versions a relay keeps. */
+export const newer = (a, b) => !b || a.created_at > b.created_at || (a.created_at === b.created_at && a.id < b.id);
 const addressOf = (e) => `${e.kind}:${e.pubkey}:${e.tags.find((t) => t[0] === 'd')?.[1] ?? ''}`;
 /** Every bag the plan wants something in, or has something in, by lookup id; with `taken`, those that something was taken out of too. */
 export function targetsOf(plan, placed, taken = []) {
@@ -68,8 +70,8 @@ const isOut = (e) => !isReference(e) && e.tags.some((t) => t[0] === 'status');
 /**
  * Where a piece is in its bag, or -1: its very entry, or the one that came of
  * it when the same key moved or changed it in ONOSENDAI or with the tools. A
- * reference is known by its object, an item by its lineage, a well by its
- * placement; an Aurora is the key's only one there.
+ * reference is known by its object, an item by its lineage, a well or an
+ * Aurora by its placement: another of the key's own in the same room is not it.
  */
 export function findPiece(entries, p) {
     const key = entryKey(p.entry);
@@ -84,9 +86,7 @@ export function findPiece(entries, p) {
             return e[0] === mine[0] && e[1] === mine[1];
         if (e.kind !== mine.kind || e.pubkey !== mine.pubkey)
             return false;
-        if (p.type === 'aurora')
-            return !isOut(e);
-        if (p.type === 'well')
+        if (p.type === 'well' || p.type === 'aurora')
             return !isOut(e) && placementOf(e) === placementOf(mine);
         return itemLineage(e) === itemLineage(mine);
     });
@@ -163,10 +163,11 @@ export async function buildBag(t, current, o) {
             put(p, signStanding(wellTemplate({ at: p.at, plane, cores: b.cores, strength: b.strength, placed: same ? old.placed : now, out: false }, now), signer.sk), spare);
         }
         else if (b.type === 'aurora') {
-            const at = entries.findIndex((e) => !!e && !isReference(e) && e.kind === AURORA_KIND);
-            const old = at >= 0 ? readAurora(entries[at], bag) : null;
-            if (at >= 0 && at !== i && old && !old.out)
+            const auroras = entries.flatMap((e, k) => (e && !isReference(e) && e.kind === AURORA_KIND ? [{ k, read: readAurora(e, bag) }] : []));
+            if (auroras.some(({ k, read }) => k !== i && read && !read.out))
                 throw new Refusal(`The key already has an Aurora standing in the room of piece ${p.n}, and has one a room.`);
+            const at = i >= 0 ? i : auroras[0]?.k ?? -1;
+            const old = at >= 0 ? readAurora(entries[at], bag) : null;
             const same = i >= 0 && old && !old.out && was.C === positionHex(p.at, plane);
             roomChanged();
             put(p, signStanding(auroraTemplate({ at: p.at, plane, color: b.color, placed: same ? old.placed : now, out: false }, now), signer.sk), at);

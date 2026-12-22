@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { basename, dirname, join, resolve } from 'node:path';
 import { finalizeEvent, getPublicKey } from 'nostr-tools/pure';
 import { npubEncode } from 'nostr-tools/nip19';
+import { normalizeURL } from 'nostr-tools/utils';
 import { KitLibrary, kitsDirCandidates } from '../kits/library.js';
 import { Relays } from '../nostr/relays.js';
 import { GuardedWebSocket } from '../nostr/websocket.js';
@@ -25,16 +26,17 @@ export const PREPARED_USAGE = `Usage: cyberspace-mcp prepared <command>, a whole
          Places the plan, or changes what is placed to match it. Run it again after a break.
   status <plan or its id> --state <dir>
          What is placed, read back from the relays it went to.
-  down   <plan or its id> --state <dir> [--as <npub> --confirm <code>]
+  down   <plan or its id> --state <dir> [--as <npub> --confirm <code>] [--without <relay>]
          Without --confirm, says what stands and its code. With it, takes it all down.
          Only the plan's id is needed: the key's folder has the rest.
+         --without leaves out a relay that is dead: what is there stays up until a down without it.
   seal-sound <file> --type <audio/...>
          Seals a sound on this machine, beside the file. Uploading it is yours to do.
 
---state names a folder that already holds a key; none is ever made here.
---edited <code>: go on though something else with this key changed the place (place and down print it).
+--state names a folder that already holds a key; none is ever made here. Not an agent's own folder.
+--edited <code>: go on though something else with this key wrote there (place and down print the code).
 --allow wells,auroras,cards: off until the owner says so. --kits-dir <dir>: where kit pieces are.`;
-const VALUED = new Set(['--state', '--as', '--confirm', '--allow', '--beside', '--edited', '--kits-dir', '--type']);
+const VALUED = new Set(['--state', '--as', '--confirm', '--allow', '--beside', '--edited', '--without', '--kits-dir', '--type']);
 function parse(argv) {
     const words = [];
     const flags = new Map();
@@ -62,6 +64,18 @@ function allowedOf(given) {
             throw new Refusal(`--allow takes ${[...names.keys()].join(', ')}.`);
         return t;
     }));
+}
+/** Files only a running agent's server writes: the first at every start. */
+const SERVER_FILES = [
+    'calibration.json', 'chain.json', 'outbox.json', 'chat.json', 'dms.json', 'travel.json', 'roam.json', 'follow.json', 'builds.json', 'holders.json', 'published.json', 'avatars-set.json',
+    'approvals.json', 'delete-approvals.json', 'payments.json', 'hosaka-ride.json', 'budget-daily.json', 'wake-work.json', 'wake-status.json', 'update.json',
+    'keys/mine.json', 'keys/regions.json', 'keys/bags.json', 'keys/items.json', 'keys/taken.json', 'keys/chests.json', 'keys/doors.json', 'keys/found-doors.json',
+];
+/** An agent signs, reads and speaks for the key in its folder, so what is meant as a surprise is not placed with it. */
+function notAnAgents(dir) {
+    if (SERVER_FILES.some((f) => existsSync(join(dir, f)))) {
+        throw new Refusal('Nothing was sent: an agent\'s server uses that folder. The agent has the same key, so it could come upon the place and speak of it. Use a key of its own, in a folder no server is started on. What already stands with this key can still be taken down.');
+    }
 }
 function keyFolder(given) {
     if (!given)
@@ -115,6 +129,10 @@ export async function prepared(argv, io) {
         if (verb === 'seal-sound')
             return await seal(file, flags.get('--type'), io);
         const state = verb === 'check' && !flags.has('--state') ? null : keyFolder(flags.get('--state'));
+        if (flags.has('--without') && verb !== 'down')
+            throw new Refusal('--without goes with down only.');
+        if (state && (verb === 'check' || verb === 'place'))
+            notAnAgents(state);
         if (existsSync(file) && statSync(file).mode & 0o077)
             io.print('NOTE: others on this machine may be able to read the plan. chmod 600 keeps it to you.');
         if (verb === 'status' || verb === 'down')
@@ -187,6 +205,23 @@ function signing(flags, pubkey) {
     if (as !== npubEncode(pubkey))
         throw new Refusal(`Nothing was sent: ${as ? '--as is not the key in this folder' : 'say who signs with --as'}. It holds ${npubEncode(pubkey)}.`);
 }
+/** The relays a place is on, but for those named: never the first, where every reader looks. */
+function relaysBut(relays, given) {
+    const url = (r) => { try {
+        return normalizeURL(r);
+    }
+    catch {
+        return r;
+    } };
+    const out = (given ?? '').split(',').map((s) => s.trim()).filter(Boolean).map(url);
+    for (const o of out) {
+        if (!relays.some((r) => url(r) === o))
+            throw new Refusal(`Nothing was sent: this place is not on the relay --without names. It is on ${relays.join(', ')}.`);
+        if (url(relays[0]) === o)
+            throw new Refusal('Nothing was sent: --without cannot leave out the first relay, where every reader looks. What is there has to come down first.');
+    }
+    return relays.filter((r) => !out.includes(url(r)));
+}
 /** status and down: from what the key's folder has of the place, on the relays it went to, whatever the plan says now. */
 async function standing(verb, file, id, state, flags, io) {
     return withKey(state, async ({ dir, sk, pubkey, connect }) => {
@@ -196,7 +231,7 @@ async function standing(verb, file, id, state, flags, io) {
         // Given by its id: what is kept goes beside the plan it was first placed from.
         if (!existsSync(file) && journal.savedIn)
             file = journal.savedIn.replace(/\.saved$/, '');
-        const place = new PreparedPlace(hostOf(file, io, { dir, sk, pubkey }, connect(journal.relays)));
+        const place = new PreparedPlace(hostOf(file, io, { dir, sk, pubkey }, connect(relaysBut(journal.relays, flags.get('--without')))));
         if (verb === 'down' && flags.has('--confirm')) {
             signing(flags, pubkey);
             const r = await place.down(id, file, flags.get('--confirm'), { edited: flags.get('--edited') });

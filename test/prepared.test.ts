@@ -7,7 +7,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { npubEncode } from 'nostr-tools/nip19'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { Agent } from '../src/agent.js'
+import { createServer } from '../src/server.js'
 import { AUDIO_KIND, HIDDEN_KIND, OBJECT_KIND, SHARD_KIND, isReference, type BagEntry } from '../src/hidden/bags.js'
 import { decryptForRegion, encryptForRegion, regionKeyAt } from '../src/hidden/crypto.js'
 import { bytesToHex, signEvent, type NostrEvent } from '../src/nostr/event.js'
@@ -15,7 +19,7 @@ import { fadeCap, fadeEndCap, sealSound, soundTemplate } from '../src/prepared/s
 import { AURORA_KIND, CARD_KIND, WELL_KIND, readWell, recordText, readsAsCard, signStanding } from '../src/prepared/gameItems.js'
 import { prepared } from '../src/prepared/command.js'
 import { pretendRelay } from '../src/prepared/pretendRelay.js'
-import { placeFromHex, type Position } from '../src/space/coords.js'
+import { placeFromHex, positionHex, type Position } from '../src/space/coords.js'
 import { KEY_GENERATED_BY } from '../src/state/dir.js'
 import { FakeNetwork, type FakeRelay } from './fakeRelay.js'
 import { Hider, crate, plus } from './hiddenWorld.js'
@@ -71,6 +75,12 @@ async function pieces(): Promise<Raw[]> {
     { id: 'sky', type: 'aurora', at: [0, 50, 0], color: '#3a2fd0' },
     { id: 'print', type: 'card', record: RECORD, at: [1, 1, 1], height: 10 },
   ]
+}
+/** A shard too large for its bag: it goes by reference. */
+function large(): Raw {
+  const big = crate('Big Hall', 20)
+  const many = Array.from({ length: 2000 }, (_, i) => [i % 90, Math.floor(i / 90), -(i % 7)])
+  return { ...big, vertices: [...(big.vertices as number[][]), ...many], colors: [...(big.colors as number[]), ...many.map(() => 1)], ticks: Array.from({ length: 2008 }, (_, i) => [i % 119, (i * 7) % 119, (i * 13) % 119]) }
 }
 const write = (list: Raw[], more: Raw = {}): void => writeFileSync(file, JSON.stringify({ format: 'cyberspace-prepared-place-1', id: 'made-up-place', anchor: { x: String(ANCHOR.x), y: String(ANCHOR.y), z: String(ANCHOR.z), plane: 1 }, relays: [RELAY], pieces: list, ...more }))
 const ALL = ['--allow', 'wells,auroras,cards']
@@ -188,10 +198,7 @@ describe('placing', () => {
   })
 
   it('sends large shards first, as objects, and doubles nothing after a break', async () => {
-    const big = crate('Big Hall', 20)
-    const many = Array.from({ length: 2000 }, (_, i) => [i % 90, Math.floor(i / 90), -(i % 7)])
-    const large = { ...big, vertices: [...(big.vertices as number[][]), ...many], colors: [...(big.colors as number[]), ...many.map(() => 1)], ticks: Array.from({ length: 2008 }, (_, i) => [i % 119, (i * 7) % 119, (i * 13) % 119]) }
-    write([{ id: 'hall', type: 'shard', object: large, at: [0, 0, 0], height: 9 }, { id: 'lamp', type: 'shard', object: crate('Lamp'), at: [0, 0, 0], height: 5 }, { id: 'hall2', type: 'shard', object: large, at: [-30, 0, 0], height: 9 }])
+    write([{ id: 'hall', type: 'shard', object: large(), at: [0, 0, 0], height: 9 }, { id: 'lamp', type: 'shard', object: crate('Lamp'), at: [0, 0, 0], height: 5 }, { id: 'hall2', type: 'shard', object: large(), at: [-30, 0, 0], height: 9 }])
     let refusing = true
     relay.policy.refuse = (e) => (refusing && e.kind === HIDDEN_KIND && relay.published.some((p) => p.kind === HIDDEN_KIND) ? 'error: full' : null)
     const broke = await place()
@@ -514,22 +521,6 @@ describe('when a run breaks, a relay is wrong, or somebody else writes', () => {
     expect(sent().length).toBe(2)
   })
 
-  it('2: a version the server\'s own tools signed there counts too', async () => {
-    write([shard('a', [0, 0, 0], 9)])
-    await place()
-    const file2 = join(state, 'keys', 'mine.json')
-    const mine = JSON.parse(readFileSync(file2, 'utf8')) as { bags: Array<{ lastAt: number; lastBagId: string }> }
-    expect(mine.bags.map((b) => b.lastBagId)).toEqual([bagAt([0, 0, 0], 9)!.id])
-    mine.bags[0].lastAt += 50
-    mine.bags[0].lastBagId = 'f'.repeat(64)
-    writeFileSync(file2, JSON.stringify(mine))
-    clock += 100
-    const r = await down()
-    expect(r.code).toBe(1)
-    expect(r.text).toContain('older version')
-    expect(bagAt([0, 0, 0], 9)).toBeDefined()
-  })
-
   it('3: down goes to the relays the place is on, whatever the plan says now, and names one that still serves it', async () => {
     const second = network.add(OTHER)
     network.add('wss://third.example')
@@ -744,6 +735,297 @@ describe('when a run breaks, a relay is wrong, or somebody else writes', () => {
     expect((await check()).text).toContain('chmod 600')
     chmodSync(file, 0o600)
     expect((await check()).text).not.toContain('chmod 600')
+  })
+})
+
+describe('what was sent stays known, and stays out of an agent\'s hands', () => {
+  const shard = (id: string, d: number[], height: number, scale?: number): Raw => ({ id, type: 'shard', object: crate(id.toUpperCase(), scale), at: d, height })
+  const OTHER = 'wss://second.example'
+  const as = (): string[] => ['--state', state, '--as', npubEncode(pubkey)]
+  const code = async (): Promise<string> => /--confirm (\w+)/.exec((await run('down', file, '--state', state)).text)?.[1] ?? ''
+  const down = async (...more: string[]): Promise<{ code: number; text: string }> => run('down', file, ...as(), '--confirm', await code(), ...more)
+  const nothing = (subid: string): string[] => [JSON.stringify(['EOSE', subid])]
+  const lookup = (d: number[], height: number): string => regionKeyAt(plus(ANCHOR, d[0], d[1], d[2]), height, 20).lookupId
+  const hidden = (r: FakeRelay): NostrEvent[] => r.all().filter((e) => e.kind === HIDDEN_KIND && e.pubkey === pubkey)
+  /** The relay keeps the bag at this lookup id, and the word that it did is lost. */
+  const loseTheWord = (id: string): void => { relay.policy.refuse = (e) => { if (e.kind === HIDDEN_KIND && e.tags[0][1] === id) { relay.seed(e); return 'error: gone' } return null } }
+  async function rewrite(height: number, change: (es: BagEntry[]) => BagEntry[]): Promise<NostrEvent> {
+    const key = regionKeyAt(ANCHOR, height, 20)
+    const bag = bagAt([0, 0, 0], height)!
+    const sealed = await encryptForRegion(key.key, JSON.stringify(change(await entriesOf(bag, height))))
+    const made = signEvent({ kind: HIDDEN_KIND, created_at: Math.max(clock, bag.created_at + 1), content: '', tags: [['d', key.lookupId], ['encrypted', 'aes-256-gcm', sealed], ['version', '2']] }, sk)
+    relay.seed(made)
+    return made
+  }
+  /** What the server's own tools keep of a bag they wrote with this key. */
+  function toolsKnow(height: number, more: Raw): void {
+    const key = regionKeyAt(ANCHOR, height, 20)
+    const h = BigInt(height)
+    const base = { x: String((ANCHOR.x >> h) << h), y: String((ANCHOR.y >> h) << h), z: String((ANCHOR.z >> h) << h) }
+    mkdirSync(join(state, 'keys'), { recursive: true })
+    writeFileSync(join(state, 'keys', 'mine.json'), JSON.stringify({ version: 1, bags: [{ lookupId: key.lookupId, keyHex: bytesToHex(key.key), height, base, ...more }] }))
+  }
+
+  const agents: Agent[] = []
+  afterEach(async () => { for (const a of agents.splice(0)) await a.stop() })
+  /** An agent's server on the key's folder, and its tools. */
+  async function server(): Promise<{ agent: Agent; call: (name: string, args?: Raw) => Promise<string> }> {
+    const agent = await Agent.start({
+      stateDir: state, relays: [RELAY], capCallSeconds: 30, capSessionSeconds: 120, maxSidestepHeight: 24, allowRespawn: false,
+      websocketImplementation: network.WebSocket, relayMaxWaitMs: 1200, ordersPollMs: 0,
+    })
+    agents.push(agent)
+    const [ours, theirs] = InMemoryTransport.createLinkedPair()
+    await createServer(agent).connect(theirs)
+    const client = new Client({ name: 'test', version: '0' })
+    await client.connect(ours)
+    return { agent, call: async (name, args = {}) => JSON.stringify(await client.callTool({ name, arguments: args })) }
+  }
+
+  it('a new bag whose answer was lost is taken down, though the relay then says it has none', async () => {
+    write([shard('a', [0, 0, 0], 9)])
+    loseTheWord(lookup([0, 0, 0], 9))
+    expect((await place()).code).toBe(1)
+    relay.policy.refuse = () => null
+    clock += 100
+    relay.policy.onReq = nothing
+    const r = await down()
+    expect(r.text).not.toContain('Nothing is left')
+    relay.policy.onReq = null
+    expect(hidden(relay)).toEqual([])
+    expect(r.code, r.text).toBe(0)
+    expect((await run('status', file, '--state', state)).code).toBe(0)
+  })
+
+  it('and is not forgotten while nothing shows that it is gone', async () => {
+    write([shard('a', [0, 0, 0], 9)])
+    loseTheWord(lookup([0, 0, 0], 9))
+    await place()
+    clock += 100
+    relay.policy.onReq = nothing
+    relay.policy.refuse = (e) => (e.kind === 5 ? 'error: busy' : null)
+    for (let k = 0; k < 2; k++) {
+      const r = await down()
+      expect(r.code).toBe(1)
+      expect(r.text).not.toContain('Nothing is left')
+      clock += 100
+    }
+    const s = await run('status', file, '--state', state)
+    expect(s.code).toBe(1)
+    expect(s.text).toContain('no relay said it took')
+    relay.policy.onReq = null
+    relay.policy.refuse = () => null
+    const r = await down()
+    expect(r.code, r.text).toBe(0)
+    expect(hidden(relay)).toEqual([])
+  })
+
+  it('or when the plan no longer has its piece', async () => {
+    write([shard('a', [0, 0, 0], 5), shard('b', [0, 0, 0], 9)])
+    loseTheWord(lookup([0, 0, 0], 5))
+    await place()
+    expect(hidden(relay).length).toBe(1)
+    relay.policy.refuse = () => null
+    clock += 100
+    write([shard('b', [0, 0, 0], 9)])
+    relay.policy.onReq = nothing
+    await place()
+    relay.policy.onReq = null
+    expect([5, 9].map((h) => !!bagAt([0, 0, 0], h))).toEqual([false, true])
+    const again = await place()
+    expect(again.code, again.text).toBe(0)
+  })
+
+  it('and keeps what else its bag held, and marks the well in it picked up', async () => {
+    write([shard('a', [0, 0, 0], 5)])
+    await place()
+    clock += 100
+    const mine = new Hider([relay], 1, sk).shard(crate('Mine'), ANCHOR)
+    await rewrite(5, (es) => [...es, mine])
+    clock += 100
+    write([shard('a', [0, 0, 0], 5), shard('b', [1, 0, 0], 5), { id: 'pull', type: 'well', at: [1, 0, 0], cores: 4, strength: '1' }])
+    // Neither the new version of the one nor the new bag of the other is ever taken.
+    relay.policy.refuse = (e) => (e.kind === HIDDEN_KIND && e.tags[0][1] !== lookup([0, 0, 0], 5) ? 'error: gone' : null)
+    expect((await place()).code).toBe(1)
+    relay.policy.refuse = () => null
+    clock += 100
+    const r = await down()
+    expect(r.code, r.text).toBe(0)
+    expect((await entriesOf(bagAt([0, 0, 0], 5), 5) as NostrEvent[]).map((e) => e.id)).toEqual([(mine as NostrEvent).id])
+    const well = await entriesOf(bagAt([0, 0, 0], 12), 12) as NostrEvent[]
+    expect(well.map((e) => e.tags.some((t) => t[0] === 'status' && t[1] === 'out'))).toEqual([true])
+  })
+
+  it('an agent\'s server on the key\'s folder neither lists, opens nor moves any of it', async () => {
+    write([shard('a', [0, 0, 0], 9), shard('b', [0, 0, 0], 5, 8)])
+    expect((await place()).code).toBe(0)
+    const before = relay.published.length
+    const ids = hidden(relay).map((e) => e.id)
+    // The agent may even have the cube's key, from standing there.
+    const { agent, call } = await server()
+    const key = regionKeyAt(ANCHOR, 9, 20)
+    const said: string[] = []
+    said.push(await call('placed'), await call('placed', { match: 'A' }), await call('move_placed', { target: 'last', by: { dz: 1 } }), await call('remove_placed', { target: 'last' }))
+    for (const text of said) for (const h of [5, 9]) {
+      const { lookupId } = regionKeyAt(ANCHOR, h, 20)
+      expect(text).not.toContain(lookupId.slice(0, 12))
+    }
+    // Asked for by its very id, it is not there.
+    expect(await call('remove_placed', { bag: key.lookupId.slice(0, 12) })).toContain('None of your bags')
+    for (const id of ids) expect(said.join()).not.toContain(id.slice(0, 8))
+    expect(hidden(relay).map((e) => e.id)).toEqual(ids)
+    expect(said[0]).toContain('nothing placed')
+    expect(said.join()).not.toMatch(/\\"[AB]\\"/)
+    for (const word of [String(ANCHOR.x), bytesToHex(key.key)]) {
+      expect(said.join()).not.toContain(word)
+      for (const f of readdirSync(join(state, 'keys'))) expect(readFileSync(join(state, 'keys', f), 'utf8'), f).not.toContain(word)
+    }
+    const { placements } = agent as unknown as { placements: { ownBag(id: string, key: Uint8Array): Promise<unknown>; floor(id: string): number } }
+    await expect(placements.ownBag(key.lookupId, key.key)).rejects.toThrow('not written by the tools')
+    expect(placements.floor(key.lookupId)).toBeGreaterThan(bagAt([0, 0, 0], 9)!.created_at)
+    expect(relay.published.slice(before).filter((e) => e.kind === HIDDEN_KIND || e.kind === OBJECT_KIND || e.kind === 5)).toEqual([])
+  })
+
+  it('refuses the folder of an agent\'s server, and still takes down what stands there', async () => {
+    write([shard('a', [0, 0, 0], 9)])
+    expect((await place()).code).toBe(0)
+    await server()
+    await agents.pop()!.stop()
+    clock += 100
+    write([shard('a', [1, 0, 0], 9)])
+    const fingerprint = shown((await check(...ALL)).text)
+    const before = relay.published.length
+    const r = await run('place', file, ...as(), '--confirm', fingerprint, ...ALL)
+    expect(r.code).toBe(1)
+    expect(r.text).toContain('an agent\'s server uses')
+    const c = await check('--state', state)
+    expect(c.code).toBe(1)
+    expect(c.text).toContain('an agent\'s server uses')
+    expect(relay.published.length).toBe(before)
+    const taken = await down()
+    expect(taken.code, taken.text).toBe(0)
+    expect(hidden(relay)).toEqual([])
+  })
+
+  it('a bag left up for something else in it, and then taken down by the tools or the app, is not missed for ever', async () => {
+    for (const tools of [false, true]) {
+      write([shard('a', [0, 0, 0], 9)])
+      expect((await place()).code).toBe(0)
+      clock += 100
+      await rewrite(9, (es) => [...es, new Hider([relay], 1, sk).shard(crate('Mine'), ANCHOR)])
+      clock += 100
+      expect((await down()).code).toBe(0)
+      const left = bagAt([0, 0, 0], 9)!
+      clock += 100
+      relay.seed(signEvent({ kind: 5, created_at: clock, content: '', tags: [['a', `${HIDDEN_KIND}:${pubkey}:${left.tags[0][1]}`]] }, sk))
+      if (tools) toolsKnow(9, { lastAt: left.created_at, lastBagId: left.id, deletedAt: clock })
+      clock += 100
+      const s = await run('status', file, '--state', state)
+      expect(s.code, s.text).toBe(0)
+      if (tools) break
+      const back = await place()
+      expect(back.code, back.text).toBe(0)
+      clock += 100
+      expect((await down()).code).toBe(0)
+      clock += 100
+    }
+  })
+
+  it('a version the tools signed and no relay has says how to go on, and does', async () => {
+    write([shard('a', [0, 0, 0], 9)])
+    await place()
+    toolsKnow(9, { lastAt: clock + 50, lastBagId: 'f'.repeat(64) })
+    clock += 100
+    const r = await down()
+    expect(r.code).toBe(1)
+    expect(r.text).toContain('older version')
+    expect(bagAt([0, 0, 0], 9)).toBeDefined()
+    const edited = /--edited (\w+)/.exec(r.text)?.[1]
+    expect(edited).toBeDefined()
+    const go = await down('--edited', edited!)
+    expect(go.code, go.text).toBe(0)
+    expect(bagAt([0, 0, 0], 9)).toBeUndefined()
+  })
+
+  it('the same when they signed one after the bag was deleted, and no relay ever had it', async () => {
+    write([shard('a', [0, 0, 0], 9), shard('b', [0, 0, 0], 5)])
+    await place()
+    clock += 100
+    relay.seed(signEvent({ kind: 5, created_at: clock, content: '', tags: [['a', `${HIDDEN_KIND}:${pubkey}:${lookup([0, 0, 0], 9)}`]] }, sk))
+    toolsKnow(9, { lastAt: clock + 50, lastBagId: 'f'.repeat(64) })
+    clock += 100
+    const r = await down()
+    expect(r.code).toBe(1)
+    expect(r.text).toContain('that no relay has')
+    // What left its bag is asked about too, each by its own code.
+    const more = await down('--edited', /--edited (\w+)/.exec(r.text)![1])
+    expect(more.text).toContain('no longer in its bag: 1 shard')
+    const go = await down('--edited', /--edited ([\w,]+)/.exec(more.text)![1])
+    expect(go.code, go.text).toBe(0)
+    expect(hidden(relay)).toEqual([])
+  })
+
+  it('down leaves out a relay that is dead, says what stays up there, and takes it down when it is back', async () => {
+    const second = network.add(OTHER)
+    write([shard('a', [0, 0, 0], 9), { id: 'hall', type: 'shard', object: large(), at: [0, 0, 0], height: 5 }], { relays: [RELAY, OTHER] })
+    expect((await place()).code).toBe(0)
+    const objects = (r: FakeRelay): number => r.all().filter((e) => e.kind === OBJECT_KIND).length
+    expect([objects(relay), objects(second)]).toEqual([1, 1])
+    second.policy.reachable = false
+    clock += 100
+    expect((await down()).code).toBe(1)
+    expect(hidden(relay).length).toBe(2)
+    expect((await down('--without', RELAY)).text).toContain('first relay')
+    expect((await down('--without', 'wss://third.example')).text).toContain('not on')
+    const r = await down('--without', OTHER)
+    expect(r.code).toBe(1)
+    expect(r.text).toContain('Taken down')
+    expect(r.text).toContain(`${OTHER}/ was left out: 2 bag(s) and 1 object(s) of this place stay up there`)
+    expect([hidden(relay).length, objects(relay)]).toEqual([0, 0])
+    expect((await run('down', file, '--state', state)).text).toContain(`Still up on ${OTHER}/`)
+    expect((await run('status', file, '--state', state)).code).toBe(1)
+    second.policy.reachable = true
+    clock += 100
+    const rest = await down()
+    expect(rest.code, rest.text).toBe(0)
+    expect([hidden(second).length, objects(second)]).toEqual([0, 0])
+    expect((await run('status', file, '--state', state)).code).toBe(0)
+  })
+
+  it('an Aurora of the key\'s own in the same room is never taken for the plan\'s', async () => {
+    write([{ id: 'sky', type: 'aurora', at: [0, 50, 0], color: '#3a2fd0' }])
+    expect((await place()).code).toBe(0)
+    clock += 100
+    const at = positionHex(plus(ANCHOR, 5), 1)
+    const mine = signStanding({ kind: AURORA_KIND, created_at: clock, content: '', tags: [['version', '1'], ['C', at], ['color', '#112233'], ['placed', String(clock)], ['-']] }, sk)
+    await rewrite(12, () => [mine])
+    clock += 100
+    const r = await down()
+    expect(r.code).toBe(1)
+    expect(r.text).toContain('no longer in its bag: 1 Aurora')
+    const go = await down('--edited', /--edited (\w+)/.exec(r.text)![1])
+    expect(go.code, go.text).toBe(0)
+    expect((await entriesOf(bagAt([0, 0, 0], 12), 12) as NostrEvent[]).map((e) => e.id)).toEqual([mine.id])
+  })
+
+  it('an old version of a piece written back beside the new one goes with the next run', async () => {
+    write([shard('a', [0, 0, 0], 9)])
+    await place()
+    const [old] = await entriesOf(bagAt([0, 0, 0], 9), 9)
+    clock += 100
+    write([shard('a', [1, 0, 0], 9)])
+    expect((await place()).code).toBe(0)
+    clock += 100
+    await rewrite(9, (es) => [...es, old])
+    clock += 100
+    // The first plan again.
+    write([shard('a', [0, 0, 0], 9)])
+    const r = await place()
+    expect(r.code, r.text).toBe(0)
+    expect((await entriesOf(bagAt([0, 0, 0], 9), 9)).length).toBe(1)
+    clock += 100
+    expect((await down()).code).toBe(0)
+    expect(hidden(relay)).toEqual([])
   })
 })
 
