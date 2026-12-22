@@ -39,6 +39,8 @@ export interface FakePolicy {
   duplicateOkFalse: boolean
   /** The most events it sends for one REQ, whatever limit is asked, as many relays cap an answer. */
   maxLimit: number
+  /** Raw frames sent for a REQ in place of an answer, as a hostile or broken relay might; null answers as usual. */
+  onReq: ((subid: string) => string[]) | null
 }
 
 const DEFAULT_POLICY: FakePolicy = {
@@ -55,6 +57,7 @@ const DEFAULT_POLICY: FakePolicy = {
   requireAuthToPublish: false,
   duplicateOkFalse: false,
   maxLimit: Infinity,
+  onReq: null,
 }
 
 interface Connection {
@@ -204,6 +207,7 @@ export class FakeRelay {
         if (this.policy.challengeOnReq) this.reply(conn, ['AUTH', conn.challenge])
         return
       }
+      if (this.policy.onReq) { for (const frame of this.policy.onReq(subid)) conn.socket.deliver(frame, this.policy.latencyMs); return }
       conn.subs.set(subid, filters)
       for (const ev of this.stored(conn, filters)) this.reply(conn, ['EVENT', subid, ev])
       if (!this.policy.mute) this.reply(conn, ['EOSE', subid])

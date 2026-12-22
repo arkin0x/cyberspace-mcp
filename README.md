@@ -303,11 +303,14 @@ The operator sees at once that the agent has an order (arkinox, 2026-10-12). Whi
 
 - **On its own connections.** The server's ordinary connections answer a relay's AUTH with the agent's key, so a relay that asks for it would hold "this agent asked about these lookup ids". A survey opens its own, answers AUTH with a key made for that one survey and thrown away, and closes them.
 - **Past every store.** The cubes' keys are derived directly, never kept in `keys/regions.json`. No item it reads is held, no bag or chest is noted, and nothing it shows can be opened, rendered or commented on until the agent goes there and calls `find`.
-- **Out of the log.** It writes no line, whatever goes wrong, and a relay's NOTICE during a survey is dropped.
+- **Out of the log.** It writes no line, whatever goes wrong or a relay sends, a NOTICE or a malformed message included.
 
-What a relay can still see is the lookup ids and the IP address they came from. A lookup id is a hash of its place: whoever suspects a place can compute its ids and recognise the question, but nobody can read the place out of them.
+What a relay can still see is the lookup ids and the IP address they came from. A lookup id is a hash of its place: whoever suspects a place can compute its ids and recognise the question, but nobody can read the place out of them. Two things can still tie a survey to the agent:
 
-A relay that does not answer in full is not asked again in that survey, so a dead one costs a single wait. No question is asked after 60 s.
+- **The address.** The server's ordinary connection, where it is signed in as the agent, usually comes from the same IP address. The operator of a relay both use could match the two and conclude that this agent asked.
+- **What is built there later.** A bag placed at a surveyed spot is published under one of the lookup ids the survey asked about, signed by the agent. A relay that kept the question can then tell who asked it.
+
+A relay that does not answer in full is not asked again in that survey, so a dead one costs a single wait. After 60 s a survey ends, whatever is still unanswered. One runs at a time, and at most 6 begin in a minute.
 
 ### Items and chests
 
