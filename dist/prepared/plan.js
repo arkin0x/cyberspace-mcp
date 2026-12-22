@@ -197,6 +197,7 @@ export function parsePlan(json, folder, kits) {
         throw new PlanError('One of the plan\'s relays is not a wss:// address.');
     const reader = new PlanReader(folder, kits);
     const pieces = [];
+    const stood = new Map();
     const wrong = [];
     raw.pieces.forEach((p, i) => {
         try {
@@ -205,6 +206,10 @@ export function parsePlan(json, folder, kits) {
             const piece = reader.piece(p, i + 1, anchor);
             if (pieces.some((q) => q.id === piece.id))
                 throw new Error('another piece has the same id');
+            const same = pieceHash(piece, anchor.plane);
+            if (stood.has(same))
+                throw new Error(`it is the same as piece ${stood.get(same)}, in the same place`);
+            stood.set(same, piece.n);
             pieces.push(piece);
         }
         catch (err) {

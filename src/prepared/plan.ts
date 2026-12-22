@@ -199,12 +199,16 @@ export function parsePlan(json: string, folder: string, kits: KitLibrary): Plan 
 
   const reader = new PlanReader(folder, kits)
   const pieces: Piece[] = []
+  const stood = new Map<string, number>()
   const wrong: Array<{ what: string; why: string }> = []
   raw.pieces.forEach((p: unknown, i) => {
     try {
       if (!isObject(p)) throw new Error('it is not an object')
       const piece = reader.piece(p, i + 1, anchor)
       if (pieces.some((q) => q.id === piece.id)) throw new Error('another piece has the same id')
+      const same = pieceHash(piece, anchor.plane)
+      if (stood.has(same)) throw new Error(`it is the same as piece ${stood.get(same)}, in the same place`)
+      stood.set(same, piece.n)
       pieces.push(piece)
     } catch (err) {
       wrong.push({ what: `piece ${i + 1}`, why: err instanceof Error ? err.message : String(err) })

@@ -2,7 +2,7 @@
 
 `cyberspace-mcp prepared` puts a place you made on paper into cyberspace in one go, from afar. One private file says where it is and lists its pieces: shards, hidden sounds, gravity wells, Auroras and blueprint cards, each with the height of the bag it goes in.
 
-It is a command for the person at the machine, not a tool for an agent, so the place never enters a chat. What it prints can be passed on: it calls a piece by its number and never says a coordinate, a name or a word of the plan. Anything more goes into a folder beside the plan.
+It is a command for the person at the machine, not a tool for an agent, so the place never enters a chat. What it prints can be passed on: it calls a piece by its number and never says a coordinate, a name or a word of the plan. Anything more goes into a folder beside the plan. It does name that folder, so give the plan's file a name that says nothing.
 
 ## The four commands
 

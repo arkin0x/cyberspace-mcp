@@ -12,7 +12,7 @@ import { regionKeyAt } from '../hidden/crypto.js';
 import { signEvent } from '../nostr/event.js';
 import { placeFromHex, positionHex } from '../space/coords.js';
 import { Refusal } from '../tool.js';
-import { AURORA_KIND, CHANGE_GAP_S, MAX_WELLS, ROOM_HEIGHT, auroraTemplate, cardTemplate, pickedUp, readAurora, readWell, signExact, wellTemplate } from './gameItems.js';
+import { AURORA_KIND, CHANGE_GAP_S, MAX_WELLS, ROOM_HEIGHT, auroraTemplate, cardTemplate, pickedUp, readAurora, readWell, signStanding, wellTemplate } from './gameItems.js';
 import { bodyHash, cubeName, goesByReference, pieceHash } from './plan.js';
 import { soundTemplate } from './sounds.js';
 /** How far ahead of the clock a bag may be dated before readers ignore what is in it (§8.8.7). */
@@ -88,7 +88,7 @@ export async function buildBag(t, current, o) {
             const out = pickedUp(entries[i], bag, now);
             if (out) {
                 roomChanged();
-                entries[i] = signExact(out, signer.sk);
+                entries[i] = signStanding(out, signer.sk);
             }
             else
                 entries[i] = null;
@@ -118,7 +118,7 @@ export async function buildBag(t, current, o) {
             const taken = new Set([...places.values()].flatMap((x) => (x ? [entryKey(x.entry)] : [])));
             const spare = i >= 0 ? i : entries.findIndex((e) => !!e && readWell(e, bag)?.out === true && !taken.has(entryKey(e)));
             roomChanged();
-            put(p, signExact(wellTemplate({ at: p.at, plane, cores: b.cores, strength: b.strength, placed: same ? old.placed : now, out: false }, now), signer.sk), spare);
+            put(p, signStanding(wellTemplate({ at: p.at, plane, cores: b.cores, strength: b.strength, placed: same ? old.placed : now, out: false }, now), signer.sk), spare);
         }
         else if (b.type === 'aurora') {
             const at = entries.findIndex((e) => !!e && !isReference(e) && e.kind === AURORA_KIND);
@@ -127,7 +127,7 @@ export async function buildBag(t, current, o) {
                 throw new Refusal(`The key already has an Aurora standing in the room of piece ${p.n}, and has one a room.`);
             const same = i >= 0 && old && !old.out && was.C === positionHex(p.at, plane);
             roomChanged();
-            put(p, signExact(auroraTemplate({ at: p.at, plane, color: b.color, placed: same ? old.placed : now, out: false }, now), signer.sk), at);
+            put(p, signStanding(auroraTemplate({ at: p.at, plane, color: b.color, placed: same ? old.placed : now, out: false }, now), signer.sk), at);
         }
         else if (b.type === 'shard' && was?.object && was.body === bodyHash(p) && i >= 0) {
             // Moved inside its cube: the object says nothing of where it is, so only the reference changes.
@@ -142,7 +142,7 @@ export async function buildBag(t, current, o) {
             if (b.type === 'sound')
                 entry = rumorOf(known(soundTemplate(b.sound, p.at, plane, now)), signer.pubkey);
             else if (b.type === 'card')
-                entry = signExact(known(cardTemplate(b.record, p.at, plane, now)), signer.sk);
+                entry = signEvent(known(cardTemplate(b.record, p.at, plane, now)), signer.sk);
             else {
                 const inline = signEvent(known({ ...shardInnerTemplate(p.shard, p.at, plane, now), content: b.payload }), signer.sk);
                 fresh.push({ piece: p, entry: inline });
@@ -188,10 +188,9 @@ export async function buildBag(t, current, o) {
         const template = await bagTemplate(final, t.key.key, t.lookupId, t.height, createdAt, HIDDEN_KIND, SILENT);
         event = signEvent({ ...template, tags: [...template.tags, NO_BROADCAST] }, signer.sk);
     }
-    const mine = new Set([...places.values()].flatMap((x) => (x ? [entryKey(x.entry)] : [])));
     return {
-        target: t, event, deleted, bytes: deleted ? 0 : signedBytes(event), entries: final, objects, places, retired,
-        carried: final.filter((e) => !mine.has(entryKey(e))).length, card: t.want.some((p) => p.body.type === 'card'),
+        target: t, event, deleted, bytes: deleted ? 0 : signedBytes(event), objects, places, retired,
+        card: t.want.some((p) => p.body.type === 'card'),
     };
 }
 /** A request to delete objects nothing names any more (NIP-09). */

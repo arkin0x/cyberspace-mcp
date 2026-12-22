@@ -47,8 +47,9 @@ const standing = (kind: number, s: Standing, own: string[][], createdAt: number)
 export const wellTemplate = (w: Well, createdAt: number): EventTemplate => standing(WELL_KIND, w, [['cores', String(w.cores)], ['strength', w.strength]], createdAt)
 export const auroraTemplate = (a: Aurora, createdAt: number): EventTemplate => standing(AURORA_KIND, a, [['color', a.color]], createdAt)
 
-/** Signed with these tags and no others: the DECK lists them all, so no client tag is added (signEvent would). */
-export function signExact(template: EventTemplate, secretKey: Uint8Array): NostrEvent {
+/** A well or an Aurora, signed with its own tags: "A writer writes the tags above and no others" (DECK-0010 §8.8.4, §8.12.4), so signEvent's client tag stays off these two, and only these two. */
+export function signStanding(template: EventTemplate, secretKey: Uint8Array): NostrEvent {
+  if (template.kind !== WELL_KIND && template.kind !== AURORA_KIND) throw new Error('only a well or an Aurora is signed without the client tag')
   const e = finalizeEvent(template, secretKey)
   return { id: e.id, pubkey: e.pubkey, created_at: e.created_at, kind: e.kind, tags: e.tags, content: e.content, sig: e.sig }
 }

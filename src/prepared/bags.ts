@@ -17,7 +17,7 @@ import { regionKeyAt, type RegionKey } from '../hidden/crypto.js'
 import { signEvent, type EventTemplate, type NostrEvent } from '../nostr/event.js'
 import { placeFromHex, positionHex, type Position } from '../space/coords.js'
 import { Refusal } from '../tool.js'
-import { AURORA_KIND, CHANGE_GAP_S, MAX_WELLS, ROOM_HEIGHT, auroraTemplate, cardTemplate, pickedUp, readAurora, readWell, signExact, wellTemplate, type FoundIn } from './gameItems.js'
+import { AURORA_KIND, CHANGE_GAP_S, MAX_WELLS, ROOM_HEIGHT, auroraTemplate, cardTemplate, pickedUp, readAurora, readWell, signStanding, wellTemplate, type FoundIn } from './gameItems.js'
 import { bodyHash, cubeName, goesByReference, pieceHash, type Piece, type PieceType, type Plan } from './plan.js'
 import { soundTemplate } from './sounds.js'
 
@@ -68,8 +68,6 @@ export interface BuiltBag {
   event: NostrEvent
   deleted: boolean
   bytes: number
-  entries: BagEntry[]
-  carried: number
   objects: Array<{ event: NostrEvent; piece: Piece }>
   places: Map<string, PlacedPiece | null>
   /** Objects no bag names once this one is out. */
@@ -148,7 +146,7 @@ export async function buildBag(t: Target, current: Current, o: BuildOptions): Pr
     const i = indexOf(was)
     if (i >= 0) {
       const out = pickedUp(entries[i]!, bag, now)
-      if (out) { roomChanged(); entries[i] = signExact(out, signer.sk) } else entries[i] = null
+      if (out) { roomChanged(); entries[i] = signStanding(out, signer.sk) } else entries[i] = null
     }
     if (was.object) retired.push(was.object)
     places.set(id, null)
@@ -172,14 +170,14 @@ export async function buildBag(t: Target, current: Current, o: BuildOptions): Pr
       const taken = new Set([...places.values()].flatMap((x) => (x ? [entryKey(x.entry)] : [])))
       const spare = i >= 0 ? i : entries.findIndex((e) => !!e && readWell(e, bag)?.out === true && !taken.has(entryKey(e)))
       roomChanged()
-      put(p, signExact(wellTemplate({ at: p.at, plane, cores: b.cores, strength: b.strength, placed: same ? old.placed : now, out: false }, now), signer.sk), spare)
+      put(p, signStanding(wellTemplate({ at: p.at, plane, cores: b.cores, strength: b.strength, placed: same ? old.placed : now, out: false }, now), signer.sk), spare)
     } else if (b.type === 'aurora') {
       const at = entries.findIndex((e) => !!e && !isReference(e) && e.kind === AURORA_KIND)
       const old = at >= 0 ? readAurora(entries[at]!, bag) : null
       if (at >= 0 && at !== i && old && !old.out) throw new Refusal(`The key already has an Aurora standing in the room of piece ${p.n}, and has one a room.`)
       const same = i >= 0 && old && !old.out && was!.C === positionHex(p.at, plane)
       roomChanged()
-      put(p, signExact(auroraTemplate({ at: p.at, plane, color: b.color, placed: same ? old.placed : now, out: false }, now), signer.sk), at)
+      put(p, signStanding(auroraTemplate({ at: p.at, plane, color: b.color, placed: same ? old.placed : now, out: false }, now), signer.sk), at)
     } else if (b.type === 'shard' && was?.object && was.body === bodyHash(p) && i >= 0) {
       // Moved inside its cube: the object says nothing of where it is, so only the reference changes.
       const ref = was.entry as Reference
@@ -190,7 +188,7 @@ export async function buildBag(t: Target, current: Current, o: BuildOptions): Pr
       const known = (e: EventTemplate): EventTemplate => (lineage ? { ...e, tags: [e.tags[0], ['d', lineage], ...e.tags.slice(1)] } : e)
       let entry: BagEntry
       if (b.type === 'sound') entry = rumorOf(known(soundTemplate(b.sound, p.at, plane, now)), signer.pubkey)
-      else if (b.type === 'card') entry = signExact(known(cardTemplate(b.record, p.at, plane, now)), signer.sk)
+      else if (b.type === 'card') entry = signEvent(known(cardTemplate(b.record, p.at, plane, now)), signer.sk)
       else {
         const inline = signEvent(known({ ...shardInnerTemplate(p.shard!, p.at, plane, now), content: b.payload }), signer.sk)
         fresh.push({ piece: p, entry: inline })
@@ -232,10 +230,9 @@ export async function buildBag(t: Target, current: Current, o: BuildOptions): Pr
     const template = await bagTemplate(final, t.key.key, t.lookupId, t.height, createdAt, HIDDEN_KIND, SILENT)
     event = signEvent({ ...template, tags: [...template.tags, NO_BROADCAST] }, signer.sk)
   }
-  const mine = new Set([...places.values()].flatMap((x) => (x ? [entryKey(x.entry)] : [])))
   return {
-    target: t, event, deleted, bytes: deleted ? 0 : signedBytes(event), entries: final, objects, places, retired,
-    carried: final.filter((e) => !mine.has(entryKey(e))).length, card: t.want.some((p) => p.body.type === 'card'),
+    target: t, event, deleted, bytes: deleted ? 0 : signedBytes(event), objects, places, retired,
+    card: t.want.some((p) => p.body.type === 'card'),
   }
 }
 

@@ -270,15 +270,14 @@ export class PreparedPlace {
   }
 
   /** Work it out, save what is there, and send it; or go on with the run that broke. */
-  private async carryOut(kind: Run['kind'], code: string, plan: Plan | null, journal: Journal, beside: string, before?: (steps: readonly Step[]) => Promise<void>): Promise<{ steps: number; saved: string | null; resumed: boolean }> {
-    let resumed = false
+  private async carryOut(kind: Run['kind'], code: string, plan: Plan | null, journal: Journal, beside: string, before?: (steps: readonly Step[]) => Promise<void>): Promise<{ steps: number; saved: string | null }> {
     let saved: string | null = null
     for (let round = 0; round < 3; round++) {
       if (journal.run && journal.run.kind === kind && journal.run.code === code) {
         const steps = journal.run.steps.length
         const left = journal.run.steps.filter((s) => !journal.isTaken(s)).length
-        if (round === 0) { resumed = true; this.host.say(`Going on with the run that stopped: ${left} of ${steps} events left.`) }
-        if (await this.go(journal)) { journal.finish(); return { steps, saved, resumed } }
+        if (round === 0) this.host.say(`Going on with the run that stopped: ${left} of ${steps} events left.`)
+        if (await this.go(journal)) { journal.finish(); return { steps, saved } }
         this.host.say('A bag there changed meanwhile, so the rest is worked out again.')
       }
       if (journal.run) {
@@ -292,7 +291,7 @@ export class PreparedPlace {
       const steps = await this.work(journal, targets, currents, plane, kind === 'down')
       if (steps.length === 0) {
         if (journal.savedIn) journal.standsAs(plan && planText(plan))
-        return { steps: 0, saved, resumed }
+        return { steps: 0, saved }
       }
       await before?.(steps)
       before = undefined

@@ -6,13 +6,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { npubEncode } from 'nostr-tools/nip19'
-import { generateSecretKey, getPublicKey } from 'nostr-tools/pure'
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { AUDIO_KIND, HIDDEN_KIND, OBJECT_KIND, SHARD_KIND, isReference, type BagEntry } from '../src/hidden/bags.js'
 import { decryptForRegion, encryptForRegion, regionKeyAt } from '../src/hidden/crypto.js'
 import { bytesToHex, signEvent, type NostrEvent } from '../src/nostr/event.js'
 import { fadeCap, fadeEndCap, sealSound, soundTemplate } from '../src/prepared/sounds.js'
-import { AURORA_KIND, CARD_KIND, WELL_KIND, readWell, recordText, readsAsCard, signExact } from '../src/prepared/gameItems.js'
+import { AURORA_KIND, CARD_KIND, WELL_KIND, readWell, recordText, readsAsCard, signStanding } from '../src/prepared/gameItems.js'
 import { prepared } from '../src/prepared/command.js'
 import { pretendRelay } from '../src/prepared/pretendRelay.js'
 import { placeFromHex, type Position } from '../src/space/coords.js'
@@ -141,10 +141,10 @@ describe('a dry run', () => {
   })
 
   it('names what is wrong by number, and keeps the words beside the plan', async () => {
-    write([{ id: 'floor', type: 'shard', object: { name: 'Secret Name' }, at: [0, 0, 0], height: 9 }, { id: 'w', type: 'well', at: [0, 0, 0], cores: 3 }])
+    write([{ id: 'floor', type: 'shard', object: { name: 'Secret Name' }, at: [0, 0, 0], height: 9 }, { id: 'w', type: 'well', at: [0, 0, 0], cores: 3 }, { id: 'a', type: 'well', at: [0, 0, 0], cores: 1 }, { id: 'b', type: 'well', at: [0, 0, 0], cores: 1 }])
     const r = await check()
     expect(r.code).toBe(1)
-    expect(r.text).toContain('piece 1, piece 2')
+    expect(r.text).toContain('piece 1, piece 2, piece 4.')
     expect(r.text).not.toContain('Secret Name')
     expect(readFileSync(join(`${file}.check`, 'problems.txt'), 'utf8')).toContain('a well has cores (1, 2, 4, 8, 16, 32)')
   })
@@ -390,11 +390,16 @@ describe('the entries, against the published vectors and ONOSENDAI', () => {
     const owner = deck.entries[0].entry.pubkey
     for (const v of deck.entries) {
       const { kind, created_at, tags, content } = v.entry
-      const entry = signExact({ kind, created_at, tags, content }, v.entry.pubkey === owner ? mine : others)
+      const entry = finalizeEvent({ kind, created_at, tags, content }, v.entry.pubkey === owner ? mine : others)
       const well = readWell(entry, { pubkey: getPublicKey(mine), createdAt: v.bag_created_at, room })
       expect(well !== null, v.name).toBe(v.valid)
       if (well) expect(!well.out, v.name).toBe(v.standing)
     }
+  })
+
+  it('leaves the client tag off wells and Auroras only', () => {
+    expect(signStanding({ kind: WELL_KIND, created_at: 1, tags: [], content: '' }, generateSecretKey()).tags).toEqual([])
+    expect(() => signStanding({ kind: CARD_KIND, created_at: 1, tags: [], content: '' }, generateSecretKey())).toThrow('only a well or an Aurora')
   })
 
   it('carries a blueprint record byte for byte, and refuses one that was altered', () => {
