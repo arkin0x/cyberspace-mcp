@@ -84,7 +84,7 @@ export async function world(urls: string[], config: Partial<AgentConfig> = {}): 
   const log: string[] = []
   const agent = await Agent.start({
     stateDir: dir, relays: urls, capCallSeconds: 30, capSessionSeconds: 120, maxSidestepHeight: 24, allowRespawn: false,
-    websocketImplementation: network.WebSocket, calibration: cal, relayMaxWaitMs: 1000, ordersPollMs: 0, log: (l) => { log.push(l) }, ...config,
+    websocketImplementation: network.WebSocket, calibration: cal, relayMaxWaitMs: 1000, ordersPollMs: 0, noticeRelays: urls, log: (l) => { log.push(l) }, ...config,
   })
   const server = createServer(agent, (l) => { log.push(l) })
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair()
