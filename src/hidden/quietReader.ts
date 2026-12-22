@@ -97,7 +97,12 @@ export class QuietReader {
     this.cuts += cuts
   }
 
-  /** The event a reference names, or null: a public object something placed is made of (scene). */
+  /** Whether a question asked now would reach a relay: there is time, and one still answers. */
+  get asking(): boolean {
+    return !this.stopped && this.live.length > 0
+  }
+
+  /** The event a reference names, or null: a public object something placed is made of (scene). Ask `asking` first: past its time it asks nobody. */
   resolve(ref: Reference): Promise<NostrEvent | null> {
     return this.stopped ? Promise.resolve(null) : this.references.resolve(ref).catch(() => null)
   }

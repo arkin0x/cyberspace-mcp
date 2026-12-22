@@ -5,12 +5,14 @@
 // one picture, with nothing published, held, written or said that names the
 // place. Fake relays, throwaway keys and made-up shapes only.
 
+import { Fetched } from 'sno-core/parts'
 import { fromPayload, type ShardModel } from 'sno-core/shards'
 import type { V3 } from 'sno-core/pose'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { Plane } from 'cyberspace-core'
 import { drawScene, type Picture, type SceneJob, type Shot } from '../src/scene/draw.js'
-import { Gather } from '../src/scene/gather.js'
+import { Allowance, inTurn } from '../src/scene/allowance.js'
+import { Gather, SCENE_MAX_SIZE } from '../src/scene/gather.js'
 import { EYE_FOG, fogShare, orbitFog, toSrgbByte, verticalFov, zoomFor } from '../src/scene/optics.js'
 import { drawInThread } from '../src/scene/thread.js'
 import { imageTokens, SCENE_SIZES } from '../src/scene/tool.js'
@@ -43,7 +45,7 @@ interface Drawn { p: Picture; at: (x: number, y: number) => [number, number, num
 /** Draws these at offsets from an origin, on this thread: 480 by 300, a third of a laptop's screen. */
 async function draw(things: Array<[Record<string, unknown>, V3]>, shot: Shot, more: Partial<SceneJob> & { cut?: number } = {}): Promise<Drawn> {
   const { cut, ...rest } = more
-  const g = new Gather(ORIGIN, async () => null)
+  const g = new Gather(ORIGIN, async () => 'not found')
   for (const [payload, at] of things) await g.planned(model(payload), at, String(payload.name), cut)
   const [p] = drawScene({ ...g.out, shots: [shot], shape: 'wide', width: 480, height: 300, time: 0, ...rest })
   return { p, at: decode(Buffer.from(p.png)).at, names: p.seen.map((s) => g.out.things[s.thing].name) }
@@ -230,6 +232,76 @@ describe('warnings', () => {
   })
 })
 
+// ---- limits --------------------------------------------------------------------
+
+const AUTHOR = 'a'.repeat(64)
+/** An object that places `ref` this many times, a gibson apart. */
+const placing = (name: string, copies: number, extra: Record<string, unknown> = {}): Record<string, unknown> => ({ v: 2, name, unit: 0, mode: 'solid', vertices: [], colors: [], faces: [], origin: 'corner', refs: [['a', `33331:${AUTHOR}:it`]], parts: Array.from({ length: copies }, (_, i) => [0, (i % 60) - 30, Math.floor(i / 60) - 30, 0, 0, 0, 0, 0]), ...extra })
+/** Sheets that each fill the picture, one behind another. */
+const sheets = (n: number, extra: Record<string, unknown> = {}): Record<string, unknown> => {
+  const v = Array.from({ length: n }, (_, i) => [[-400, -300, -100 + (i % 100)], [400, -300, -100 + (i % 100)], [0, 500, -100 + (i % 100)]]).flat()
+  return { v: 2, name: 'sheets', unit: 0, mode: 'solid', vertices: v, colors: v.map((_, i) => i % 3), faces: Array.from({ length: n }, (_, i) => [i * 3, i * 3 + 1, i * 3 + 2]), palette: PALETTE, origin: 'corner', ...extra }
+}
+const lamp = block('lamp', [-1, -1, 0], [2, 2, 2], WHITE)
+
+describe('limits', () => {
+  it('lets one thing have its share, then the others, then what is left', () => {
+    const work = new Allowance(1000, Infinity)
+    const done: string[] = []
+    const cost: Record<string, number> = { heavy: 5000, light: 10, last: 10 }
+    const unfinished = inTurn(['heavy', 'light', 'last'], work, 0.1, (n) => Object.keys(cost).indexOf(n), (name, from) => {
+      for (let i = from; i < cost[name]; i++) { if (!work.more()) return i; work.spent++ }
+      done.push(name)
+      return -1
+    })
+    expect([done, unfinished, work.spent]).toEqual([['light', 'last'], ['heavy'], 1000])
+    const late = new Allowance(1000, 0)
+    expect([late.more(), late.over]).toEqual([false, true])
+  })
+
+  it('draws the rest when one object is too heavy, and names it', async () => {
+    for (const extra of [{}, { opacity: 50 }]) {
+      const d = await draw([[sheets(20_000, extra), [0, 0, 30]], [lamp, [0, 0, 12]]], AHEAD, { width: 960, height: 600 })
+      expect(d.names).toContain('lamp')
+      expect([d.p.partly, d.p.leftOut]).toEqual([[0], 0])
+      expect(d.p.ms).toBeLessThan(30_000)
+    }
+  }, 90_000)
+
+  it('stops at its time and hands over what it has', async () => {
+    const d = await draw([[lamp, [0, 0, 12]], [sheets(3000), [0, 0, 30]]], AHEAD, { width: 960, height: 600, within: 1 })
+    expect(d.p.leftOut + d.p.partly.length).toBeGreaterThan(0)
+    expect(d.p.png.byteLength).toBeGreaterThan(100)
+  })
+
+  it('keeps one model for every copy of an object, and holds no more than a scene has room for', async () => {
+    const g = new Gather(ORIGIN, async () => new Fetched(points('it', Array.from({ length: 400 }, (_, i): V3 => [i % 20, Math.floor(i / 20), 0]), RED), AUTHOR))
+    await g.planned(model(placing('one', 300)), [0, 0, 20], 'one', undefined)
+    await g.planned(model(placing('two', 300)), [0, 0, 40], 'two', undefined)
+    // Read twice from two bags, the same wall is one model.
+    await g.planned(model(block('wall', [0, 0, 0], [4, 4, 1], BLUE)), [0, 0, 5], 'wall', undefined)
+    await g.planned(model(block('wall', [0, 0, 0], [4, 4, 1], BLUE)), [9, 0, 5], 'wall', undefined)
+    expect(g.out.pieces).toHaveLength(602)
+    expect(g.out.models.filter((m) => m.mode === 'points')).toHaveLength(1)
+    expect(g.out.models.filter((m) => m.positions.length === 24)).toHaveLength(1)
+    const big = (seed: number): ShardModel => model(points(`big ${seed}`, Array.from({ length: 150_000 }, (_, i): V3 => [(i + seed) % 90, i % 70, i % 50]), RED))
+    for (let i = 0; i < 8; i++) await g.planned(big(i), [0, 0, 0], `big ${i}`, undefined)
+    expect(g.notDrawn.tooHeavy).toBe(5)
+    expect(g.out.models.reduce((n, m) => n + m.positions.length / 3 + m.faces.length / 3, 0)).toBeLessThanOrEqual(SCENE_MAX_SIZE)
+  }, 60_000)
+
+  it('tells what no relay had from what none was asked for, and from what is too much', async () => {
+    for (const [why, field] of [['not found', 'parts'], ['not asked', 'partsNotAsked'], ['too much', 'partsCut']] as const) {
+      const g = new Gather(ORIGIN, async () => why)
+      await g.planned(model(placing('one', 3)), [0, 0, 20], 'one', undefined)
+      expect(g.notDrawn).toEqual({ parts: 0, partsNotAsked: 0, partsUnread: 0, partsCut: 0, tooHeavy: 0, boxes: {}, sounds: 0, [field]: 3 })
+    }
+    const g = new Gather(ORIGIN, async () => new Fetched(lamp, AUTHOR))
+    await g.planned(model(placing('many', 5200)), [0, 0, 20], 'many', undefined)
+    expect([g.out.pieces.length, g.notDrawn.partsCut]).toEqual([5000, 1])
+  })
+})
+
 // ---- the tool ------------------------------------------------------------------
 
 const CANONICAL = 'wss://canonical.example'
@@ -255,7 +327,7 @@ describe('scene', () => {
     expect(r.isError, r.text).toBe(false)
     expect(pictures(r.data)[0].seen.map((t) => [t.name, t.planned]).sort()).toEqual([['message', false], ['new arch', true], ['old arch', false]])
     expect(r.text).toContain('"new arch" (planned)')
-    expect(r.data.notDrawn).toEqual({ parts: 0, boxes: { message: 1 }, sounds: 0 })
+    expect(r.data.notDrawn).toMatchObject({ parts: 0, partsNotAsked: 0, partsCut: 0, tooHeavy: 0, boxes: { message: 1 }, sounds: 0 })
     // Nothing published, held, written or logged, and neither the place nor the message is in the answer.
     expect(s.w.relays[0].published.length).toBe(sent)
     expect(filesOf(s.w.dir)).toEqual(before)
@@ -276,6 +348,19 @@ describe('scene', () => {
     expect(plan.data.wholeRead).toBeNull()
   })
 
+  it('says what is there that it cannot read, and which bags did not open', async () => {
+    const s = await site()
+    const wrong = regionKeyAt(plus(SITE, 0, 0, 1 << 14), 12, 20)
+    await s.a.bag(SITE, 12, [s.a.shard(block('arch', [-9, 0, 0], [-4, 9, 2], RED), SITE), s.a.other(3345, SITE)])
+    const b = new Hider(s.w.relays, s.plane)
+    await b.bag(SITE, 12, [b.shard(block('sealed', [0, 0, 0], [1, 1, 1], RED), SITE)], { key: wrong.key, lookupId: regionKeyAt(SITE, 12, 20).lookupId })
+    const r = await s.w.call('scene', { origin: s.origin, ...small })
+    expect(r.isError, r.text).toBe(false)
+    expect(r.data.placed).toMatchObject({ drawn: 1, unopened: 1 })
+    expect(r.text).toContain('1 gravity well (kind 3345')
+    expect(r.text).toContain('1 bag(s) here that did not open')
+  })
+
   it('shows a room behind the agent\'s own door only with doors open', async () => {
     const s = await site()
     const secret = newDoorSecret(), lock = forgeKey('k').itemPubkey
@@ -287,6 +372,12 @@ describe('scene', () => {
     ;(s.w.agent as unknown as { doors: DoorStore }).doors.add({ doorId: door.id, name: 'the door', lock, at: { x: SITE.x.toString(), y: SITE.y.toString(), z: SITE.z.toString() }, plane: s.plane, height: 6, bagHeight: 12, secret, createdAt: 1 })
     const shut = await s.w.call('scene', { origin: s.origin, ...small }), open = await s.w.call('scene', { origin: s.origin, doors: 'open', ...small })
     expect(pictures(shut.data)[0].seen.map((t) => t.name)).toEqual(['the door'])
+    // Shut, no relay is asked about the room: only its owner could.
+    const asked = (): number => s.w.relays[0].received.filter((m) => m[0] === 'REQ' && JSON.stringify(m).includes(roomLookupId(key))).length
+    const before = asked()
+    expect(before).toBeGreaterThan(0)
+    await s.w.call('scene', { origin: s.origin, ...small })
+    expect(asked()).toBe(before)
     expect(pictures(open.data)[0].seen.map((t) => t.name)).toContain('treasure')
     expect(open.text + JSON.stringify(open.data)).not.toContain(secret)
   })
@@ -315,7 +406,7 @@ describe('scene', () => {
 
   it('answers other tools while a scene draws, and stops at once when the caller does', async () => {
     const s = await site()
-    const g = new Gather(ORIGIN, async () => null)
+    const g = new Gather(ORIGIN, async () => 'not found')
     for (let i = 0; i < 60; i++) await g.planned(model(block(`sheet ${i}`, [-200, -200, 0], [200, 200, 1], i % 5)), [0, 0, 60 - i], `sheet ${i}`, undefined)
     const job: SceneJob = { ...g.out, shots: Array.from({ length: 4 }, () => AHEAD), shape: 'wide', width: 1440, height: 900, time: 0 }
     let done = false

@@ -3530,7 +3530,7 @@ export class Agent {
    */
   async scene(input: SceneInput = {}, signal?: AbortSignal): Promise<ToolResult> {
     return scene({
-      here: this.keeper.place(), target: (c, from) => this.target(c, from), quiet: (h) => this.quietHidden(h),
+      here: this.keeper.place(), target: (c, from) => this.target(c, from), me: this.pubkey, quiet: (h) => this.quietHidden(h),
       reader: () => this.quietReader(SCENE_READ_MS, signal), doors: this.doors, kits: this.kits,
     }, input, signal)
   }
