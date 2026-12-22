@@ -9,7 +9,8 @@ import type { Filter } from 'nostr-tools/filter'
 import { hexToBytes, tagValue, type NostrEvent } from '../nostr/event.js'
 import { mergeAnswers, wholeAnswer, type RelayAnswer } from '../nostr/relayOutcome.js'
 import { bagKey } from '../space/regionKeys.js'
-import { HIDDEN_KIND, bagEntries, unbag, type BagEntry, type Hidden, type ResolveReference } from './bags.js'
+import { HIDDEN_KIND, bagEntries, unbag, type BagEntry, type Hidden, type Reference, type ResolveReference } from './bags.js'
+import type { ObjectReads } from './objectReads.js'
 
 /** How many bags one relay answer is asked for, and how many such pages a bag read follows. */
 export const BAG_PAGE = 500
@@ -37,6 +38,8 @@ export interface ReadBag {
   event: NostrEvent
   entries: BagEntry[]
   items: Hidden[]
+  /** Its references left out because the read had taken in all it may (objectReads.ts). */
+  leftOut: Reference[]
 }
 
 /** What a read is made with. */
@@ -44,6 +47,8 @@ export interface BagSource {
   ask: AskRelays
   canonical: string
   resolve: ResolveReference
+  /** What this read has opened, shared between all its bags. */
+  reads: ObjectReads
 }
 
 /**
@@ -115,8 +120,9 @@ export async function readBags(source: BagSource, keys: ReadonlyMap<string, BagK
       if (!before(0)) { complete = false; unopened++; continue }
       const regionKey = hexToBytes(key.keyHex)
       const origin = { at: { x: BigInt(key.base.x), y: BigInt(key.base.y), z: BigInt(key.base.z) }, plane }
-      const items = await unbag(event, regionKey, source.resolve, origin, key.height)
-      onBag({ key, event, entries: await bagEntries(event, regionKey), items })
+      const leftBefore = source.reads.leftOut.length
+      const items = await unbag(event, regionKey, source.resolve, origin, key.height, source.reads)
+      onBag({ key, event, entries: await bagEntries(event, regionKey), items, leftOut: source.reads.leftOut.slice(leftBefore) })
     }
   }
   return { complete, cuts, unopened }
