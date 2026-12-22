@@ -14,7 +14,7 @@
 import type { Plane } from 'cyberspace-core'
 import { audioLabel, entryKey, isReference, namesNoPlane, planeOfEntry, type BagEntry, type Hidden, type HiddenType } from './hidden/bags.js'
 import type { ReadBag } from './hidden/bagReader.js'
-import { doorHeightOf, regionBase } from './hidden/doors.js'
+import { doorHeightOf, doorMisplaced, regionBase } from './hidden/doors.js'
 import { leftOutWords } from './hidden/objectReads.js'
 import type { QuietOutcome } from './hidden/quietReader.js'
 import { handle } from './items.js'
@@ -72,6 +72,9 @@ export interface SurveyBag {
 /** Kinds ONOSENDAI hides that this server does not read, by name. */
 const UNREAD_KINDS: Record<string, string> = { 3343: 'blueprint card', 3344: 'Aurora', 3345: 'gravity well', 3350: 'seed DNA', 3351: 'seed', 33335: 'sealed entry' }
 const READ_KINDS = new Set([1, 1063, 3330, 3340, 3341])
+
+/** A door a reader must drop (doorMisplaced, hidden/doors.ts), in words. */
+export const MISPLACED_DOOR = 'locked door(s) breaking the rules for doors, so no player sees them'
 
 /** What an entry this server did not open is, in words. */
 export function unreadWords(e: BagEntry): string {
@@ -134,6 +137,7 @@ export class Survey {
     const bag: SurveyBag = { author: event.pubkey, mine: event.pubkey === this.me, height: key.height, opened: entries.length > 0, holds: {}, otherPlane: 0, unread: {}, fills: null }
     for (const raw of items) {
       if (!here(namesNoPlane(raw) ? null : raw.plane)) { bag.otherPlane++; continue }
+      if (raw.type === 'chest' && doorMisplaced(raw.inner.tags, raw.at, key, false)) { bag.unread[MISPLACED_DOOR] = (bag.unread[MISPLACED_DOOR] ?? 0) + 1; continue }
       const h = this.quiet(raw)
       const door = h.type === 'chest' ? doorHeightOf(h.inner.tags) : null
       const type: SurveyType = door === null ? h.type : 'door'

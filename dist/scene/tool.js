@@ -9,19 +9,19 @@
 // so every position in one is an offset from the origin the caller gave.
 import { Fetched } from 'sno-core/parts';
 import { entryKey, namesNoPlane, planeOfEntry } from '../hidden/bags.js';
-import { doorHeightOf, regionBase, roomKey, roomLookupId } from '../hidden/doors.js';
+import { doorHeightOf, doorMisplaced, openedDoorOf, regionBase, roomBagOf } from '../hidden/doors.js';
 import { leftOutWords } from '../hidden/objectReads.js';
 import { regionKeyAt } from '../hidden/crypto.js';
 import { KitError } from '../kits/library.js';
 import { kitObject, quarters, turnModel } from '../kits/transform.js';
 import { gibsonsText, quoted } from '../nearby.js';
-import { bytesToHex, hexToBytes, isAuthentic } from '../nostr/event.js';
+import { isAuthentic } from '../nostr/event.js';
 import { objectHandle } from '../render.js';
 import { validateSnoPayload } from '../sno.js';
 import { distanceBetween } from '../space/coords.js';
 import { MAX_COMPUTE_HEIGHT, SCAN_MAX_HEIGHT } from '../space/regionKeys.js';
 import { SURVEY_MIN_DEPTH, surveyKeys } from '../space/surveyKeys.js';
-import { unreadEntries, unreadWords } from '../survey.js';
+import { MISPLACED_DOOR, unreadEntries, unreadWords } from '../survey.js';
 import { Refusal } from '../tool.js';
 import { withAuthoredConstrain } from '../walkConstrain.js';
 import { Gather, SCENE_MAX_SIZE, sizeOf } from './gather.js';
@@ -145,16 +145,22 @@ async function gatherPlaced(host, input, origin, reader, gather) {
     const cube = regionBase(origin.position, SCAN_MAX_HEIGHT);
     const own = input.doors === 'open' ? host.doors.doors.filter((d) => d.plane === origin.plane && sameBase(regionBase({ x: BigInt(d.at.x), y: BigInt(d.at.y), z: BigInt(d.at.z) }, SCAN_MAX_HEIGHT), cube)) : [];
     for (const d of own) {
-        const at = { x: BigInt(d.at.x), y: BigInt(d.at.y), z: BigInt(d.at.z) };
-        const key = roomKey(regionKeyAt(at, d.height, MAX_COMPUTE_HEIGHT).key, hexToBytes(d.secret));
-        const base = regionBase(at, d.height);
-        const lookupId = roomLookupId(key);
-        keys.set(lookupId, { lookupId, keyHex: bytesToHex(key), height: d.height, base: { x: base.x.toString(), y: base.y.toString(), z: base.z.toString() } });
+        const door = openedDoorOf(d, host.me);
+        const room = roomBagOf(door, regionKeyAt(door.at, door.height, MAX_COMPUTE_HEIGHT).key);
+        keys.set(room.lookupId, room);
     }
     const opened = new Set(own.map((d) => d.doorId));
     const there = { drawn: 0, left: 0, doors: own.length, tooMuch: 0, sealed: 0, unread: {} };
     const held = new Held();
+    const unread = (what) => {
+        const key = what in there.unread || Object.keys(there.unread).length < KINDS_NAMED ? what : 'thing of another kind this server does not read';
+        there.unread[key] = (there.unread[key] ?? 0) + 1;
+    };
     await reader.read(keys, origin.plane, (bag) => {
+        // A room is read from its door's signer alone (DECK-0004 3.7.3), as find and playtest read it.
+        const room = 'room' in bag.key ? bag.key.room : null;
+        if (room && bag.event.pubkey !== room.signer)
+            return;
         if (bag.entries.length === 0)
             there.sealed++;
         // Those left out as too much are counted by the reader.
@@ -165,12 +171,15 @@ async function gatherPlaced(host, input, origin, reader, gather) {
             const plane = planeOfEntry(e);
             if (plane !== null && plane !== origin.plane)
                 continue;
-            const what = unreadWords(e), key = what in there.unread || Object.keys(there.unread).length < KINDS_NAMED ? what : 'thing of another kind this server does not read';
-            there.unread[key] = (there.unread[key] ?? 0) + 1;
+            unread(unreadWords(e));
         }
         for (const h of bag.items) {
             if (!namesNoPlane(h) && h.plane !== origin.plane)
                 continue;
+            if (h.type === 'chest' && doorMisplaced(h.inner.tags, h.at, bag.key, room !== null)) {
+                unread(MISPLACED_DOOR);
+                continue;
+            }
             const ids = [h.eventId, objectHandle(h.eventId)];
             if (without.some((w) => ids.some((id) => id.startsWith(w)))) {
                 there.left++;
@@ -186,46 +195,74 @@ async function gatherPlaced(host, input, origin, reader, gather) {
     there.tooMuch = held.dropped;
     return there;
 }
-/** What a thing weighs while it waits to be drawn: its corners and faces, those of what it carries, and something for itself. One that places others counts them too, so it waits for those that do not. */
-function weightOf(h) {
-    const s = h.shard;
-    if (!s)
-        return 100;
-    let n = 100 + sizeOf(s) + (s.parts?.length ?? 0) * 100;
+/** What an object weighs while it waits to be drawn: its corners and faces, and those of what it carries. */
+function weightOf(s) {
+    let n = sizeOf(s);
     for (const o of Object.values(s.objects ?? {}))
         for (const list of [o?.vertices, o?.faces])
             if (Array.isArray(list))
                 n += list.length;
     return n;
 }
-/** The things found, as many as a scene has room for: the agent's own first, then the lightest, so what a stranger made too heavy is what is left out. */
+/**
+ * The things found, as many as a scene has room for: the agent's own first,
+ * then the lightest, so what a stranger made too heavy is what is left out.
+ * Copies of an object hold it once and it is counted once, whether a bag
+ * names it or holds it again letter for letter; each adds a little for
+ * itself and for what it places.
+ */
 export class Held {
     mine = [];
     others = [];
+    objects = new Map();
     weight = 0;
     dropped = 0;
     add(h, mine) {
-        const weight = weightOf(h);
+        const object = this.share(h);
+        const it = { h: object ? { ...h, shard: object.shard } : h, object, own: 100 + (h.shard?.parts?.length ?? 0) * 100 };
         if (mine) {
-            this.mine.push({ h, weight });
+            this.mine.push(it);
             return;
         }
-        this.others.push({ h, weight });
-        this.weight += weight;
+        if (object && object.copies++ === 0)
+            this.weight += object.weight;
+        this.others.push(it);
+        this.weight += it.own;
         if (this.weight > 1.25 * SCENE_MAX_SIZE)
             this.trim();
     }
+    static keyOf(h) {
+        return h.ref ? h.shard : h.inner.content;
+    }
+    share(h) {
+        if (!h.shard)
+            return null;
+        const key = Held.keyOf(h);
+        let object = this.objects.get(key);
+        if (!object)
+            this.objects.set(key, (object = { shard: h.shard, weight: weightOf(h.shard), copies: 0 }));
+        return object;
+    }
+    /** The heaviest are last, every copy of one of them together. */
+    static sorted(list) {
+        return list.sort((a, b) => (a.object?.weight ?? 0) + a.own - (b.object?.weight ?? 0) - b.own);
+    }
     trim() {
-        this.others.sort((a, b) => a.weight - b.weight);
+        Held.sorted(this.others);
         while (this.weight > SCENE_MAX_SIZE) {
-            this.weight -= this.others.pop().weight;
+            const { h, object, own } = this.others.pop();
+            this.weight -= own;
             this.dropped++;
+            if (object && --object.copies === 0) {
+                this.weight -= object.weight;
+                this.objects.delete(Held.keyOf(h));
+            }
         }
     }
     inOrder() {
         if (this.weight > SCENE_MAX_SIZE)
             this.trim();
-        return [this.mine, this.others].flatMap((list) => list.sort((a, b) => a.weight - b.weight).map((x) => x.h));
+        return [this.mine, this.others].flatMap((list) => Held.sorted(list).map((x) => x.h));
     }
 }
 const sameBase = (a, b) => a.x === b.x && a.y === b.y && a.z === b.z;

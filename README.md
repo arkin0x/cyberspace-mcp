@@ -312,13 +312,13 @@ The operator sees at once that the agent has an order (arkinox, 2026-10-12). Whi
 | Corner dots, points, lines and their bloom, glow in both styles, see-through objects, motion at one moment | What a portal shows |
 | What a visitor's screen leaves out: glow past its budget, detail on tiny things | Edges smoothed exactly as a graphics card does |
 
-A picture is the player's screen made smaller, not a smaller screen, so lines and dots keep their share of it. A 960 by 600 picture takes one to three seconds and the thread about 150 MB while it draws. One scene is drawn at a time.
+A picture is the player's screen made smaller, not a smaller screen, so lines and dots keep their share of it. A 960 by 600 picture takes one to three seconds and the thread about 150 MB while it draws. One scene runs at a time, from its reading to its last picture; a second call meanwhile is refused.
 
 What stands at a place is mostly other people's, so a scene has limits whatever is there, and says what they left out:
 
 - **Size.** Its different objects have at most 600,000 corners and faces between them; copies of one object share them. The agent's own things come first, then the lightest.
 - **Work.** Each stage of a picture (solid faces, see-through ones, dots, glow) has an allowance, spent inside its loops. One thing gets a small part of it until every other has been drawn, so a heavy one is drawn last, and in part, and the picture names it.
-- **Time and memory.** A call's pictures share 30 s of drawing, on a thread with a memory limit of its own.
+- **Time and memory.** A call's pictures share 30 s of drawing, on a thread with a memory limit of its own (384 MB of objects; starting Node with `--max-old-space-size` replaces it with that number).
 
 ### Reading without a trace
 
@@ -334,6 +334,8 @@ What a relay can still see is the lookup ids and the IP address they came from. 
 - **What is built there later.** A bag placed at a surveyed spot is published under one of the lookup ids the survey asked about, signed by the agent. A relay that kept the question can then tell who asked it.
 
 **`scene` with `doors: "open"` is the exception: it gives the agent away.** The id of a room behind a locked door is made with the door's secret, so only someone who holds that secret can ask for it. The relays learn that whoever asked, from that IP address, has the door and is looking at the place now. The default, `shut`, never asks. To judge how a room looks, draw it as a `layout` with `placed: false`, which asks nobody.
+
+**A picture can hint at the place too.** An object standing upright on the Earth (`up`) is drawn with its tilt, which depends on where on the Earth it stands. Think of that before you share a picture of a secret place.
 
 A relay that does not answer in full is not asked again in that survey, so a dead one costs a single wait. After 60 s a survey ends, whatever is still unanswered. One runs at a time, and at most 6 begin in a minute, counting the scenes that read what is placed; a scene of a `layout` alone (`placed: false`) opens no connection and is not counted.
 

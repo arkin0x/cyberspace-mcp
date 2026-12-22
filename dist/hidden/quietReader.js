@@ -24,6 +24,8 @@ import { quoted } from '../nearby.js';
 import { readBags } from './bagReader.js';
 import { ObjectReads } from './objectReads.js';
 import { ReferenceBatcher } from './referenceBatch.js';
+/** The author an object named by no bag counts under: with what strangers place. */
+const NOBODY = '';
 export class QuietReader {
     options;
     relays;
@@ -39,6 +41,8 @@ export class QuietReader {
     timer;
     cancel = () => this.over.abort('the call was cancelled');
     cuts = 0;
+    wanted = [];
+    stepping = false;
     constructor(options) {
         this.options = options;
         const once = generateSecretKey();
@@ -104,12 +108,28 @@ export class QuietReader {
         if (!this.reads.has(name)) {
             if (!asking())
                 return 'not asked';
-            // Nobody's bag names it, so it counts with what strangers place.
-            await this.reads.take(name, '', () => this.references.resolve(ref));
+            await new Promise((done) => {
+                this.wanted.push({ name, ref, done });
+                if (!this.stepping) {
+                    this.stepping = true;
+                    setTimeout(() => void this.steps(), 0);
+                }
+            });
             if (!this.reads.has(name))
-                return 'too much';
+                return this.reads.room(NOBODY) > 0 ? 'not asked' : 'too much';
         }
         return this.reads.get(name) ?? (asking() ? 'not found' : 'not asked');
+    }
+    /** Ask for the objects `resolve` wants in growing steps, as unbag asks for a bag's: few until their size is known, and none once there is no room. */
+    async steps() {
+        while (this.wanted.length) {
+            await Promise.all(this.wanted.splice(0, this.reads.step(NOBODY)).map(async ({ name, ref, done }) => {
+                if (!this.stopped && this.live.length > 0 && this.reads.room(NOBODY) > 0)
+                    await this.reads.take(name, NOBODY, () => this.references.resolve(ref));
+                done();
+            }));
+        }
+        this.stepping = false;
     }
     outcome() {
         const failed = [...this.failed].map(([url, reason]) => ({ url, reason: quoted(reason, 120) }));

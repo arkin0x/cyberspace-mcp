@@ -11,7 +11,7 @@
 // repeated, since an answer also goes to the model's company and stays in
 // chat history.
 import { audioLabel, entryKey, isReference, namesNoPlane, planeOfEntry } from './hidden/bags.js';
-import { doorHeightOf, regionBase } from './hidden/doors.js';
+import { doorHeightOf, doorMisplaced, regionBase } from './hidden/doors.js';
 import { leftOutWords } from './hidden/objectReads.js';
 import { handle } from './items.js';
 import { cutBox, geometryOf, gibsonsText, quoted } from './nearby.js';
@@ -28,6 +28,8 @@ export const SURVEYS_PER_MINUTE = 6;
 /** Kinds ONOSENDAI hides that this server does not read, by name. */
 const UNREAD_KINDS = { 3343: 'blueprint card', 3344: 'Aurora', 3345: 'gravity well', 3350: 'seed DNA', 3351: 'seed', 33335: 'sealed entry' };
 const READ_KINDS = new Set([1, 1063, 3330, 3340, 3341]);
+/** A door a reader must drop (doorMisplaced, hidden/doors.ts), in words. */
+export const MISPLACED_DOOR = 'locked door(s) breaking the rules for doors, so no player sees them';
 /** What an entry this server did not open is, in words. */
 export function unreadWords(e) {
     const kind = isReference(e) ? (e[0] === 'a' ? e[1].split(':')[0] : '') : String(e.kind);
@@ -90,6 +92,10 @@ export class Survey {
         for (const raw of items) {
             if (!here(namesNoPlane(raw) ? null : raw.plane)) {
                 bag.otherPlane++;
+                continue;
+            }
+            if (raw.type === 'chest' && doorMisplaced(raw.inner.tags, raw.at, key, false)) {
+                bag.unread[MISPLACED_DOOR] = (bag.unread[MISPLACED_DOOR] ?? 0) + 1;
                 continue;
             }
             const h = this.quiet(raw);

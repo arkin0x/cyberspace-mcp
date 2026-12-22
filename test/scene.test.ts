@@ -20,9 +20,11 @@ import type { Hidden } from '../src/hidden/bags.js'
 import { forgeKey } from '../src/hidden/chests.js'
 import { regionKeyAt } from '../src/hidden/crypto.js'
 import { newDoorSecret, roomEntries, roomKey, roomLookupId, type DoorStore } from '../src/hidden/doors.js'
-import { hexToBytes } from '../src/nostr/event.js'
+import { QuietReader } from '../src/hidden/quietReader.js'
+import { hexToBytes, nowSeconds, signEvent } from '../src/nostr/event.js'
 import { placeOf, positionHex, type Position } from '../src/space/coords.js'
-import { Hider, filesOf, plus, world, xyz, type World } from './hiddenWorld.js'
+import { FakeNetwork } from './fakeRelay.js'
+import { Hider, filesOf, keyOf, plus, world, xyz, type World } from './hiddenWorld.js'
 import { decode } from './pngDecode.js'
 
 const PALETTE = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [128, 128, 128], [255, 255, 255]]
@@ -293,13 +295,74 @@ describe('limits', () => {
 
   it('holds the agent\'s own things whatever they weigh, then the lightest of the others', () => {
     const held = new Held()
-    const thing = (name: string, corners: number): Hidden => ({ shard: { name, vertices: new Array(corners).fill(0), faces: [] } }) as unknown as Hidden
+    const thing = (name: string, corners: number): Hidden => ({ shard: { name, vertices: new Array(corners).fill(0), faces: [] }, inner: { content: name } }) as unknown as Hidden
     for (let i = 0; i < 4; i++) held.add(thing(`heavy ${i}`, 250_000 + i), false)
     held.add(thing('mine', 900_000), true)
     held.add(thing('light', 10), false)
     expect(held.inOrder().map((h) => h.shard!.name)).toEqual(['mine', 'light', 'heavy 0', 'heavy 1'])
     expect(held.dropped).toBe(2)
   })
+
+  it('counts an object once however often it is placed, by name or letter for letter', () => {
+    const shard = (): ShardModel => ({ name: 'tower', vertices: new Array(2000).fill(0), faces: [] }) as unknown as ShardModel
+    const one = shard()
+    for (const copy of [(): Hidden => ({ shard: one, ref: ['a', 'x'], inner: { content: '' } }) as unknown as Hidden, (): Hidden => ({ shard: shard(), inner: { content: 'the same words' } }) as unknown as Hidden]) {
+      const held = new Held()
+      for (let i = 0; i < 1000; i++) held.add(copy(), false)
+      const town = held.inOrder()
+      expect([town.length, held.dropped, new Set(town.map((h) => h.shard)).size]).toEqual([1000, 0, 1])
+      // The object goes when its last copy does, and its weight with it.
+      for (let i = 0; i < 6000; i++) held.add({ inner: { content: '' } } as unknown as Hidden, false)
+      expect(held.inOrder().some((h) => h.shard)).toBe(false)
+      expect(held.inOrder()).toHaveLength(6000)
+    }
+  })
+
+  it('counts what a cut makes, not what it was made from', async () => {
+    // Every one of these faces hangs out of the cube on all sides, and comes out as several.
+    const [base, at]: [V3, V3] = [[0, 0, 0], [0, 0, 0]]
+    const wide = { ...block('wide', base, [1, 1, 1], RED), vertices: [[-9, -5, 6], [20, 3, -6], [2, 20, -12]], colors: [RED, RED, RED], faces: Array.from({ length: 200_000 }, () => [0, 1, 2]) }
+    const few = await draw([[{ ...wide, faces: [[0, 1, 2]] }, at]], { ...AHEAD, from: [4, 4, -20] }, { cut: 3 })
+    expect(few.p.faces).toBeGreaterThan(2)
+    const d = await draw([[wide, at], [lamp, [4, 4, 4]]], { ...AHEAD, from: [4, 4, -20] }, { cut: 3 })
+    expect([d.names, d.p.leftOut]).toEqual([['lamp'], 1])
+  }, 60_000)
+
+  const empty: SceneJob = { models: [], pieces: [], things: [], shots: [AHEAD], shape: 'wide', width: 480, height: 300, time: 0 }
+  const drawsAgain = async (): Promise<void> => {
+    const s = await site()
+    const r = await s.w.call('scene', { origin: s.origin, placed: false, layout: [{ object: lamp, at: [0, 0, 0] }], ...small })
+    expect(pictures(r.data)[0].seen.map((t) => t.name)).toEqual(['lamp'])
+  }
+
+  // Node started with --max-old-space-size gives every thread that limit in place of its own.
+  it.skipIf(/max[-_]old[-_]space/.test([process.env.NODE_OPTIONS, ...process.execArgv].join(' ')))('ends a drawing thread that outgrows its memory, and draws the next scene', async () => {
+    const outgrows = { ...empty, things: Array.from({ length: 600_000 }, (_, i) => ({ name: `thing ${i}`, planned: false, at: [i, 0.5, 0] as V3 })) }
+    await expect(drawInThread(outgrows, undefined, { heapMb: 32 })).rejects.toThrow(/memory/)
+    await drawsAgain()
+  }, 60_000)
+
+  it('ends a drawing thread that is stuck, and draws the next scene', async () => {
+    await expect(drawInThread(empty, undefined, { maxMs: 5 })).rejects.toThrow('longer than 0.005 s')
+    await drawsAgain()
+  }, 60_000)
+
+  it('asks for what objects place in growing steps, and for no more once there is no room', async () => {
+    const network = new FakeNetwork(), relay = network.add(CANONICAL)
+    const a = new Hider([relay], 0)
+    const words = 'x'.repeat(200_000)
+    const events = Array.from({ length: 120 }, (_, i) => signEvent({ kind: 33331, created_at: nowSeconds() - 60, tags: [['d', `part ${i}`]], content: words }, a.sk))
+    relay.seed(...events)
+    const reader = new QuietReader({ urls: [CANONICAL], websocketImplementation: network.WebSocket, maxWaitMs: 8000, deadlineMs: 30_000 })
+    const answers = await Promise.all(events.map((_, i) => reader.resolve(['a', `33331:${a.pubkey}:part ${i}`, '', ''] as unknown as Parameters<QuietReader['resolve']>[0])))
+    reader.close()
+    const got = answers.filter((x) => typeof x !== 'string').length
+    expect(got).toBeGreaterThan(30)
+    expect(answers.filter((x) => x === 'too much')).toHaveLength(120 - got)
+    const asked = relay.received.filter((m) => m[0] === 'REQ').map((m) => (m[2] as { '#d': string[] })['#d'].length)
+    expect(asked[0]).toBe(20)
+    expect(asked.reduce((x, y) => x + y, 0)).toBeLessThan(60)
+  }, 60_000)
 
   it('tells what no relay had from what none was asked for, and from what is too much', async () => {
     for (const [why, field] of [['not found', 'parts'], ['not asked', 'partsNotAsked'], ['too much', 'partsCut']] as const) {
@@ -376,9 +439,14 @@ describe('scene', () => {
     const s = await site()
     const secret = newDoorSecret(), lock = forgeKey('k').itemPubkey
     const key = roomKey(regionKeyAt(SITE, 6, 20).key, hexToBytes(secret))
-    const door = s.a.chest('the door', lock, roomEntries(secret), SITE, 6) as { id: string }
-    await s.a.bag(SITE, 12, [door as never])
-    await s.a.bag(SITE, 6, [s.a.shard(block('treasure', [-4, 0, 0], [4, 8, 4], GREEN), plus(SITE, 0, 0, 5))], { key, lookupId: roomLookupId(key) })
+    const me = new Hider(s.w.relays, s.plane, keyOf(s.w))
+    const door = me.chest('the door', lock, roomEntries(secret), SITE, 6) as { id: string }
+    await me.bag(SITE, 12, [door as never])
+    const room = { key, lookupId: roomLookupId(key) }
+    // In a room of 6 no door may lock another of 6.
+    await me.bag(SITE, 6, [me.shard(block('treasure', [-4, 0, 0], [4, 8, 4], GREEN), plus(SITE, 0, 0, 5)), me.chest('a false door', lock, roomEntries(newDoorSecret()), plus(SITE, 3, 9, 5), 6)], room)
+    // Someone who was given the secret writes in the room too: nobody reads it.
+    await s.a.bag(SITE, 6, [s.a.shard(block('graffiti', [6, 0, 0], [9, 8, 4], RED), plus(SITE, 0, 0, 5))], room)
     // As seal_door keeps a door it sealed.
     ;(s.w.agent as unknown as { doors: DoorStore }).doors.add({ doorId: door.id, name: 'the door', lock, at: { x: SITE.x.toString(), y: SITE.y.toString(), z: SITE.z.toString() }, plane: s.plane, height: 6, bagHeight: 12, secret, createdAt: 1 })
     const shut = await s.w.call('scene', { origin: s.origin, ...small }), open = await s.w.call('scene', { origin: s.origin, doors: 'open', ...small })
@@ -389,8 +457,35 @@ describe('scene', () => {
     expect(before).toBeGreaterThan(0)
     await s.w.call('scene', { origin: s.origin, ...small })
     expect(asked()).toBe(before)
-    expect(pictures(open.data)[0].seen.map((t) => t.name)).toContain('treasure')
+    const inside = pictures(open.data)[0].seen.map((t) => t.name)
+    expect(inside).toContain('treasure')
+    for (const name of ['graffiti', 'a false door']) expect(JSON.stringify(open.data)).not.toContain(name)
+    expect(open.text).toContain('1 locked door(s) breaking the rules')
     expect(open.text + JSON.stringify(open.data)).not.toContain(secret)
+  })
+
+  it('runs one scene at a time, from before it reads', async () => {
+    const s = await site()
+    await s.a.bag(SITE, 12, [s.a.shard(block('arch', [-9, 0, 0], [-4, 9, 2], RED), SITE)])
+    const reading = (): number => s.w.relays[0].received.filter((m) => m[0] === 'REQ' && JSON.stringify(m).includes(regionKeyAt(SITE, 12, 20).lookupId)).length
+    const both = await Promise.all([s.w.call('scene', { origin: s.origin, ...small }), s.w.call('scene', { origin: s.origin, ...small })])
+    expect(both.map((r) => r.isError)).toEqual([false, true])
+    expect(both[1].text).toContain('A scene is already running, and one runs at a time. Wait for its answer, then ask again.')
+    const once = reading()
+    // A refusal, like an answer, leaves room for the next.
+    expect((await s.w.call('scene', { origin: s.origin, placed: false })).text).toContain('Nothing to draw')
+    expect((await s.w.call('scene', { origin: s.origin, ...small })).isError).toBe(false)
+    // The one refused asked no relay anything: a call alone asks as much as the two did.
+    expect(reading()).toBe(2 * once)
+  })
+
+  it('draws no door where a door may not be', async () => {
+    const s = await site()
+    const lock = forgeKey('k').itemPubkey, holds = roomEntries(newDoorSecret())
+    await s.a.bag(SITE, 6, [s.a.chest('gate', lock, holds, SITE, 6), s.a.chest('too big', lock, holds, plus(SITE, 3), 7), s.a.chest('outside', lock, holds, plus(SITE, 0, 0, 200), 4)])
+    const r = await s.w.call('scene', { origin: s.origin, ...small })
+    expect(pictures(r.data)[0].seen.map((t) => t.name)).toEqual(['gate'])
+    expect(r.text).toContain('2 locked door(s) breaking the rules')
   })
 
   it('reads no more places a minute than a survey may, and draws a plan all the same', async () => {

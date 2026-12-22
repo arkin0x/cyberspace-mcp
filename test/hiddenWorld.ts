@@ -15,7 +15,7 @@ import { Agent, type AgentConfig } from '../src/agent.js'
 import { HIDDEN_KIND, SHARD_KIND, bagTemplate, chestInnerTemplate, keyInnerTemplate, messageInnerTemplate, rumorOf, type BagEntry, type KeyItem } from '../src/hidden/bags.js'
 import { sealEntries } from '../src/hidden/chests.js'
 import { regionKeyAt } from '../src/hidden/crypto.js'
-import { bytesToHex, nowSeconds, signEvent } from '../src/nostr/event.js'
+import { bytesToHex, hexToBytes, nowSeconds, signEvent } from '../src/nostr/event.js'
 import { createServer } from '../src/server.js'
 import type { Calibration } from '../src/space/calibration.js'
 import { positionHex, type Position } from '../src/space/coords.js'
@@ -34,11 +34,14 @@ export function crate(name: string, size = 1): Record<string, unknown> {
   return { v: 2, name, unit: 0, mode: 'solid', vertices, colors: vertices.map(() => 1), faces: [[0, 1, 2], [1, 3, 2], [4, 6, 5], [5, 6, 7]], origin: 'corner' }
 }
 
-/** Someone who hides things: signs with a throwaway key, and seeds the relays directly. */
+/** Someone who hides things: signs with a throwaway key (or the test agent's own, `keyOf`), and seeds the relays directly. */
 export class Hider {
-  readonly sk = generateSecretKey()
-  readonly pubkey = getPublicKey(this.sk)
-  constructor(private readonly relays: FakeRelay[], private readonly plane: Plane) {}
+  readonly sk: Uint8Array
+  readonly pubkey: string
+  constructor(private readonly relays: FakeRelay[], private readonly plane: Plane, sk: Uint8Array = generateSecretKey()) {
+    this.sk = sk
+    this.pubkey = getPublicKey(sk)
+  }
 
   shard(payload: Record<string, unknown>, at: Position, plane = this.plane): BagEntry {
     return signEvent({ kind: SHARD_KIND, created_at: nowSeconds() - 60, content: JSON.stringify(payload), tags: [['C', positionHex(at, plane)], ['-']] }, this.sk)
@@ -100,6 +103,9 @@ export async function world(urls: string[], config: Partial<AgentConfig> = {}): 
     stop: async () => { await client.close(); await agent.stop() },
   }
 }
+
+/** The throwaway key a test's agent was given. */
+export const keyOf = (w: World): Uint8Array => hexToBytes((JSON.parse(readFileSync(join(w.dir, 'key'), 'utf8')) as { secret: string }).secret)
 
 /** Every file under a directory with a hash of what it holds. The lock is left out: its heartbeat rewrites it. */
 export function filesOf(dir: string, at = ''): Record<string, string> {

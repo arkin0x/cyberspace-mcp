@@ -3771,11 +3771,20 @@ export class Agent {
    * logs nothing, and its answer never says where the place is.
    */
   async scene(input: SceneInput = {}, signal?: AbortSignal): Promise<ToolResult> {
-    return scene({
-      here: this.keeper.place(), target: (c, from) => this.target(c, from), me: this.pubkey, quiet: (h) => this.quietHidden(h),
-      reader: () => this.sceneReader(signal), doors: this.doors, kits: this.kits,
-    }, input, signal)
+    // One from its reading to its last picture: what it reads stays in memory until it is drawn.
+    if (this.sceneRunning) throw new Refusal('A scene is already running, and one runs at a time. Wait for its answer, then ask again.')
+    this.sceneRunning = true
+    try {
+      return await scene({
+        here: this.keeper.place(), target: (c, from) => this.target(c, from), me: this.pubkey, quiet: (h) => this.quietHidden(h),
+        reader: () => this.sceneReader(signal), doors: this.doors, kits: this.kits,
+      }, input, signal)
+    } finally {
+      this.sceneRunning = false
+    }
   }
+
+  private sceneRunning = false
 
   /** A scene's reader opens the connections a survey does, so the two are counted together. */
   private sceneReader(signal?: AbortSignal): QuietReader {

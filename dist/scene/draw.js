@@ -56,8 +56,10 @@ const HALO_MAX_POINTS = 20_000_000;
 const THING_SHARE = 1 / 32;
 /** ... of the see-through ones, whose order shows: heavy enough to wait is rare. */
 const GLASS_SHARE = 1 / 8;
-/** Corners a scene's objects may have between them once cut at their cubes: each cut one is a shape of its own. */
+/** Corners a scene's objects may have between them once cut at their cubes, counted as they are made: each cut one is a shape of its own, and a cut face is up to seven. */
 const SCENE_MAX_CUT = 1_500_000;
+/** Faces cut at a time, between looks at how many corners that made. */
+const FACES_CUT = 4096;
 /** Points measured one by one to find how far turned objects reach; past it, the turned box of the object does. */
 const SCENE_MAX_MEASURED = 5_000_000;
 /** Faces one picture looks at to say whether the camera stands on, in or against something. */
@@ -226,8 +228,12 @@ function standAll(job, deadline, short) {
                     short.add(piece.thing);
                     continue;
                 }
-                cuts -= corners;
-                const cut = cutAt(model, matrix, walls);
+                const cut = cutAt(model, matrix, walls, cuts);
+                cuts -= Math.max(corners, cut?.index.length ?? 0);
+                if (!cut) {
+                    short.add(piece.thing);
+                    continue;
+                }
                 positions = cut.positions;
                 colors = cut.colors;
                 faces = cut.index;
@@ -246,8 +252,8 @@ function standAll(job, deadline, short) {
     }
     return out;
 }
-/** A model stood in the world and cut to a box: its faces at the walls, or with none, its points inside them. */
-function cutAt(model, matrix, walls) {
+/** A model stood in the world and cut to a box: its faces at the walls, or with none, its points inside them. Null when that makes more than `most` corners. */
+function cutAt(model, matrix, walls, most) {
     const world = (order, colorOf) => {
         const n = order ? order.length : model.positions.length / 3;
         const positions = new Float32Array(n * 3), colors = new Float32Array(n * 3);
@@ -270,8 +276,29 @@ function cutAt(model, matrix, walls) {
         const pick = (a) => Float32Array.from(keep.flatMap((i) => [a[i * 3], a[i * 3 + 1], a[i * 3 + 2]]));
         return { positions: pick(positions), colors: pick(colors), index: [] };
     }
-    const all = world(model.faces, (i, v) => (model.faceColors ? Math.floor(i / 3) : v));
-    return clipMesh({ ...all, index: Array.from({ length: model.faces.length }, (_, i) => i) }, walls);
+    const parts = [];
+    const index = [];
+    let made = 0;
+    for (let from = 0; from < model.faces.length; from += FACES_CUT * 3) {
+        const some = model.faces.subarray(from, from + FACES_CUT * 3);
+        const cut = clipMesh({ ...world(some, (i, v) => (model.faceColors ? Math.floor((from + i) / 3) : v)), index: Array.from(some, (_, i) => i) }, walls);
+        if (index.length + cut.index.length > most)
+            return null;
+        for (const i of cut.index)
+            index.push(made + i);
+        made += cut.positions.length / 3;
+        parts.push(cut);
+    }
+    const joined = (of) => {
+        const out = new Float32Array(made * 3);
+        let at = 0;
+        for (const p of parts) {
+            out.set(p[of], at);
+            at += p[of].length;
+        }
+        return out;
+    };
+    return { positions: joined('positions'), colors: joined('colors'), index };
 }
 /** How much longer a unit gets through a matrix that turns, scales evenly and moves. */
 function scaleOf(m) {
