@@ -38,7 +38,7 @@ import { AVATAR_CONTENT_WARN, AVATAR_KIND, DEFAULT_AVATAR_PER_DAY, avatarContent
 import { Chat, type ChatLine } from './chat.js'
 import {
   BAG_SAFE_BYTES, MAX_REFERENCES_PER_BAG, CHAT_KIND, HIDDEN_KIND, bagGrowthRefusal, MAX_ABOUT, MAX_ITEM_NAME, bagEntries, carriedTags, hintPlaneFor, namesNoPlane, planeOfEntry, sameHintBox, MAX_MESSAGE_LENGTH, MAX_RIDDLE_LENGTH, OBJECT_KIND, bagSettingsOf, bagTemplate, chestInnerTemplate, heightHint, isReference,
-  audioLabel, itemLineage, keyInnerTemplate, messageInnerTemplate, messagePreview, objectTemplate, objectTemplateOf, payloadBytes, referenceCount, referenceTo, rumorOf, shardInnerTemplate, unbag, wantsReference, entryKey,
+  audioLabel, itemLineage, keyInnerTemplate, messageInnerTemplate, messagePreview, objectTemplate, objectTemplateOf, payloadBytes, referenceTo, rumorOf, shardInnerTemplate, unbag, wantsReference, entryKey,
   type BagEntry, type Hidden, type HiddenType, type KeyItem, type Reference, type Rumor,
 } from './hidden/bags.js'
 import { ReferenceBatcher } from './hidden/referenceBatch.js'
@@ -62,6 +62,8 @@ import { ROAM_MAX_MINUTES, ROAM_MIN_MINUTES, Roam, roamCandidates, searchRoam } 
 import { profileTemplate, type ProfileFields, MAX_PICTURE_URL, pictureUrl, publishedFields } from './profile.js'
 import { objectHandle, renderShard, type NamedView } from './render.js'
 import { validateSnoPayload } from './sno.js'
+import { InOrder, ObjectReads, leftOutWords } from './hidden/objectReads.js'
+import { SeenObjects } from './hidden/seenObjects.js'
 import { DoorStore, MAX_LOOK_BYTES, ROOM_BAG_SETTINGS, roomEntries, roomKey, roomLookupId, type OwnDoor } from './hidden/doors.js'
 import { shiftModel, splitOffset, ticksPerGibson, turnModel } from './kits/transform.js'
 import { KitError, KitLibrary, kitsDirCandidates, type KitQuery } from './kits/library.js'
@@ -233,8 +235,6 @@ export function lookBags(fresh: readonly OpenedBag[], noted: readonly OpenedBag[
 const FIXED_POINT_LOOK_MS = 2000
 /** The most candidate regions a hinted sweep will try. */
 const MAX_SWEEP_CANDIDATES = 1 << 16
-/** The objects opened this session that render can draw by id; the oldest is forgotten past this. */
-const OBJECTS_REMEMBERED = 64
 
 /** What the agent is told when the server switched its follow watch off (arkinox, 2026-10-22). */
 /**
@@ -462,7 +462,7 @@ export class Agent {
    * only: an object is the region's secret, and bags.json keeps labels, never
    * contents (arkinox, 2026-10-11).
    */
-  private readonly objectsSeen = new Map<string, ShardModel>()
+  private readonly objectsSeen = new SeenObjects()
   /** The bag-opening passes of look in flight, by plane and cube set (scanNear). */
   private readonly scanPasses = new Map<string, Promise<{ bags: OpenedBag[]; unreadable: string[]; complete: boolean; finished: true; lookupIds: string[]; since: number }>>()
   /** The work a flare must carry to be read (flares.ts). */
@@ -2157,7 +2157,7 @@ export class Agent {
       type: h.type, eventId: h.eventId, author: h.inner.pubkey, at: { x: h.at.x.toString(), y: h.at.y.toString(), z: h.at.z.toString() }, plane: h.plane, createdAt: h.createdAt, label,
       ...(namesNoPlane(h) ? { anyPlane: true as const } : {}),
       ...(h.type === 'message' && CASHU_TOKEN.test(h.text ?? '') ? { coin: true } : {}),
-      ...(h.ref ? { byReference: true } : {}),
+      ...(h.ref ? { byReference: true, object: `${h.ref[0]}:${h.ref[1]}` } : {}),
       ...(!h.ref && itemLineage(h.inner) !== h.eventId ? { lineage: itemLineage(h.inner)! } : {}),
       // Where it stands and whether it holds a walker, measured once here so look can say it of every shard nearby (nearby.ts).
       ...(h.shard ? { shard: { unit: h.shard.unit, vertices: h.shard.vertices.length, faces: h.shard.faces.length, extent: h.shard.extent, mode: h.shard.mode, geometry: geometryOf(h.shard, h.at, h.plane) } } : {}),
@@ -2222,11 +2222,16 @@ export class Agent {
     }
   }
 
-  /** Fetch the bags whose lookup ids are these, open each with its key, and note what was found. */
-  private async openBags(keysById: Map<string, HeldKey>, plane: Plane, passive = false): Promise<{ bags: OpenedBag[]; unreadable: string[]; complete: boolean }> {
+  /** What one read shares between its bags, and its limit (hidden/objectReads.ts). */
+  private objectReads(): ObjectReads {
+    return new ObjectReads({ own: this.pubkey, operator: this.operatorProblem() ? null : this.operatorOfProfile() })
+  }
+
+  /** Fetch the bags whose lookup ids are these, open each with its key, and note what was found. `next`: what to say to do about what was left out (leftOutWords). */
+  private async openBags(keysById: Map<string, HeldKey>, plane: Plane, passive = false, reads = this.objectReads(), next?: string): Promise<{ bags: OpenedBag[]; unreadable: string[]; complete: boolean }> {
     // The items a pass holds are written to items.json once, when it ends (review of #115).
     try {
-      return await this.openBagsNow(keysById, plane, passive)
+      return await this.openBagsNow(keysById, plane, passive, reads, next)
     } finally {
       this.keys.flushItems()
     }
@@ -2277,49 +2282,53 @@ export class Agent {
     return { events: [...newest.values()], complete: complete && !cut, cut }
   }
 
-  private async openBagsNow(keysById: Map<string, HeldKey>, plane: Plane, passive: boolean): Promise<{ bags: OpenedBag[]; unreadable: string[]; complete: boolean }> {
-    const ids = [...keysById.keys()]
+  private async openBagsNow(keysById: Map<string, HeldKey>, plane: Plane, passive: boolean, reads: ObjectReads, next?: string): Promise<{ bags: OpenedBag[]; unreadable: string[]; complete: boolean }> {
+    // The smallest cubes first, as their bags are opened (InOrder).
+    const ids = [...keysById.values()].sort((a, b) => a.height - b.height).map((k) => k.lookupId)
     const bags: OpenedBag[] = []
+    const leftAtStart = reads.leftOut.length
     const unreadable: string[] = []
     let complete = true
+    const inOrder = new InOrder<{ author: string; height: number; ev: NostrEvent; key: HeldKey }, { items: Hidden[]; entries: BagEntry[] }>(reads, async ({ ev, key }) => {
+      const regionKey = hexToBytes(key.keyHex)
+      const base = { x: BigInt(key.base.x), y: BigInt(key.base.y), z: BigInt(key.base.z) }
+      const items = await unbag(ev, regionKey, (ref) => this.resolveReference(ref), { at: base, plane }, key.height, reads)
+      return { items, entries: await bagEntries(ev, regionKey) }
+    }, ({ ev, key }, { items, entries }, left) => {
+      if (items.length === 0 && !entries.some(isReference)) {
+        unreadable.push(`bag ${ev.id.slice(0, 8)}... by ${ev.pubkey.slice(0, 8)}... in the h${key.height} cube did not open with the key for that cube, or holds nothing this server reads`)
+        return
+      }
+      const settings = bagSettingsOf(ev, key.height)
+      // One bag holds both planes, and each entry's C says which (spec §7.6
+      // Planes): only what stands in this plane is found here. An entry with
+      // no C took this plane from unbag's origin. What the other plane holds
+      // is counted, never summarized, so no item there is held from here.
+      // listenTo "operator": what anyone else wrote (names, messages, riddles) is withheld before it is summarized, held or kept.
+      const here = items.filter((h) => h.plane === plane || namesNoPlane(h)).map((h) => this.quietHidden(h))
+      // Not retrieved, counted as find counts what it lists: the references
+      // in this plane, or naming none, that did not resolve.
+      const inPlane = (e: BagEntry): boolean => [null, plane].includes(planeOfEntry(e))
+      const refsHere = entries.filter((e) => isReference(e) && inPlane(e)).length
+      const leftHere = left.filter(inPlane)
+      const missingHere = Math.max(0, refsHere - here.filter((h) => h.ref).length - leftHere.length)
+      bags.push(this.keys.noteBag({
+        lookupId: key.lookupId, bagId: ev.id, author: ev.pubkey, createdAt: ev.created_at, height: key.height, base: key.base,
+        entries: here.map((h) => this.summarize(h, key.lookupId, true, passive)), missing: missingHere, riddle: this.listener.text(ev.pubkey, settings.riddle), hint: settings.hint, at: nowSeconds(),
+        plane, elsewhere: items.length - here.length,
+      }, leftHere))
+    })
     for (let i = 0; i < ids.length; i += 50) {
-      const chunk = ids.slice(i, i + 50)
-      const read = await this.bagEvents(chunk)
+      const read = await this.bagEvents(ids.slice(i, i + 50))
       if (!read.complete) complete = false
       if (read.cut) unreadable.push(`more bags than one read holds (${BAG_PAGES} pages, ${BAG_BYTES / 1_000_000} MB): the oldest were not read`)
-      const events = read.events
-      for (const ev of events) {
-        const d = tagValue(ev, 'd')
-        const key = d ? keysById.get(d) : undefined
-        if (!key) continue
-        const regionKey = hexToBytes(key.keyHex)
-        const base = { x: BigInt(key.base.x), y: BigInt(key.base.y), z: BigInt(key.base.z) }
-        const items = await unbag(ev, regionKey, (ref) => this.resolveReference(ref), { at: base, plane }, key.height)
-        const refs = await referenceCount(ev, regionKey)
-        if (items.length === 0 && refs === 0) {
-          unreadable.push(`bag ${ev.id.slice(0, 8)}... by ${ev.pubkey.slice(0, 8)}... in the h${key.height} cube did not open with the key for that cube, or holds nothing this server reads`)
-          continue
-        }
-        const settings = bagSettingsOf(ev, key.height)
-        // One bag holds both planes, and each entry's C says which (spec §7.6
-        // Planes): only what stands in this plane is found here. An entry with
-        // no C took this plane from unbag's origin. What the other plane holds
-        // is counted, never summarized, so no item there is held from here.
-        // listenTo "operator": what anyone else wrote (names, messages, riddles) is withheld before it is summarized, held or kept.
-        const here = items.filter((h) => h.plane === plane || namesNoPlane(h)).map((h) => this.quietHidden(h))
-        // Not retrieved, counted as find counts what it lists: the references
-        // in this plane, or naming none, that did not resolve.
-        const refsHere = (await bagEntries(ev, regionKey)).filter((e) => isReference(e) && [null, plane].includes(planeOfEntry(e))).length
-        const missingHere = Math.max(0, refsHere - here.filter((h) => h.ref).length)
-        const bag: OpenedBag = {
-          lookupId: key.lookupId, bagId: ev.id, author: ev.pubkey, createdAt: ev.created_at, height: key.height, base: key.base,
-          entries: here.map((h) => this.summarize(h, key.lookupId, true, passive)), missing: missingHere, riddle: this.listener.text(ev.pubkey, settings.riddle), hint: settings.hint, at: nowSeconds(),
-          plane, elsewhere: items.length - here.length,
-        }
-        this.keys.noteBag(bag)
-        bags.push(bag)
-      }
+      await inOrder.add(read.events.flatMap((ev) => {
+        const key = keysById.get(tagValue(ev, 'd') ?? '')
+        return key ? [{ author: ev.pubkey, height: key.height, ev, key }] : []
+      }), i + 50 < ids.length)
     }
+    // First, so a list cut short still says it.
+    if (reads.leftOut.length > leftAtStart) unreadable.unshift(leftOutWords(reads.leftOut.length - leftAtStart, next))
     return { bags, unreadable, complete }
   }
 
@@ -2329,7 +2338,7 @@ export class Agent {
       const plane = b.plane ?? here.plane
       const { entries, elsewhere } = bagInPlane(b, plane)
       const other = elsewhere ? `, and ${elsewhere} more in ${planeName(plane === 0 ? 1 : 0)} (one bag holds both planes; they are not here)` : ''
-      out.push(`bag by ${b.author.slice(0, 8)}... in the h${b.height} cube (base x ${b.base.x} y ${b.base.y} z ${b.base.z}), ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'} in ${planeName(plane)}${other}${b.missing ? `, ${b.missing} reference(s) not retrieved` : ''}${b.riddle ? `, riddle (untrusted): ${quoted(b.riddle, 120)}` : ''}${b.hint ? `, hinted at heights ${b.hint.join(',')}` : ''}`)
+      out.push(`bag by ${b.author.slice(0, 8)}... in the h${b.height} cube (base x ${b.base.x} y ${b.base.y} z ${b.base.z}), ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'} in ${planeName(plane)}${other}${b.missing ? `, ${b.missing} reference(s) not retrieved` : ''}${b.earlier ? `, ${b.earlier} of them as an earlier read had them` : ''}${b.leftOut ? `, ${b.leftOut} more left out as too much to open in one read` : ''}${b.riddle ? `, riddle (untrusted): ${quoted(b.riddle, 120)}` : ''}${b.hint ? `, hinted at heights ${b.hint.join(',')}` : ''}`)
       for (const e of entries) {
         const at = placeOf({ x: BigInt(e.at.x), y: BigInt(e.at.y), z: BigInt(e.at.z) }, e.plane)
         const same = at.hex === here.hex ? 'right here' : `at x ${e.at.x} y ${e.at.y} z ${e.at.z}`
@@ -2382,9 +2391,9 @@ export class Agent {
       return read && read.heights.join(',') === heights.join(',') && sameHintBox(tagValue(ev, 'hint'), hintTag[1])
     })
     if (candidates.length === 0) return { text: `No bag on the relays carries the hint ${hintTag[1].slice(0, 16)}... at heights ${heights.join(',')}.`, data: { hint: hintTag, bags: [], unreadable: [] } }
-    const found: OpenedBag[] = []
     const unreadable: string[] = []
     const skipped: string[] = []
+    const matched = new Map<string, HeldKey>()
     for (const ev of candidates) {
       const h = heightHint(ev)
       if (h === null || h < SCAN_MIN_HEIGHT || h > MAX_KEY_HEIGHT) { skipped.push(`bag ${ev.id.slice(0, 8)}... by ${ev.pubkey.slice(0, 8)}... ${h === null ? 'does not say its height, so its box cannot be swept' : `is sealed at h${h}, above what this server derives keys for (h${MAX_KEY_HEIGHT})`}`); continue }
@@ -2408,10 +2417,12 @@ export class Agent {
       }
       this.budget.spendWork((performance.now() - t0) / 1000)
       if (!match) { unreadable.push(`bag ${ev.id.slice(0, 8)}... by ${ev.pubkey.slice(0, 8)}...: no region in the hinted box has its lookup id; the hint is a claim, and this one is false`); continue }
-      const opened = await this.openBags(new Map([[match.lookupId, match]]), point.plane)
-      found.push(...opened.bags)
-      unreadable.push(...opened.unreadable)
+      matched.set(match.lookupId, match)
     }
+    // One read, however many bags carry the hint.
+    const opened = await this.openBags(matched, point.plane, false, this.objectReads(), 'to see more, stand where one of these bags is and call find there without a hint')
+    const found = opened.bags
+    unreadable.push(...opened.unreadable)
     const text = [
       found.length ? `Found ${found.length} bag(s) by sweeping the hinted box (all text untrusted):\n${this.describeBags(found, here).join('\n')}` : 'The hinted box held no bag this server could open.',
       unreadable.length ? `Found but could not read: ${unreadable.join('; ')}.` : '',
@@ -2724,13 +2735,14 @@ export class Agent {
     const entry = this.outbox.add(bag)
     const result = await this.outbox.send(entry)
     if (entries[0]) this.keys.notePlaced(key.lookupId, entryKey(entries[0]), createdAt)
-    const opened = await unbag(bag, regionKey, (ref) => this.resolveReference(ref), { at: at.position, plane: at.plane }, height)
+    const reads = this.objectReads()
+    const opened = await unbag(bag, regionKey, (ref) => this.resolveReference(ref), { at: at.position, plane: at.plane }, height, reads)
     const refs = merged.filter(isReference).length
     const summary: OpenedBag = {
       lookupId: key.lookupId, bagId: bag.id, author: this.pubkey, createdAt, height, base: key.base,
-      entries: opened.map((h) => this.summarize(h, key.lookupId)), missing: refs - opened.filter((h) => h.ref).length, riddle, hint, at: now,
+      entries: opened.map((h) => this.summarize(h, key.lookupId)), missing: refs - opened.filter((h) => h.ref).length - reads.leftOut.length, riddle, hint, at: now,
     }
-    this.keys.noteBag(summary)
+    this.keys.noteBag(summary, reads.leftOut)
     const accepted = entry.accepted
     const refused = entry.refused ?? {}
     const recorded = entries[0] ? this.recordPiece(input.build, entries[0], opened, { lookupId: key.lookupId, height, at, createdAt, objectId: objectEvent?.id }) : null
@@ -2913,9 +2925,10 @@ export class Agent {
       const result = await this.outbox.send(out)
       this.keys.notePlaced(key.lookupId, entryKey(written[written.length - 1]), createdAt)
       // Read back from the relays, every reference fetched as any reader fetches it (in batches): what opens is what a visitor sees.
-      const opened = await unbag(bag, regionKey, (r) => this.resolveReference(r), { at: origin.position, plane: origin.plane }, height)
+      const reads = this.objectReads()
+      const opened = await unbag(bag, regionKey, (r) => this.resolveReference(r), { at: origin.position, plane: origin.plane }, height, reads)
       const refs = entries.filter(isReference).length
-      this.keys.noteBag({ lookupId: key.lookupId, bagId: bag.id, author: this.pubkey, createdAt, height, base: key.base, entries: opened.map((h) => this.summarize(h, key.lookupId)), missing: refs - opened.filter((h) => h.ref).length, riddle: settings.riddle, hint: settings.hint, at: now })
+      this.keys.noteBag({ lookupId: key.lookupId, bagId: bag.id, author: this.pubkey, createdAt, height, base: key.base, entries: opened.map((h) => this.summarize(h, key.lookupId)), missing: refs - opened.filter((h) => h.ref).length - reads.leftOut.length, riddle: settings.riddle, hint: settings.hint, at: now }, reads.leftOut)
       const records = written.map((e, j) => this.buildPieceOf(e, opened, { lookupId: key.lookupId, height, at: placeOf(ready[j].position, origin.plane), createdAt, objectId: sent.get(fresh[j].id)?.event.id }))
       let label = this.builds.target(input.build)
       try { label = this.builds.recordMany(input.build, records.map((r) => r.piece)).label } catch (err) { this.log(`builds: could not record a layout: ${err instanceof Error ? err.message : String(err)}`) }
@@ -2985,8 +2998,9 @@ export class Agent {
     const entry = this.outbox.add(bag)
     const result = await this.outbox.send(entry)
     this.keys.notePlaced(key.lookupId, entryKey(ref), createdAt)
-    const opened = await unbag(bag, regionKey, (r) => this.resolveReference(r), { at: at.position, plane: at.plane }, height)
-    this.keys.noteBag({ lookupId: key.lookupId, bagId: bag.id, author: this.pubkey, createdAt, height, base: key.base, entries: opened.map((h) => this.summarize(h, key.lookupId)), missing: merged.filter(isReference).length - opened.filter((h) => h.ref).length, riddle: settings.riddle, hint: settings.hint, at: now })
+    const reads = this.objectReads()
+    const opened = await unbag(bag, regionKey, (r) => this.resolveReference(r), { at: at.position, plane: at.plane }, height, reads)
+    this.keys.noteBag({ lookupId: key.lookupId, bagId: bag.id, author: this.pubkey, createdAt, height, base: key.base, entries: opened.map((h) => this.summarize(h, key.lookupId)), missing: merged.filter(isReference).length - opened.filter((h) => h.ref).length - reads.leftOut.length, riddle: settings.riddle, hint: settings.hint, at: now }, reads.leftOut)
     const recorded = this.recordPiece(build, ref, opened, { lookupId: key.lookupId, height, at, createdAt })
     const text = `Placed ${what} in the h${height} cube at base x ${key.base.x} y ${key.base.y} z ${key.base.z}; bag ${bag.id.slice(0, 8)}... holds ${merged.length} entr${merged.length === 1 ? 'y' : 'ies'}. Key cost ${keyMs.toFixed(0)} ms. ${entry.accepted.length ? `Accepted by ${entry.accepted.join(', ')}.` : `No relay accepted it${result.ok ? '' : `: ${result.reason}`}.`}${entry.refused ? ` Refused by ${Object.entries(entry.refused).map(([u, r]) => `${u}: ${r}`).join('; ')}.` : ''} Recorded in your build "${recorded.label}" (kept only on this machine).`
     return { text, data: { build: recorded.label, id: recorded.id, bagId: bag.id, lookupId: key.lookupId, cube: { height, base: key.base, plane: at.plane }, entries: merged.length, keyMs: Math.round(keyMs), accepted: entry.accepted, refused: entry.refused ?? {} } }
@@ -3443,9 +3457,7 @@ export class Agent {
   // ---- render -----------------------------------------------------------------
 
   private rememberObject(id: string, shard: ShardModel): void {
-    this.objectsSeen.delete(id)
-    this.objectsSeen.set(id, shard)
-    while (this.objectsSeen.size > OBJECTS_REMEMBERED) this.objectsSeen.delete(this.objectsSeen.keys().next().value!)
+    this.objectsSeen.add(id, shard)
   }
 
   /**

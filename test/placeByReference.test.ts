@@ -29,6 +29,7 @@ import { BAG_SAFE_BYTES, HIDDEN_KIND, bagEntries, MAX_REFERENCES_PER_BAG, OBJECT
 import { bagMeter, planFit, referenceFor, utf8Bytes, withReferences } from '../src/hidden/bagFit.js'
 import { decryptForRegion, encryptForRegion, regionKeyAt } from '../src/hidden/crypto.js'
 import { REFERENCE_BATCH, ReferenceBatcher } from '../src/hidden/referenceBatch.js'
+import { FIRST_ASKED } from '../src/hidden/objectReads.js'
 import { installKit } from '../src/kits/install.js'
 import { KitLibrary } from '../src/kits/library.js'
 import { kitObject, shiftModel, splitOffset, turnModel } from '../src/kits/transform.js'
@@ -350,7 +351,9 @@ describe('reading a bag of many references (ONOSENDAI MAX_REFERENCES_PER_BAG 102
     })
     const opened = await unbag(bag, k.key, (r) => batcher.resolve(r), undefined, 10)
     expect(opened).toHaveLength(MAX_REFERENCES_PER_BAG)
-    expect(filters).toHaveLength(Math.ceil(MAX_REFERENCES_PER_BAG / REFERENCE_BATCH))
+    // Two more than the batches alone: a read asks for a few first, then at most twice as many each time (objectReads.ts step).
+    expect(filters).toHaveLength(Math.ceil(MAX_REFERENCES_PER_BAG / REFERENCE_BATCH) + 2)
+    expect((filters[0]['#d'] as string[]).length).toBe(FIRST_ASKED)
     for (const f of filters) {
       expect(Object.keys(f).sort()).toEqual(['#d', 'authors', 'kinds'])
       expect((f['#d'] as string[]).length).toBeLessThanOrEqual(REFERENCE_BATCH)

@@ -20,11 +20,11 @@
 // secret is kept here, mode 600 like the agent's own key, and never reported
 // by any tool.
 
-import type { Plane } from 'cyberspace-core'
+import { coordToXyz, hexToCoord, type Plane } from 'cyberspace-core'
 import { bytesToHex, type NostrEvent } from '../nostr/event.js'
 import type { StateDir } from '../state/dir.js'
 import { regionKeyAt } from '../hidden/crypto.js'
-import type { HiddenType, KeyItem } from '../hidden/bags.js'
+import type { HiddenType, KeyItem, Reference } from '../hidden/bags.js'
 import { lookOf, type ItemAnimation, type ItemModelRef } from '../hidden/itemModel.js'
 import type { HintHeights } from '../hidden/hint.js'
 import type { Position } from './coords.js'
@@ -74,6 +74,8 @@ export interface EntrySummary {
   /** A message that holds a Cashu token. */
   coin?: boolean
   byReference?: boolean
+  /** For an entry placed by reference, what the reference names: `a:<address>` or `e:<event id>`. */
+  object?: string
   /** What comments and reactions name an inline item by: its first version's id, which a move carries in `d` (ONOSENDAI #369). Absent when it is the item's own id, and for a reference. */
   lineage?: string
   /** A shard's bounds in gibsons at its unit, and its vertex and face counts. */
@@ -225,6 +227,10 @@ export interface OpenedBag {
   entries: EntrySummary[]
   /** Entries that were references this server could not retrieve. */
   missing: number
+  /** References left out because the read had taken in all it may (objectReads.ts); not in `missing`. */
+  leftOut?: number
+  /** How many of `entries` this read left out and an earlier one had: listed as they were then. */
+  earlier?: number
   riddle: string
   hint: HintHeights | null
   at: number
@@ -236,6 +242,25 @@ export interface OpenedBag {
   plane?: Plane
   /** Entries the bag holds in the other plane, not listed (spec §7.6 Planes). */
   elsewhere?: number
+}
+
+/** The entries placed by reference that `left` still names, by what each places and where it stands: one entry for each reference. */
+function stillKnown(entries: readonly EntrySummary[], bag: Pick<OpenedBag, 'base' | 'entries'>, left: readonly Reference[]): EntrySummary[] {
+  const wanted = new Map<string, number>()
+  for (const ref of left) {
+    let at = `${bag.base.x},${bag.base.y},${bag.base.z},*`
+    if (ref[3]) try { const p = coordToXyz(hexToCoord(ref[3])); at = `${p.x},${p.y},${p.z},${p.plane}` } catch { continue }
+    const k = `${ref[0]}:${ref[1]}@${at}`
+    wanted.set(k, (wanted.get(k) ?? 0) + 1)
+  }
+  const now = new Set(bag.entries.map((e) => e.eventId))
+  return entries.filter((e) => {
+    if (!e.object || now.has(e.eventId)) return false
+    const k = `${e.object}@${e.at.x},${e.at.y},${e.at.z},${e.anyPlane ? '*' : e.plane}`
+    const n = wanted.get(k) ?? 0
+    if (n > 0) wanted.set(k, n - 1)
+    return n > 0
+  })
 }
 
 /**
@@ -540,17 +565,23 @@ export class KeyStore {
    * Note a bag as opened: kept per cube and author, so a second author's bag
    * in the same cube no longer replaces the first. A version older than the
    * one held is not noted (the same version read again, from the other
-   * plane, replaces it).
+   * plane, replaces it). `left`: the references the read left out
+   * (objectReads.ts). One an earlier read had opened stays listed as it was
+   * then, so a read that was cut never takes away what is known; the rest are
+   * counted in `leftOut`. Answers the bag as it is listed.
    */
-  noteBag(bag: OpenedBag): void {
-    const k = bagKey(bag.lookupId, bag.author)
+  noteBag(read: OpenedBag, left: readonly Reference[] = []): OpenedBag {
+    const k = bagKey(read.lookupId, read.author)
     const had = this.bags.get(k)
-    if (had && newerBag(had, bag)) return
+    const kept = left.length && had ? stillKnown(had.entries, read, left) : []
+    const bag: OpenedBag = left.length ? { ...read, entries: [...read.entries, ...kept], ...(left.length > kept.length ? { leftOut: left.length - kept.length } : {}), ...(kept.length ? { earlier: kept.length } : {}) } : read
+    if (had && newerBag(had, bag)) return bag
     this.bags.delete(k)
     this.bags.set(k, bag)
     this.notedAt.set(k, ++this.notes)
     this.trim(this.bags)
     this.saveBags()
+    return bag
   }
 
   /** An author's noted bag in a cube. */
