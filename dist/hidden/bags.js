@@ -23,6 +23,7 @@
 import { getEventHash, getPublicKey } from 'nostr-tools/pure';
 import { coordToXyz, hexToCoord } from 'cyberspace-core';
 import { fromPayload, toPayload } from 'sno-core/shards';
+import { ObjectReads } from './objectReads.js';
 import { bytesToHex, hexToBytes, isAuthentic } from '../nostr/event.js';
 import { positionHex } from '../space/coords.js';
 import { ALGO, decryptForRegion, encryptForRegion } from './crypto.js';
@@ -103,9 +104,12 @@ export function bagGrowthRefusal(bag, current) {
  * references alone holds some 850 of them under BAG_SAFE_BYTES, so this is
  * above that: a full bag opens whole. Every reference is asked for at once,
  * so a batching resolver (referenceBatch.ts) fetches them in a few queries;
- * the bound is on work, not round trips.
+ * the bound is on work, not round trips. How much the objects may weigh
+ * together is bounded apart (objectReads.ts).
  */
 export const MAX_REFERENCES_PER_BAG = 1024;
+/** How many references are asked for at once: two queries of a batching resolver, so a read that reaches its bound stops asking soon after. */
+const REFERENCES_ASKED = 200;
 const REFERENCE_CONCURRENCY = 8;
 /** A well-formed reference entry: an a or e tag of strings. */
 export function isReference(x) {
@@ -748,9 +752,12 @@ function fromInner(inner, outer, keyHex, facts) {
  * Empty covers every way it fails to open: not an envelope, the wrong key,
  * or a bag that is not an array. Each item that does not verify is dropped,
  * not the whole bag. `height` is the height of the region `regionKey` was
- * derived for; it wins over the bag's height tag.
+ * derived for; it wins over the bag's height tag. `reads` is shared by every
+ * bag of one read, so an object is unpacked once however many entries name it
+ * and what a read takes in is bounded (objectReads.ts); its `leftOut` gains
+ * the references this bag was not read whole for.
  */
-export async function unbag(outer, regionKey, resolve, origin, height) {
+export async function unbag(outer, regionKey, resolve, origin, height, reads = new ObjectReads()) {
     const ct = ciphertextOf(outer);
     if (!ct)
         return [];
@@ -772,30 +779,35 @@ export async function unbag(outer, regionKey, resolve, origin, height) {
     const out = entries.map((entry) => (Array.isArray(entry) ? null : fromInner(entry, outer, keyHex, facts)));
     if (resolve) {
         const refs = entries.map((e, i) => [e, i]).filter(([e]) => isReference(e)).slice(0, MAX_REFERENCES_PER_BAG);
-        // Every reference is asked for at once, so a batching resolver fetches a
-        // bag's objects in a few queries (ONOSENDAI unbag); they are then opened a
-        // few at a time. One that cannot be fetched or opened is dropped.
-        const asked = refs.map(([ref]) => {
-            let target;
-            if (!ref[3] && !origin)
-                return Promise.resolve(null);
-            try {
-                target = resolve(ref).catch(() => null);
+        // The references of a slice are asked for at once, so a batching resolver
+        // fetches a bag's objects in a few queries (ONOSENDAI unbag); they are then
+        // opened a few at a time. One that cannot be fetched or opened is dropped.
+        const bounded = reads.bounded(outer.pubkey);
+        for (let from = 0; from < refs.length; from += REFERENCES_ASKED) {
+            if (bounded && reads.full) {
+                for (const [ref] of refs.slice(from))
+                    reads.leftOut.push(ref);
+                break;
             }
-            catch {
-                target = Promise.resolve(null);
-            }
-            return target;
-        });
-        let next = 0;
-        const worker = async () => {
-            while (next < refs.length) {
-                const k = next++;
-                const [ref, i] = refs[k];
-                out[i] = await fromReference(ref, outer, regionKey, keyHex, () => asked[k], facts, origin).catch(() => null);
-            }
-        };
-        await Promise.all(Array.from({ length: Math.min(REFERENCE_CONCURRENCY, refs.length) }, worker));
+            const slice = refs.slice(from, from + REFERENCES_ASKED);
+            const asked = slice.map(([ref]) => {
+                const r = ref;
+                return !r[3] && !origin ? Promise.resolve(null) : reads.event(referenceName(r), bounded, async () => resolve(r));
+            });
+            let next = 0;
+            const worker = async () => {
+                while (next < slice.length) {
+                    const k = next++;
+                    const [ref, i] = slice[k];
+                    const target = await asked[k];
+                    if (target)
+                        out[i] = await fromReference(ref, target, outer, regionKey, keyHex, facts, reads, origin).catch(() => null);
+                    else if (reads.wasRefused(referenceName(ref)))
+                        reads.leftOut.push(ref);
+                }
+            };
+            await Promise.all(Array.from({ length: Math.min(REFERENCE_CONCURRENCY, slice.length) }, worker));
+        }
     }
     return out.filter((h) => h !== null);
 }
@@ -803,26 +815,14 @@ export async function unbag(outer, regionKey, resolve, origin, height) {
 export async function referenceCount(outer, regionKey) {
     return (await bagEntries(outer, regionKey)).filter(isReference).length;
 }
-/**
- * One reference entry of a bag -> a Hidden, or null. The referenced event
- * must verify, must be the one the reference names, and must open with this
- * bag's region key. It may be by another author: placing someone else's
- * object is a placement, attributed to the bag's author.
- */
-async function fromReference(ref, outer, regionKey, keyHex, resolve, facts, origin) {
-    const coordHex = ref[3];
-    if (!coordHex && !origin)
+/** What a reference names, whatever its point: the same for every entry that names one object. */
+function referenceName(ref) {
+    return `${ref[0]}:${ref[1]}`;
+}
+/** What a referenced event holds, opened with this region key when it is sealed, or null. The event must verify. */
+async function openObject(target, regionKey) {
+    if (!isAuthentic(target))
         return null;
-    const target = await resolve(ref);
-    if (!target || !isAuthentic(target))
-        return null;
-    if (ref[0] === 'e' && target.id !== ref[1])
-        return null;
-    if (ref[0] === 'a') {
-        const [kind, pubkey, ...rest] = ref[1].split(':');
-        if (String(target.kind) !== kind || target.pubkey !== pubkey || tag(target, 'd') !== rest.join(':'))
-            return null;
-    }
     const enc = target.tags.find((t) => t[0] === 'encrypted');
     let plain;
     if (enc) {
@@ -835,9 +835,47 @@ async function fromReference(ref, outer, regionKey, keyHex, resolve, facts, orig
     }
     if (plain === null)
         return null;
+    if (target.kind === OBJECT_KIND) {
+        let raw;
+        try {
+            raw = JSON.parse(plain);
+        }
+        catch {
+            return null;
+        }
+        const shard = fromPayload(raw, target.id);
+        return shard ? { target, sealed: !!enc, shard } : null;
+    }
+    if (target.kind === MESSAGE_KIND && plain)
+        return { target, sealed: !!enc, text: plain.slice(0, MAX_MESSAGE_LENGTH) };
+    return null;
+}
+/**
+ * One reference entry of a bag and the event it was fetched as -> a Hidden,
+ * or null. The event must verify, must be the one the reference names, and
+ * must open with this bag's region key. It may be by another author: placing
+ * someone else's object is a placement, attributed to the bag's author. Its
+ * object is opened once a read (`reads`), and entries that name it share it.
+ */
+async function fromReference(ref, target, outer, regionKey, keyHex, facts, reads, origin) {
+    const coordHex = ref[3];
+    if (!coordHex && !origin)
+        return null;
+    if (ref[0] === 'e' && target.id !== ref[1])
+        return null;
+    if (ref[0] === 'a') {
+        const [kind, pubkey, ...rest] = ref[1].split(':');
+        if (String(target.kind) !== kind || target.pubkey !== pubkey || tag(target, 'd') !== rest.join(':'))
+            return null;
+    }
     const { x, y, z, plane } = coordHex ? coordToXyz(hexToCoord(coordHex)) : { ...origin.at, plane: origin.plane };
-    const base = {
-        eventId: enc ? target.id : `${tag(outer, 'd') ?? ''}/${entryKey(ref)}`,
+    // A public object is the same in every bag; a sealed one opens with one region's key.
+    const sealed = target.tags.some((t) => t[0] === 'encrypted');
+    const object = await reads.open(sealed ? `${referenceName(ref)}|${keyHex}` : referenceName(ref), () => openObject(target, regionKey));
+    if (!object)
+        return null;
+    return {
+        eventId: object.sealed ? target.id : `${tag(outer, 'd') ?? ''}/${entryKey(ref)}`,
         inner: target,
         keyHex,
         ref,
@@ -848,26 +886,8 @@ async function fromReference(ref, outer, regionKey, keyHex, resolve, facts, orig
         plane,
         ...facts,
         createdAt: target.created_at,
+        ...(object.shard ? { type: 'shard', shard: object.shard } : { type: 'message', text: object.text }),
     };
-    if (target.kind === OBJECT_KIND) {
-        let raw;
-        try {
-            raw = JSON.parse(plain);
-        }
-        catch {
-            return null;
-        }
-        const shard = fromPayload(raw, target.id);
-        if (!shard)
-            return null;
-        return { ...base, type: 'shard', shard };
-    }
-    if (target.kind === MESSAGE_KIND) {
-        if (!plain)
-            return null;
-        return { ...base, type: 'message', text: plain.slice(0, MAX_MESSAGE_LENGTH) };
-    }
-    return null;
 }
 /**
  * The plane an entry's `C` names (spec §7.6 Planes): the low bit of its

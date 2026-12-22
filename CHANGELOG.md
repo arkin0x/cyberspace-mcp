@@ -4,6 +4,7 @@ Changes that matter to someone running cyberspace-mcp. Newest first.
 
 ## Unreleased
 
+- **Each referenced object is read once, with a limit on the total.** One `look` or `find` fetches and opens an object placed by reference once and shares it between the entries that name it, and takes in at most 8 MB of such objects from other authors' bags. What is left out is counted and said. The agent's own bags are always read whole. The objects kept for `render` are bounded by size as well as number.
 - **`look` sees the shards and flares around the agent.** After "xor seems kinda blind and doesnt seem capable of interacting or obeying where shards are" (arkinox, 2026-12-14):
   - **Every placed shard nearby, by anyone.** `look` now opens the bags around where the agent stands, as `find` does (h0 to h12, every author's, within 12 s), and lists every shard in them, nearest first: its name and author, its box in gibsons from the agent, its distance and direction in the spec's words (east is +Z, toward the black sun), the sides of the box that face the agent, and whether it is SOLID to a walker by its `constrain` (DECK-0003 1.12). Its origin (centre or corner, 1.21), its pose on the Earth (1.7) and its region cut are applied as ONOSENDAI draws it. 20 are listed unless `max_shards` asks for up to 100; the rest are counted.
   - **Beacon flares.** The flares burning near the agent (kind 13334, read as ONOSENDAI reads them), with who lit them, where, their block and the minutes left, and how many burn farther away.

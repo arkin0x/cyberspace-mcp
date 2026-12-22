@@ -45,6 +45,7 @@ import {
   HIDDEN_KIND, OBJECT_KIND, bagGrowthRefusal, PROTECTED_TAG, SHARD_KIND, bagSettingsOf, bagTemplate, ciphertextOf, editedTemplate, entryKey, hintPlaneFor, isReference, itemLineage, messagePreview, namesNoPlane, planeOfEntry, resealedObject, rumorOf, sealedCopy, sealedAsRumor, unbag,
   type BagEntry, type BagSettings, type Hidden, type HiddenType, type Reference, type Rumor,
 } from './hidden/bags.js'
+import { ObjectReads } from './hidden/objectReads.js'
 import { decryptForRegion } from './hidden/crypto.js'
 import { hintFits } from './hidden/hint.js'
 import { attributed, hexToBytes, nowSeconds, type EventTemplate, type NostrEvent } from './nostr/event.js'
@@ -467,7 +468,7 @@ export class Placements {
       bag.opened = true
       if (!own && held) this.host.keys.noteOwnBag(held, ev.created_at, { bagId: ev.id })
       const origin = { at: { x: BigInt(base.x), y: BigInt(base.y), z: BigInt(base.z) }, plane: 0 as Plane }
-      const opened = (await unbag(ev, hexToBytes(keyHex), (ref) => this.host.resolveReference(ref), origin, height)).map((h) => this.host.quiet?.(h) ?? h)
+      const opened = (await unbag(ev, hexToBytes(keyHex), (ref) => this.host.resolveReference(ref), origin, height, new ObjectReads(this.host.pubkey))).map((h) => this.host.quiet?.(h) ?? h)
       for (const e of raw) bag.rows.push(this.rowOf(e, opened, bag))
       bag.entries = bag.rows.map(Placements.publicRow)
       bags.push(bag)
@@ -686,7 +687,7 @@ export class Placements {
   /** File a bag version as find files one, so find, comment and render see it as it is now. */
   private async noteOpened(event: NostrEvent, key: Pick<HeldKey, 'lookupId' | 'keyHex' | 'height' | 'base'>, settings: BagSettings): Promise<void> {
     const base = { x: BigInt(key.base.x), y: BigInt(key.base.y), z: BigInt(key.base.z) }
-    const opened = await unbag(event, hexToBytes(key.keyHex), (r) => this.host.resolveReference(r), { at: base, plane: 0 }, key.height)
+    const opened = await unbag(event, hexToBytes(key.keyHex), (r) => this.host.resolveReference(r), { at: base, plane: 0 }, key.height, new ObjectReads(this.host.pubkey))
     const refs = (await openEntries(event, hexToBytes(key.keyHex)) ?? []).filter(isReference).length
     const bag: OpenedBag = {
       lookupId: key.lookupId, bagId: event.id, author: this.host.pubkey, createdAt: event.created_at, height: key.height, base: key.base,
