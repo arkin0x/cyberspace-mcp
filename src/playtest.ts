@@ -53,6 +53,9 @@ const ON_SITE_HEIGHT = 12
 const MAX_ROOM_HEIGHT = 16
 /** How much of a message is said, in characters. */
 const MESSAGE_CHARS = 1000
+/** What no playtest judges, said in every report. */
+const NOT_JUDGED = ['whether walls block the way', 'whether a ship fits', 'whether the clues are fair']
+export type PlaytestVerdict = 'finished' | 'not finished' | 'cannot tell' | 'nothing to check'
 /** The most lines one list says; the rest are counted. */
 const LISTED = 40
 
@@ -86,8 +89,8 @@ interface Found {
 interface Opener { secretHex: string; words: string }
 
 export interface StrangerDeps {
-  /** A reader for one action; the stranger closes it. */
-  reader: () => QuietReader
+  /** A reader for one action, ended by the action's own cancel; the stranger closes it. */
+  reader: (cancel?: AbortSignal) => QuietReader
   /** Withhold a stranger's words where the operator asked for that (listenTo.ts). */
   quiet: (h: Hidden) => Hidden
   quietContents: (contents: ChestEntry[]) => ChestEntry[]
@@ -112,9 +115,32 @@ export class Stranger {
   /** Things the app may show that this server cannot read, and where. */
   private readonly unread = new Set<string>()
 
-  constructor(private readonly start: Place, private readonly deps: StrangerDeps, private readonly build: { label: string; pieces: readonly BuildPiece[] } | null) {
+  constructor(private readonly start: Place, private readonly deps: StrangerDeps, private readonly build: { label: string; author: string; pieces: readonly BuildPiece[] } | null) {
     this.place = start
   }
+
+  /**
+   * An action that reads: when it is cancelled or fails, the stranger is put
+   * back as it was before it, so the same action can be asked for again. The
+   * things it knows name each other, so they are copied together.
+   */
+  private async step<T>(cancel: AbortSignal | undefined, how: () => Promise<T>): Promise<T> {
+    const was = structuredClone({ place: this.place, found: this.found, openers: this.openers, rooms: this.rooms, stood: this.stood, route: this.route, doubts: this.doubts, unread: this.unread })
+    this.cancel = cancel
+    try {
+      return await how()
+    } catch (err) {
+      this.place = was.place
+      this.stood.splice(0, this.stood.length, ...was.stood)
+      this.route.splice(0, this.route.length, ...was.route)
+      for (const k of ['found', 'openers', 'rooms'] as const) { const now = this[k] as Map<string, unknown>; now.clear(); for (const [id, x] of was[k]) now.set(id, x) }
+      for (const k of ['doubts', 'unread'] as const) { this[k].clear(); for (const x of was[k]) this[k].add(x) }
+      throw err
+    } finally {
+      this.cancel = undefined
+    }
+  }
+  private cancel: AbortSignal | undefined
 
   /** Where it stands: what an offset is measured from. */
   get standing(): Place {
@@ -139,12 +165,13 @@ export class Stranger {
   }
 
   private async read(keys: ReadonlyMap<string, BagKey | RoomBag>): Promise<QuietOutcome> {
-    const reader = this.deps.reader()
+    const reader = this.deps.reader(this.cancel)
     try {
       await reader.read(keys, this.place.plane, (bag) => this.see(bag))
+      if (this.cancel?.aborted) throw new Refusal('Cancelled before it was read in full, so it did not happen: the stranger is as it was before.')
       const outcome = reader.outcome()
-      for (const f of outcome.failed) this.doubts.add(`${f.url} did not answer in full at step ${this.route.length}: ${quoted(f.reason, 120)}`)
-      if (outcome.cuts || outcome.unasked) this.doubts.add(`not every bag was read at step ${this.route.length}: there were too many, or the time ran out`)
+      for (const f of outcome.failed) this.doubts.add(`${f.url} did not answer in full at step ${this.route.length}: ${f.reason}`)
+      if (outcome.cuts || outcome.unasked || outcome.unopened) this.doubts.add(`not every bag was read at step ${this.route.length}: there were too many, or the time ran out`)
       return outcome
     } finally {
       reader.close()
@@ -233,23 +260,25 @@ export class Stranger {
 
   // ---- the actions ---------------------------------------------------------------
 
-  async begin(): Promise<ToolResult> {
+  async begin(cancel?: AbortSignal): Promise<ToolResult> {
     this.route.push(`began at (0, 0, 0)`)
-    return this.around(await this.scan(), `A stranger with empty pockets stands at the start${this.build ? `. At the end it is checked against your build ${JSON.stringify(this.build.label)}, ${plural(this.build.pieces.length, 'piece')}` : ''}.`)
+    return this.around(await this.step(cancel, () => this.scan()), `A stranger with empty pockets stands at the start${this.build ? `. At the end it is checked against your build ${JSON.stringify(this.build.label)}, ${plural(this.build.pieces.length, 'piece')}` : ''}.`)
   }
 
-  async look(): Promise<ToolResult> {
-    return this.around(await this.scan(), 'Looked again.')
+  async look(cancel?: AbortSignal): Promise<ToolResult> {
+    return this.around(await this.step(cancel, () => this.scan()), 'Looked again.')
   }
 
-  async go(to: Place): Promise<ToolResult> {
+  async go(to: Place, cancel?: AbortSignal): Promise<ToolResult> {
     if (to.plane !== this.place.plane) throw new Refusal('That is in the other plane, and flying never changes plane. End this playtest and start one there.')
     const d = distanceBetween(this.place, to)
     const straight = Math.hypot(Number(d.dx), Number(d.dy), Number(d.dz))
     const times = PLAYTEST_SPEEDS.map((v) => ({ speed: v, seconds: Math.round((straight / v) * 10) / 10 }))
-    this.place = to
-    this.route.push(`went ${Math.round(straight)} gibsons to ${this.from(to.position)}`)
-    const near = await this.scan()
+    const near = await this.step(cancel, () => {
+      this.place = to
+      this.route.push(`went ${Math.round(straight)} gibsons to ${this.from(to.position)}`)
+      return this.scan()
+    })
     const said = `Went ${Math.round(straight)} gibsons (${formatDistance(BigInt(Math.round(straight)))}) in a straight line, to ${this.from(to.position)} from the start: ${times.map((t) => `${t.seconds} s at ${t.speed}`).join(', ')} gibsons a second. Walls on the way were not checked, and small bags passed on the way were not read.`
     const r = this.around(near, said)
     return { ...r, data: { ...r.data, gibsons: straight, times } }
@@ -315,7 +344,7 @@ export class Stranger {
     }
   }
 
-  async open(id: string | undefined): Promise<ToolResult> {
+  async open(id: string | undefined, cancel?: AbortSignal): Promise<ToolResult> {
     const f = this.byId(id)
     if (!isChest(f)) throw new Refusal(`That is a ${TYPE_WORDS[f.type]}: only chests and doors open.`)
     if (f.opened !== undefined) throw new Refusal(`${this.words(f)} is open already.`)
@@ -323,7 +352,7 @@ export class Stranger {
     if (!this.onSite(f)) throw this.tooFar(f)
     const opener = this.openers.get(f.chest!.lockPubkey)
     if (!opener) throw new Refusal(`${this.words(f)} stays shut: ${this.state(f)}. Nothing the stranger took, and nowhere it stood, opens it.`)
-    return f.type === 'door' ? this.openDoor(f, opener) : this.openChest(f, opener)
+    return f.type === 'door' ? this.step(cancel, () => this.openDoor(f, opener)) : this.openChest(f, opener)
   }
 
   private openChest(f: Found, opener: Opener): ToolResult {
@@ -419,6 +448,7 @@ export class Stranger {
     const lines: string[] = []
     const never: Array<{ id: string; type: string; label: string; offset: string; why: string }> = []
     let judged = 0
+    let headAt = 0
     if (this.build) {
       // A piece in its cube's own bag, told from one in a room's by the bag's lookup id. Each cube's key is derived once.
       const cubes = new Map<string, string>()
@@ -438,30 +468,53 @@ export class Stranger {
       }
       // The few that matter first: walls and floors last.
       never.sort((a, b) => Number(a.type === 'shard') - Number(b.type === 'shard'))
-      lines.push(never.length
-        ? `NOT FINISHED: of the ${judged} pieces of ${JSON.stringify(this.build.label)}, the stranger never reached ${never.length}:`
-        : judged ? `FINISHED: the stranger reached all ${judged} pieces of ${JSON.stringify(this.build.label)}.` : `Nothing to check: ${JSON.stringify(this.build.label)} has no pieces.`)
+      headAt = lines.push('') - 1
       lines.push(...never.slice(0, LISTED).map((n) => `- ${n.type} ${n.label} [${n.id}] at ${n.offset}: ${n.why}`))
       if (never.length > LISTED) lines.push(`- and ${never.length - LISTED} more`)
     }
     // What it saw and could not finish, beyond the build's own list: a chest inside a chest, an item it left, someone else's door.
     const listedIds = new Set(never.map((n) => n.id))
-    const left = all.filter((f) => (f.type === 'key' || isChest(f)) && Stranger.reached(f) === null && f.taken === undefined && !this.roomOpen(f) && !listedIds.has(handle(f.id)))
+    // A chest it took and never opened is left too: what is in it was never reached.
+    const left = all.filter((f) => (f.type === 'key' || isChest(f)) && Stranger.reached(f) === null && !this.roomOpen(f) && !listedIds.has(handle(f.id)))
+    const verdict = this.verdict(judged, never.length, left)
+    if (this.build) lines[headAt] = this.headline(verdict, judged, never.length)
     if (left.length) lines.push(`${this.build ? 'Also left behind' : 'Left behind'}:`, ...left.slice(0, LISTED).map((f) => `- ${this.words(f)}: ${this.state(f)}`))
 
     const early = this.outOfOrder(order)
     if (order.length) lines.push(early.length ? 'REACHED TOO SOON, against the order you gave:' : 'Nothing was reached before its turn, in the order you gave.', ...early.map((e) => `- ${e}`))
     lines.push('ROUTE (offsets in gibsons from the start; +x right, +y up, +z toward the black sun):', ...this.route.map((r, i) => `${i + 1}. ${r}`))
-    if (this.unread.size) lines.push('NOT JUDGED, this server does not read it:', ...[...this.unread].slice(0, LISTED).map((u) => `- ${u}`))
+    if (this.unread.size) lines.push('NOT READ, so not judged: this server does not read it:', ...[...this.unread].slice(0, LISTED).map((u) => `- ${u}`))
     if (this.doubts.size) lines.push('IN DOUBT, so something here may be reachable after all:', ...[...this.doubts].map((d) => `- ${d}`))
+    lines.push(`NEVER JUDGED by a playtest: ${NOT_JUDGED.join('; ')}. Walk it in ONOSENDAI, or have someone walk it, before you call it done.`)
     lines.push('The playtest is over. Nothing was signed, published or kept.')
     return {
       text: lines.join('\n'),
       data: {
-        ...(this.build ? { build: this.build.label, pieces: judged, finished: judged > 0 && never.length === 0 } : {}),
+        ...(this.build ? { build: this.build.label, pieces: judged, verdict, finished: verdict === 'finished' } : {}),
+        notJudged: NOT_JUDGED,
         neverReached: never, leftBehind: left.map((f) => ({ id: handle(f.id), type: TYPE_WORDS[f.type], name: f.name, state: this.state(f) })), tooSoon: early,
         opened: all.filter((f) => f.opened !== undefined).map((f) => ({ id: handle(f.id), type: TYPE_WORDS[f.type], name: f.name, step: f.opened })), route: this.route, unread: [...this.unread], doubts: [...this.doubts],
       },
+    }
+  }
+
+  /** Whether the build was finished. It is only when nothing at all was left: what the ledger does not list, such as a chest inside a chest, may be the prize. */
+  private verdict(judged: number, never: number, left: readonly Found[]): PlaytestVerdict {
+    if (!judged) return 'nothing to check'
+    const builders = (f: Found): boolean => f.signer === this.build?.author || f.homes.some((h) => h !== 'loose' && builders(h))
+    if (never || left.some(builders)) return 'not finished'
+    return left.length || this.unread.size || this.doubts.size ? 'cannot tell' : 'finished'
+  }
+
+  private headline(verdict: PlaytestVerdict, judged: number, never: number): string {
+    const label = JSON.stringify(this.build!.label)
+    switch (verdict) {
+      case 'nothing to check': return `Nothing to check: ${label} has no pieces.`
+      case 'finished': return `FINISHED, within the limits below: the stranger reached all ${judged} pieces of ${label} and left nothing behind.`
+      case 'cannot tell': return `CAN'T TELL: the stranger reached all ${judged} pieces of ${label}, but what is listed below was left, not read or in doubt, and may be part of it.`
+      case 'not finished': return never
+        ? `NOT FINISHED: of the ${judged} pieces of ${label}, the stranger never reached ${never}:`
+        : `NOT FINISHED: the stranger reached all ${judged} pieces of ${label} but left some of what is in them, listed below.`
     }
   }
 

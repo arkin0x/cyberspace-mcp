@@ -169,12 +169,20 @@ export interface FoundDoor {
   height: number
   secret: string
   openedAt: number
+  /** Opened by a look on its way, not by the agent itself (find, open_chest): it makes room for others first. */
+  passed?: true
 }
 
 interface FoundDoorsFile { version: 1; doors: FoundDoor[] }
 const FOUND_DOORS_FILE = 'keys/found-doors.json'
-/** The most opened doors kept; the longest known go first. */
-const FOUND_DOORS_KEPT = 1000
+/**
+ * The most opened doors kept, and the most of them that a look only passed
+ * (as items.json bounds seen items): past either, the longest known of those
+ * a look passed go. One the agent opened itself never makes room: with no
+ * room left a new door is not kept, and is opened again when it is met.
+ */
+export const FOUND_DOORS_KEPT = 1000
+export const FOUND_DOORS_PASSED = 200
 
 /** The doors of others this agent opened, kept as DoorStore keeps its own (mode 600, never shown). */
 export class FoundDoorStore {
@@ -187,10 +195,23 @@ export class FoundDoorStore {
 
   all(): readonly FoundDoor[] { return this.doors }
 
-  /** Keep a door just opened. The same door read again changes nothing. `defer`: written by flush, once a bag-opening pass ends. */
+  /** One of these doors, by its event id. */
+  byId(doorId: string): FoundDoor | null {
+    return this.doors.find((d) => d.doorId === doorId) ?? null
+  }
+
+  /** Keep a door just opened. The same door read again changes nothing, but one a look had passed is the agent's own find once it opens it itself. `defer`: written by flush, once a bag-opening pass ends. */
   add(door: FoundDoor, defer = false): void {
-    if (this.doors.some((d) => d.doorId === door.doorId)) return
-    this.doors = [...this.doors, door].slice(-FOUND_DOORS_KEPT)
+    const had = this.byId(door.doorId)
+    if (had && (!had.passed || door.passed)) return
+    const kept = this.doors.filter((d) => d !== had)
+    const passed = kept.filter((d) => d.passed)
+    if (kept.length >= FOUND_DOORS_KEPT || (door.passed && passed.length >= FOUND_DOORS_PASSED)) {
+      if (!passed.length) return
+      kept.splice(kept.indexOf(passed[0]), 1)
+    }
+    const { passed: only, ...rest } = door
+    this.doors = [...kept, only ? { ...rest, passed: only } : rest]
     this.dirty = true
     if (!defer) this.flush()
   }

@@ -13,6 +13,8 @@ import { doorMisplaced, newDoorSecret, roomBagOf, roomEntries } from '../src/hid
 import { lockOf } from '../src/hidden/locks.js'
 import { hexToBytes, type NostrEvent } from '../src/nostr/event.js'
 import type { Position } from '../src/space/coords.js'
+import { FOUND_DOORS_KEPT, FOUND_DOORS_PASSED, FoundDoorStore } from '../src/hidden/doors.js'
+import { ROOMS_PER_LOOK } from '../src/agent.js'
 import { Hider, crate, filesOf, plus, world, xyz, type World } from './hiddenWorld.js'
 
 const CANONICAL = 'wss://canonical.example'
@@ -88,7 +90,8 @@ describe('a playtest', () => {
     expect(status.text).toContain('stands at (-100, 0, 0) from the start')
     const end = await play('end')
     expect(end.data).toMatchObject({ finished: true, pieces: 4, neverReached: [], leftBehind: [] })
-    expect(end.text).toMatch(/^FINISHED: the stranger reached all 4 pieces/)
+    expect(end.text).toMatch(/^FINISHED, within the limits below: the stranger reached all 4 pieces/)
+    expect(end.text).toContain('NEVER JUDGED by a playtest: whether walls block the way; whether a ship fits; whether the clues are fair.')
     expect(end.text).toMatch(/opened locked door "Gate" \[[0-9a-f]{12}\] with the item "Iron Key"/)
     expect((await play('status')).text).toMatch(/No playtest is under way/)
   })
@@ -273,6 +276,127 @@ describe('doors, for the agent itself', () => {
     const opened = await w.call('open_chest', { chest: 'Cellar' })
     expect(opened.text).toContain('dust')
     expect((await w.call('take', { chest: 'Cellar' })).text).toMatch(/REFUSED: .*is a locked door/)
+  })
+})
+
+describe('what a playtest may call finished', () => {
+  /** A build of one message, with these beside it; walked to the end having only looked. */
+  async function walked(beside: (h: Hider) => unknown[], mine: Record<string, unknown>[] = []): Promise<Awaited<ReturnType<World['call']>>> {
+    w = await world([CANONICAL])
+    const h = new Hider(w.relays, PLANE)
+    for (const args of [{ contents: { message: 'hello' }, coordinate: AT, height: 9, build: 'small' }, ...mine]) {
+      const r = await w.call('hide', args)
+      expect(r.isError, r.text).toBe(false)
+    }
+    const things = beside(h)
+    if (things.length) await h.bag(SITE, 8, things as Parameters<Hider['bag']>[2])
+    const start = await play('start', { at: AT, build: 'small' })
+    expect(start.isError, start.text).toBe(false)
+    return play('end')
+  }
+
+  it('is finished only when nothing was left behind or unread', async () => {
+    const clean = await walked(() => [])
+    expect(clean.data).toMatchObject({ verdict: 'finished', finished: true })
+    await w.stop()
+    // Somebody else's locked chest there may be nothing to do with it, or may be the prize.
+    const locked = await walked((h) => [h.chest('strongbox', forgeKey('k').itemPubkey, [], SITE)])
+    expect(locked.text).toMatch(/^CAN'T TELL: /)
+    expect(locked.data).toMatchObject({ verdict: 'cannot tell', finished: false })
+    await w.stop()
+    const unread = await walked((h) => [h.other(33399, SITE)])
+    expect(unread.text).toMatch(/^CAN'T TELL: [^]*NOT READ, so not judged/)
+    expect(unread.data).toMatchObject({ verdict: 'cannot tell', finished: false })
+  })
+
+  it('is not finished while a prize inside the build\'s own chest was left', async () => {
+    w = await world([CANONICAL])
+    const must = async (name: string, args: Record<string, unknown>): Promise<void> => { const r = await w.call(name, args); expect(r.isError, r.text).toBe(false) }
+    await must('forge_item', { name: 'Tin Key', coordinate: AT, height: 9, build: 'nested' })
+    await must('seal_chest', { name: 'Outer', lock: 'Tin Key', contents: [{ key: { name: 'Prize' } }], coordinate: AT, height: 9, build: 'nested' })
+    const start = await play('start', { at: AT, build: 'nested' })
+    await play('take', { id: idOf(here(start.data), 'Tin Key') })
+    expect((await play('open', { id: idOf(here(start.data), 'Outer') })).isError).toBe(false)
+    const end = await play('end')
+    expect(never(end.data)).toEqual([])
+    expect(end.text).toMatch(/^NOT FINISHED: the stranger reached all 2 pieces [^]*Also left behind:\n- item "Prize"/)
+    expect(end.data).toMatchObject({ verdict: 'not finished', finished: false })
+  })
+})
+
+describe('cancelling a playtest', () => {
+  it('ends a slow step at once and puts the stranger back; a cancelled start starts nothing', async () => {
+    w = await world([CANONICAL], { relayMaxWaitMs: 20_000 })
+    const relay = w.relays[0]
+    const act = async (input: Parameters<World['agent']['playtest']>[0], cancel = true): Promise<{ ms: number; said: string }> => {
+      const stop = new AbortController()
+      relay.policy.mute = cancel
+      if (cancel) setTimeout(() => stop.abort(), 700)
+      const t0 = performance.now()
+      const said = await w.agent.playtest(input, stop.signal).then((r) => r.text, (e: Error) => e.message)
+      relay.policy.mute = false
+      return { ms: performance.now() - t0, said }
+    }
+    const start = await act({ action: 'start', at: AT as never })
+    expect(start.said).toContain('Cancelled')
+    expect(start.ms).toBeLessThan(5000)
+    expect((await act({ action: 'status' }, false)).said).toContain('No playtest is under way')
+    expect((await act({ action: 'start', at: AT as never }, false)).said).toContain('A stranger with empty pockets')
+    const go = await act({ action: 'go', to: { dx: 50, dy: 0, dz: 0 } })
+    expect(go.said).toContain('Cancelled')
+    expect(go.ms).toBeLessThan(5000)
+    expect((await act({ action: 'status' }, false)).said).toMatch(/stands at \(0, 0, 0\) from the start, after 1 step/)
+    const end = await act({ action: 'end' }, false)
+    expect(end.said).not.toContain('went 50')
+    expect(end.said).not.toContain('IN DOUBT')
+  })
+})
+
+describe('doors strangers seal to the agent', () => {
+  it('cost a look a few rooms at most, and the agent\'s own finds are opened first and never pushed out', async () => {
+    w = await world([CANONICAL])
+    const me = w.agent.here()
+    const friend = new Hider(w.relays, me.plane), crowd = new Hider(w.relays, me.plane)
+    const room = async (h: Hider, name: string, height: number, says: string): Promise<unknown> => {
+      const secret = newDoorSecret()
+      const r = roomBagOf({ signer: h.pubkey, at: me.position, plane: me.plane, height, secret }, regionKeyAt(me.position, height, 20).key)
+      await h.bag(me.position, height, [h.message(says, me.position)], { key: hexToBytes(r.keyHex), lookupId: r.lookupId })
+      return h.chest(name, w.agent.pubkey, roomEntries(secret), me.position, height)
+    }
+    await friend.bag(me.position, 12, [await room(friend, 'Friend', 6, 'welcome in')] as Parameters<Hider['bag']>[2])
+    expect((await w.call('find')).text).toContain('welcome in')
+    // Forty more, each another room of the same place, all sealed to the agent.
+    const doors: unknown[] = []
+    for (let i = 0; i < 40; i++) doors.push(await room(crowd, `Crowd ${i}`, 5, `noise ${i}`))
+    await crowd.bag(me.position, 12, doors as Parameters<Hider['bag']>[2])
+    const rooms = (text: string): number => (text.match(/room bag by|noise \d+/g) ?? []).length
+    const look = await w.call('look')
+    expect(look.text).toContain('welcome in')
+    expect(look.text).toMatch(/the rooms behind \d+ more door\(s\) by others that may open for you/)
+    const kept = JSON.parse(readFileSync(join(w.dir, 'keys', 'found-doors.json'), 'utf8')).doors as Array<{ passed?: true }>
+    expect(kept.filter((d) => !d.passed)).toHaveLength(1)
+    expect(kept.length).toBeLessThanOrEqual(ROOMS_PER_LOOK + 1)
+    expect(rooms(look.text)).toBeGreaterThan(0)
+  })
+
+  it('make room among themselves, never among those the agent opened', () => {
+    let file: unknown = null
+    const dir = { readJson: () => file, writeJson: (_: string, x: unknown) => { file = x } } as unknown as ConstructorParameters<typeof FoundDoorStore>[0]
+    const store = new FoundDoorStore(dir)
+    const door = (id: string, passed?: true): Parameters<FoundDoorStore['add']>[0] => ({ doorId: id, signer: 's', at: { x: '0', y: '0', z: '0' }, plane: 0, height: 3, secret: 'a'.repeat(64), openedAt: 1, ...(passed ? { passed } : {}) })
+    store.add(door('mine'), true)
+    for (let i = 0; i < FOUND_DOORS_PASSED + 50; i++) store.add(door(`p${i}`, true), true)
+    expect(store.all()).toHaveLength(FOUND_DOORS_PASSED + 1)
+    expect(store.byId('p0')).toBeNull()
+    // Opened by the agent itself, a passed one is its own from then on.
+    store.add(door('p60'), true)
+    expect(store.byId('p60')?.passed).toBeUndefined()
+    for (let i = 0; i < FOUND_DOORS_KEPT + 50; i++) store.add(door(`f${i}`), true)
+    expect(store.all()).toHaveLength(FOUND_DOORS_KEPT)
+    expect(store.byId('mine')).not.toBeNull()
+    expect(store.all().some((d) => d.passed)).toBe(false)
+    store.add(door('late', true), true)
+    expect(store.byId('late')).toBeNull()
   })
 })
 
