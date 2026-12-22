@@ -10,7 +10,7 @@ import { hexToBytes, tagValue, type NostrEvent } from '../nostr/event.js'
 import { mergeAnswers, wholeAnswer, type RelayAnswer } from '../nostr/relayOutcome.js'
 import { bagKey } from '../space/regionKeys.js'
 import { HIDDEN_KIND, bagEntries, unbag, type BagEntry, type Hidden, type Reference, type ResolveReference } from './bags.js'
-import type { ObjectReads } from './objectReads.js'
+import { InOrder, type ObjectReads } from './objectReads.js'
 
 /** How many bags one relay answer is asked for, and how many such pages a bag read follows. */
 export const BAG_PAGE = 500
@@ -98,32 +98,38 @@ export async function bagEvents(source: Pick<BagSource, 'ask' | 'canonical'>, id
 
 /**
  * Read the bags sealed to `keys`, BAG_IDS cubes at a time, each handed to
- * `onBag` as it opens. `plane` is what an entry that names no plane is read
+ * `onBag` as it opens, in the order of InOrder (objectReads.ts). `plane` is what an entry that names no plane is read
  * in (spec 7.6 Planes). `before`, asked ahead of every question with the
  * cubes it is about, and ahead of every bag with none, stops the read by
  * answering false; `unopened` counts the bags that came but were not opened.
  */
 export async function readBags(source: BagSource, keys: ReadonlyMap<string, BagKey>, plane: Plane, onBag: (bag: ReadBag) => void, before: (cubes: number) => boolean = () => true): Promise<{ complete: boolean; cuts: number; unopened: number }> {
-  const ids = [...keys.keys()]
+  // The smallest cubes first, as their bags are opened (InOrder).
+  const ids = [...keys.values()].sort((a, b) => a.height - b.height).map((k) => k.lookupId)
+  const { reads } = source
   let complete = true
   let cuts = 0
   let unopened = 0
+  const inOrder = new InOrder<{ author: string; height: number; event: NostrEvent; key: BagKey }, Pick<ReadBag, 'entries' | 'items'> | null>(reads, async ({ event, key }) => {
+    if (!before(0)) return null
+    const regionKey = hexToBytes(key.keyHex)
+    const origin = { at: { x: BigInt(key.base.x), y: BigInt(key.base.y), z: BigInt(key.base.z) }, plane }
+    const items = await unbag(event, regionKey, source.resolve, origin, key.height, reads)
+    return { items, entries: await bagEntries(event, regionKey) }
+  }, ({ event, key }, read, leftOut) => {
+    if (read) onBag({ key, event, ...read, leftOut })
+    else { complete = false; unopened++ }
+  })
   for (let i = 0; i < ids.length; i += BAG_IDS) {
     const some = ids.slice(i, i + BAG_IDS)
-    if (!before(some.length)) { complete = false; break }
+    if (!before(some.length)) { complete = false; await inOrder.add([]); break }
     const read = await bagEvents(source, some)
     if (!read.complete) complete = false
     if (read.cut) cuts++
-    for (const event of read.events) {
+    await inOrder.add(read.events.flatMap((event) => {
       const key = keys.get(tagValue(event, 'd') ?? '')
-      if (!key) continue
-      if (!before(0)) { complete = false; unopened++; continue }
-      const regionKey = hexToBytes(key.keyHex)
-      const origin = { at: { x: BigInt(key.base.x), y: BigInt(key.base.y), z: BigInt(key.base.z) }, plane }
-      const leftBefore = source.reads.leftOut.length
-      const items = await unbag(event, regionKey, source.resolve, origin, key.height, source.reads)
-      onBag({ key, event, entries: await bagEntries(event, regionKey), items, leftOut: source.reads.leftOut.slice(leftBefore) })
-    }
+      return key ? [{ author: event.pubkey, height: key.height, event, key }] : []
+    }), i + BAG_IDS < ids.length)
   }
   return { complete, cuts, unopened }
 }

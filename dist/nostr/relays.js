@@ -138,6 +138,24 @@ export const TRANSIENT = /^(rate-limited|auth-required)\b|\brate limit exceeded\
 export const DUPLICATE = /^duplicate:/i;
 /** What nostr-tools is told to wait for an EOSE: far longer than any deadline of ours. */
 const NOSTR_TOOLS_EOSE_MS = 10 * 60_000;
+/**
+ * The longest message holding an event that is read from a relay, in
+ * characters: above the canonical relay's own limit on one event, 262,200
+ * bytes. Other relays set other limits, or none; a longer one is not parsed.
+ */
+export const MAX_EVENT_MESSAGE = 300_000;
+/** Drop a message holding an event past MAX_EVENT_MESSAGE before the nostr library parses it. */
+function dropOversized(relay, log) {
+    const r = relay;
+    const handle = r._onmessage.bind(relay);
+    r._onmessage = (ev) => {
+        if (typeof ev.data === 'string' && ev.data.length > MAX_EVENT_MESSAGE && /^\s*\[\s*"EVENT"/.test(ev.data)) {
+            log(`${relay.url} sent an event of ${ev.data.length} characters, over the ${MAX_EVENT_MESSAGE} this server reads: ignored`);
+            return;
+        }
+        handle(ev);
+    };
+}
 /** An error thrown by beforePublish (the lock's LockLostError), told apart by name so this file needs no import of the lock. */
 const isLockRefusal = (err) => err instanceof Error && err.name === 'LockLostError';
 /** Keep nostr-tools from warning about a message it cannot process. It handles one in a single synchronous call, so nothing else's warning is lost. */
@@ -213,6 +231,7 @@ export class Relays {
                 enableReconnect: false,
             });
             relay.onnotice = (msg) => this.log(`NOTICE from ${norm}: ${msg}`);
+            dropOversized(relay, this.log);
             if (this.silent)
                 hush(relay);
             relay.publishTimeout = this.maxWaitMs;

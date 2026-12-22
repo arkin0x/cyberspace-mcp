@@ -42,7 +42,7 @@ export class QuietReader {
     constructor(options) {
         this.options = options;
         const once = generateSecretKey();
-        this.reads = new ObjectReads(options.own);
+        this.reads = options.reads ?? new ObjectReads();
         this.relays = new Relays({ urls: [...options.urls], signAuth: async (t) => finalizeEvent(t, once), websocketImplementation: options.websocketImplementation, maxWaitMs: options.maxWaitMs, log: () => { }, silent: true });
         this.timer = setTimeout(() => this.over.abort(`the ${Math.round(options.deadlineMs / 1000)} s this read may take ran out`), options.deadlineMs);
         if (options.signal?.aborted)
