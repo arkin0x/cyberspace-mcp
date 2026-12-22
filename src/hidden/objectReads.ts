@@ -35,8 +35,6 @@ export interface ObjectReadsOptions {
   /** The reader's own public key: what it wrote itself and placed in its own bags is not counted. */
   own?: string
   operator?: string | null
-  /** How many authors this read hands one bag at a time, when the caller knows: none takes more than its share. */
-  among?: number
   limit?: number
 }
 
@@ -53,8 +51,8 @@ export class ObjectReads {
   private readonly own?: string
   private readonly operator: string | null
   private readonly limit: number
-  private readonly among: number
-  private shares: number
+  private shares = 1
+  private asked = 0
   private seen = 0
   private seenBytes = 0
   /** The references left out because the read had taken in all it may. */
@@ -64,9 +62,6 @@ export class ObjectReads {
     this.own = options.own
     this.operator = options.operator ?? null
     this.limit = options.limit ?? READ_OBJECT_BYTES
-    this.among = options.among ?? 1
-    this.shares = 1
-    this.share(1)
   }
 
   /** The order an author's bags are read in: the agent's own, its operator's, anyone else's. */
@@ -76,7 +71,7 @@ export class ObjectReads {
 
   /** Divide the others' allowance between so many authors, or give all of it to whoever still has something to read (1). */
   share(authors: number): void {
-    this.shares = Math.max(1, Math.min(AUTHOR_SHARES, Math.max(this.among, authors)))
+    this.shares = Math.max(1, Math.min(AUTHOR_SHARES, authors))
   }
 
   /** How many bytes a bag by this author may still take in: 0 once something did not fit. */
@@ -103,10 +98,10 @@ export class ObjectReads {
     return this.events.get(name) ?? null
   }
 
-  /** How many objects to ask for next, for a bag by this author: few until their size is known, then what should fit. */
+  /** How many objects to ask for next, for a bag by this author: few until their size is known, then what should fit, at most twice as many as the last time. */
   step(author: string): number {
-    if (this.seen === 0) return FIRST_ASKED
-    return Math.max(1, Math.min(MOST_ASKED, Math.ceil(this.room(author) / (this.seenBytes / this.seen))))
+    this.asked = this.seen === 0 ? FIRST_ASKED : Math.max(1, Math.min(MOST_ASKED, this.asked * 2, Math.ceil(this.room(author) / (this.seenBytes / this.seen))))
+    return this.asked
   }
 
   /** Whether this object is the agent's own writing in its own bag, by its address. */
@@ -157,7 +152,7 @@ export interface Readable { author: string; height: number }
  * have bags here, each is held to a share of the limit; a bag that reached
  * its author's share with room left overall is opened again at the end, with
  * whatever nobody else used. `open` reads one bag, taking its references
- * through `reads`; `done` is handed the result, once a bag.
+ * through `reads`; `done` is handed the result, once for every bag.
  */
 export class InOrder<T extends Readable, R> {
   private readonly later: T[] = []
@@ -171,13 +166,14 @@ export class InOrder<T extends Readable, R> {
     for (const bag of [...bags].sort((a, b) => this.reads.rank(a.author) - this.reads.rank(b.author) || a.height - b.height)) await this.one(bag)
     if (more) return
     this.reads.share(1)
-    for (const bag of this.later.splice(0)) await this.one(bag)
+    for (const bag of this.later.splice(0)) await this.one(bag, true)
   }
 
-  private async one(bag: T): Promise<void> {
+  /** `last`: not opened again, so what it came to now is what it is. */
+  private async one(bag: T, last = false): Promise<void> {
     const before = this.reads.leftOut.length
     const result = await this.open(bag)
-    if (this.reads.leftOut.length > before && this.reads.waits(bag.author)) {
+    if (!last && this.reads.leftOut.length > before && this.reads.waits(bag.author)) {
       this.reads.leftOut.length = before
       this.later.push(bag)
       return

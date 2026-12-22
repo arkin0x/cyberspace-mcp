@@ -74,6 +74,8 @@ export interface EntrySummary {
   /** A message that holds a Cashu token. */
   coin?: boolean
   byReference?: boolean
+  /** For an entry placed by reference, what the reference names: `a:<address>` or `e:<event id>`. */
+  object?: string
   /** What comments and reactions name an inline item by: its first version's id, which a move carries in `d` (ONOSENDAI #369). Absent when it is the item's own id, and for a reference. */
   lineage?: string
   /** A shard's bounds in gibsons at its unit, and its vertex and face counts. */
@@ -246,22 +248,22 @@ export interface OpenedBag {
   room?: true
 }
 
-/** The entries placed by reference that `left` still names, by the object's author and where it stands: one entry for each reference. */
+/** The entries placed by reference that `left` still names, by what each places and where it stands: one entry for each reference. */
 function stillKnown(entries: readonly EntrySummary[], bag: Pick<OpenedBag, 'base' | 'entries'>, left: readonly Reference[]): EntrySummary[] {
   const wanted = new Map<string, number>()
   for (const ref of left) {
-    const author = ref[0] === 'a' ? ref[1].split(':')[1] : '*'
     let at = `${bag.base.x},${bag.base.y},${bag.base.z},*`
     if (ref[3]) try { const p = coordToXyz(hexToCoord(ref[3])); at = `${p.x},${p.y},${p.z},${p.plane}` } catch { continue }
-    wanted.set(`${author}@${at}`, (wanted.get(`${author}@${at}`) ?? 0) + 1)
+    const k = `${ref[0]}:${ref[1]}@${at}`
+    wanted.set(k, (wanted.get(k) ?? 0) + 1)
   }
   const now = new Set(bag.entries.map((e) => e.eventId))
   return entries.filter((e) => {
-    if (!e.byReference || now.has(e.eventId)) return false
-    const at = `${e.at.x},${e.at.y},${e.at.z},${e.anyPlane ? '*' : e.plane}`
-    const k = [`${e.author}@${at}`, `*@${at}`].find((x) => (wanted.get(x) ?? 0) > 0)
-    if (k) wanted.set(k, wanted.get(k)! - 1)
-    return k !== undefined
+    if (!e.object || now.has(e.eventId)) return false
+    const k = `${e.object}@${e.at.x},${e.at.y},${e.at.z},${e.anyPlane ? '*' : e.plane}`
+    const n = wanted.get(k) ?? 0
+    if (n > 0) wanted.set(k, n - 1)
+    return n > 0
   })
 }
 
