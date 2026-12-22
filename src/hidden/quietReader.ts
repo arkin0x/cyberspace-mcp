@@ -25,6 +25,7 @@ import { mergeAnswers, type RelayAnswer } from '../nostr/relayOutcome.js'
 import { Relays } from '../nostr/relays.js'
 import { quoted } from '../nearby.js'
 import { readBags, type BagKey, type ReadBag } from './bagReader.js'
+import { ObjectReads } from './objectReads.js'
 import { ReferenceBatcher } from './referenceBatch.js'
 
 export interface QuietReaderOptions {
@@ -35,11 +36,13 @@ export interface QuietReaderOptions {
   /** How long the whole read may take: at that moment every question still open ends unanswered. */
   deadlineMs: number
   signal?: AbortSignal
+  /** The reader's own public key, whose bags are read whole (objectReads.ts). It is never sent. */
+  own?: string
 }
 
 /** How a quiet read went: all an answer needs to say what it could not see. */
 export interface QuietOutcome {
-  /** Every relay answered every question in full, nothing was cut, and every cube was asked about. */
+  /** Every relay answered every question in full, nothing was cut or left out, and every cube was asked about. */
   whole: boolean
   /** The relays that answered everything they were asked. */
   answered: string[]
@@ -49,6 +52,8 @@ export interface QuietOutcome {
   unasked: number
   /** Bags that came but were not opened: the time ran out. */
   unopened: number
+  /** Referenced objects left out: the read had taken in all it may. */
+  leftOut: number
   /** Reads that stopped at the most one question set holds. */
   cuts: number
   /** Questions sent, over all relays. */
@@ -59,6 +64,7 @@ export interface QuietOutcome {
 export class QuietReader {
   private readonly relays: Relays
   private readonly references: ReferenceBatcher
+  private readonly reads: ObjectReads
   private readonly failed = new Map<string, string>()
   private readonly began = performance.now()
   private requests = 0
@@ -72,6 +78,7 @@ export class QuietReader {
 
   constructor(private readonly options: QuietReaderOptions) {
     const once = generateSecretKey()
+    this.reads = new ObjectReads(options.own)
     this.relays = new Relays({ urls: [...options.urls], signAuth: async (t) => finalizeEvent(t, once), websocketImplementation: options.websocketImplementation, maxWaitMs: options.maxWaitMs, log: () => {}, silent: true })
     this.timer = setTimeout(() => this.over.abort(`the ${Math.round(options.deadlineMs / 1000)} s this read may take ran out`), options.deadlineMs)
     if (options.signal?.aborted) this.cancel()
@@ -114,7 +121,7 @@ export class QuietReader {
   /** Every bag sealed to these cubes, each as it opens. */
   async read(keys: ReadonlyMap<string, BagKey>, plane: Plane, onBag: (bag: ReadBag) => void): Promise<void> {
     let left = keys.size
-    const { cuts, unopened } = await readBags({ ask: (f) => this.ask(f), canonical: this.relays.canonical, resolve: (ref) => this.references.resolve(ref) }, keys, plane, onBag, (cubes) => {
+    const { cuts, unopened } = await readBags({ ask: (f) => this.ask(f), canonical: this.relays.canonical, resolve: (ref) => this.references.resolve(ref), reads: this.reads }, keys, plane, onBag, (cubes) => {
       if (this.stopped || this.live.length === 0) return false
       left -= cubes
       return true
@@ -126,7 +133,8 @@ export class QuietReader {
 
   outcome(): QuietOutcome {
     const failed = [...this.failed].map(([url, reason]) => ({ url, reason: quoted(reason, 120) }))
-    return { whole: failed.length === 0 && this.cuts === 0 && this.unasked === 0 && this.unopened === 0, answered: this.live, failed, unasked: this.unasked, unopened: this.unopened, cuts: this.cuts, requests: this.requests, seconds: (performance.now() - this.began) / 1000 }
+    const leftOut = this.reads.leftOut.length
+    return { whole: failed.length === 0 && leftOut === 0 && this.cuts === 0 && this.unasked === 0 && this.unopened === 0, answered: this.live, failed, unasked: this.unasked, unopened: this.unopened, leftOut, cuts: this.cuts, requests: this.requests, seconds: (performance.now() - this.began) / 1000 }
   }
 
   /** Close its connections; its key goes with it. */

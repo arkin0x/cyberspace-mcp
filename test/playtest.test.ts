@@ -211,7 +211,7 @@ describe('a playtest', () => {
     await build()
     w.relays[0].policy.silent = true
     const start = await play('start', { at: AT, build: 'the test run' })
-    expect(start.text).toContain('Not every relay answered in full')
+    expect(start.text).toContain('The read was not complete')
     expect((await play('end')).text).toContain('IN DOUBT, so something here may be reachable after all:')
   })
 })

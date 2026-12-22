@@ -9,7 +9,7 @@ import { forgeKey } from '../src/hidden/chests.js'
 import { regionKeyAt } from '../src/hidden/crypto.js'
 import { newDoorSecret, roomEntries } from '../src/hidden/doors.js'
 import { QuietReader } from '../src/hidden/quietReader.js'
-import type { NostrEvent } from '../src/nostr/event.js'
+import { nowSeconds, signEvent, type NostrEvent } from '../src/nostr/event.js'
 import type { AgentConfig } from '../src/agent.js'
 import { positionHex, type Position } from '../src/space/coords.js'
 import { surveyKeys } from '../src/space/surveyKeys.js'
@@ -139,7 +139,7 @@ describe('survey', () => {
     await a.bag(SITE, 12, [a.shard(crate('wall'), SITE)])
     const found = await w.call('survey', { at })
     expect(found.data.verdict).toBe('someone else')
-    expect(found.text).toContain('Not every relay answered in full, so there may be more.')
+    expect(found.text).toContain('The read was not complete (see NOT CHECKED), so there may be more.')
     // With none left, the cubes nobody was asked about are counted.
     w.relays[0].policy.silent = true
     const none = await w.call('survey', { at })
@@ -183,6 +183,22 @@ describe('survey', () => {
     expect(r.data.moreThings).toBe(4)
     expect(bagsOf(r.data)[0].fills!.to[0]).toBe(60.5)
   })
+
+  it('opens each referenced object once, up to the limit of one read, and says what it left out', async () => {
+    const { plane, a, at } = await site({ relayMaxWaitMs: 8000 })
+    const points = Array.from({ length: 20_000 }, (_, i) => [i % 7, 0, 0])
+    const big = Array.from({ length: 80 }, (_, i) => signEvent({ kind: 33331, created_at: nowSeconds() - 60, tags: [['d', `big ${i}`]], content: JSON.stringify({ v: 2, name: `big ${i}`, unit: 0, mode: 'solid', vertices: points, colors: points.map(() => 1), faces: [] }) }, a.sk))
+    w.relays[0].seed(...big)
+    await a.bag(SITE, 12, big.map((ev) => ['a', `33331:${a.pubkey}:${ev.tags[0][1]}`, '', positionHex(SITE, plane)]))
+    const r = await w.call('survey', { at })
+    expect(r.data).toMatchObject({ verdict: 'someone else', sure: false })
+    const [bag] = bagsOf(r.data)
+    const left = bag.unread['reference left out as too much to open in one read']
+    expect(left).toBeGreaterThan(0)
+    expect(bag.holds.shard).toBeGreaterThan(0)
+    expect(bag.holds.shard! + left).toBe(80)
+    expect(r.text).toContain(`${left} object(s) placed by reference in other authors' bags were left out`)
+  }, 60_000)
 
   it('withholds a stranger\'s words when only the operator is listened to, and keeps boxes and counts', async () => {
     const { a, at } = await site({ listenTo: 'operator' })

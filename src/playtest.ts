@@ -32,6 +32,7 @@ import { openWithSecret, readContents, type ChestEntry } from './hidden/chests.j
 import { regionKeyAt } from './hidden/crypto.js'
 import { doorHeightOf, doorMisplaced, doorSecretWithKey, inRoom, regionBase, roomBagOf, type RoomBag } from './hidden/doors.js'
 import { lockOf } from './hidden/locks.js'
+import { leftOutWords } from './hidden/objectReads.js'
 import type { QuietOutcome, QuietReader } from './hidden/quietReader.js'
 import { handle } from './items.js'
 import { flat, quoted } from './nearby.js'
@@ -172,6 +173,7 @@ export class Stranger {
       const outcome = reader.outcome()
       for (const f of outcome.failed) this.doubts.add(`${f.url} did not answer in full at step ${this.route.length}: ${f.reason}`)
       if (outcome.cuts || outcome.unasked || outcome.unopened) this.doubts.add(`not every bag was read at step ${this.route.length}: there were too many, or the time ran out`)
+      if (outcome.leftOut) this.doubts.add(`at step ${this.route.length}, ${leftOutWords(outcome.leftOut)}`)
       return outcome
     } finally {
       reader.close()
@@ -188,7 +190,9 @@ export class Stranger {
       const h = this.deps.quiet(raw)
       this.file({ body: h, id: h.eventId, signer: h.inner.pubkey, vouched: true, tags: h.inner.tags, lineage: h.ref ? (h.ref[0] === 'a' ? h.ref[1] : null) : itemLineage(h.inner), at: h.at, plane: h.plane, height: h.height, home: 'loose' })
     }
-    for (const e of unreadEntries(bag)) if ([null, this.start.plane].includes(planeOfEntry(e))) this.unread.add(`${unreadWords(e)}, in a bag of its h${bag.key.height} cube`)
+    // What the read left out is a doubt (read, above), not something this server cannot read.
+    const leftOut = new Set(bag.leftOut.map(entryKey))
+    for (const e of unreadEntries(bag)) if (!leftOut.has(entryKey(e)) && [null, this.start.plane].includes(planeOfEntry(e))) this.unread.add(`${unreadWords(e)}, in a bag of its h${bag.key.height} cube`)
   }
 
   private file(x: { body: Pick<Hidden, 'type' | 'shard' | 'text' | 'key' | 'chest' | 'audio'>; id: string; signer: string; vouched: boolean; tags: readonly string[][]; lineage: string | null; at: Position; plane: Plane; height: number; home: 'loose' | Found }): void {
@@ -302,7 +306,7 @@ export class Stranger {
       ...(shards.length ? [`It sees ${plural(shards.length, 'shard')}, nearest first: ${shards.slice(0, 12).map((f) => f.name).join(', ')}${shards.length > 12 ? ', ...' : ''}.`] : []),
       ...(also.length ? ['Not in the list here, but in the same h12 cube, so within reach:', ...listed(also)] : []),
       ...(this.unread.size ? [`This server cannot read, so the stranger could not use: ${[...this.unread].slice(0, 5).join('; ')}.`] : []),
-      ...(outcome.whole ? [] : ['Not every relay answered in full, so something may be missing: look again.']),
+      ...(outcome.whole ? [] : ['The read was not complete, so something may be missing: look again.']),
     ].join('\n')
     return { text, data: { offset: this.from(this.place.position), here: things.slice(0, LISTED).map((f) => this.row(f)), shards: shards.length, withinReach: also.slice(0, LISTED).map((f) => this.row(f)), whole: outcome.whole } }
   }
@@ -403,7 +407,7 @@ export class Stranger {
     const inside = [...this.found.values()].filter((x) => !before.has(x.id))
     const shards = inside.filter((x) => x.type === 'shard')
     const text = [
-      `Opened ${this.words(f)} with ${opener.words}. ${inside.length ? 'Its room appears (untrusted):' : outcome.whole ? 'No relay holds a readable bag for its room: the player opens it and finds nothing.' : 'Its room was not found, and not every relay answered in full: look again from inside it.'}`,
+      `Opened ${this.words(f)} with ${opener.words}. ${inside.length ? 'Its room appears (untrusted):' : outcome.whole ? 'No relay holds a readable bag for its room: the player opens it and finds nothing.' : 'Its room was not found, and the read was not complete: look again from inside it.'}`,
       ...inside.filter((x) => x.type !== 'shard').slice(0, LISTED).map((x) => `  ${this.words(x)}, ${this.away(x)} gibsons away: ${this.state(x)}`),
       ...(shards.length ? [`  and ${plural(shards.length, 'shard')}: ${shards.slice(0, 12).map((x) => x.name).join(', ')}${shards.length > 12 ? ', ...' : ''}`] : []),
     ].join('\n')

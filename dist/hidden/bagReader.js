@@ -70,12 +70,14 @@ export async function bagEvents(source, ids) {
  * Read the bags sealed to `keys`, BAG_IDS cubes at a time, each handed to
  * `onBag` as it opens. `plane` is what an entry that names no plane is read
  * in (spec 7.6 Planes). `before`, asked ahead of every question with the
- * cubes it is about, stops the read by answering false.
+ * cubes it is about, and ahead of every bag with none, stops the read by
+ * answering false; `unopened` counts the bags that came but were not opened.
  */
 export async function readBags(source, keys, plane, onBag, before = () => true) {
     const ids = [...keys.keys()];
     let complete = true;
     let cuts = 0;
+    let unopened = 0;
     for (let i = 0; i < ids.length; i += BAG_IDS) {
         const some = ids.slice(i, i + BAG_IDS);
         if (!before(some.length)) {
@@ -91,12 +93,18 @@ export async function readBags(source, keys, plane, onBag, before = () => true) 
             const key = keys.get(tagValue(event, 'd') ?? '');
             if (!key)
                 continue;
+            if (!before(0)) {
+                complete = false;
+                unopened++;
+                continue;
+            }
             const regionKey = hexToBytes(key.keyHex);
             const origin = { at: { x: BigInt(key.base.x), y: BigInt(key.base.y), z: BigInt(key.base.z) }, plane };
-            const items = await unbag(event, regionKey, source.resolve, origin, key.height);
-            onBag({ key, event, entries: await bagEntries(event, regionKey), items });
+            const leftBefore = source.reads.leftOut.length;
+            const items = await unbag(event, regionKey, source.resolve, origin, key.height, source.reads);
+            onBag({ key, event, entries: await bagEntries(event, regionKey), items, leftOut: source.reads.leftOut.slice(leftBefore) });
         }
     }
-    return { complete, cuts };
+    return { complete, cuts, unopened };
 }
 //# sourceMappingURL=bagReader.js.map
