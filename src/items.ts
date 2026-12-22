@@ -128,7 +128,7 @@ export function takenRow(t: TakenItem): Record<string, unknown> {
 /** What opens a seen chest for the agent, in words, and whether it can. */
 export function chestStatus(c: SeenChest, keys: KeyStore, me: string): { canOpen: boolean; words: string } {
   const item = keys.items.get(c.lockPubkey)
-  if (item) return { canOpen: true, words: `sealed to your item ${quoted(item.name, 60)}: open_chest ${handle(c.id)}` }
+  if (item) return { canOpen: true, words: `${c.door !== undefined ? 'a locked door, ' : ''}sealed to your item ${quoted(item.name, 60)}: open_chest ${handle(c.id)}` }
   if (c.lockPubkey === me) return { canOpen: true, words: `sealed to you: open_chest ${handle(c.id)}` }
   if (c.author === me) return { canOpen: false, words: `you sealed it to ${c.lockPubkey.slice(0, 8)}..., which you do not hold (a chest is sealed with a key used once, so not even its hider can open it)` }
   return { canOpen: false, words: `sealed to ${c.lockPubkey.slice(0, 8)}...; it needs ${c.requires ? quoted(c.requires, 80) : 'an item you have not found'}` }
