@@ -683,8 +683,8 @@ export class PreparedPlace {
     const out = this.leftOut(journal)
     const had = Object.values(journal.bags).filter((b) => !b.deleted).length
     const leave = async (): Promise<void> => { for (const url of out) journal.leaveOut(url, had) }
-    // One that goes on works nothing out anew, so it is noted before.
-    if (going) await leave()
+    // Noted before one that stopped goes on or is given up: what it took down already counts, whichever code is confirmed.
+    if (journal.run?.kind === 'down') await leave()
     const done = await this.carryOut('down', code, null, journal, planFile, { edited: opts.edited, before: leave })
     await leave()
     const even = await this.alike(journal, true)

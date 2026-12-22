@@ -1038,6 +1038,30 @@ describe('what was sent stays known, and stays out of an agent\'s hands', () => 
     expect(second.all().filter((e) => e.kind === HIDDEN_KIND || e.kind === OBJECT_KIND)).toEqual([])
   })
 
+  it('counts what a stopped run took down already, when it is confirmed with the new code', async () => {
+    const second = network.add(OTHER)
+    write([shard('a', [0, 0, 0], 5), shard('b', [0, 0, 0], 9)], { relays: [RELAY, OTHER] })
+    expect((await place()).code).toBe(0)
+    clock += 100
+    const taking = await code()
+    second.policy.refuse = () => 'error: full'
+    relay.policy.refuse = (e) => (e.kind === 5 && e.tags[0][1].endsWith(lookup([0, 0, 0], 5)) ? 'error: busy' : null)
+    expect((await run('down', file, ...as(), '--confirm', taking)).code).toBe(1)
+    expect(hidden(relay).length).toBe(1)
+    relay.policy.refuse = () => null
+    second.policy.reachable = false
+    const next = await code()
+    expect(next).not.toBe(taking)
+    const r = await run('down', file, ...as(), '--confirm', next, '--without', OTHER)
+    expect(r.text).toContain('was left out: 2 bag(s) of this place stay up there')
+    second.policy.reachable = true
+    second.policy.refuse = () => null
+    clock += 100
+    const rest = await down()
+    expect(rest.code, rest.text).toBe(0)
+    expect(hidden(second)).toEqual([])
+  })
+
   it('a large shard written back after its object was deleted is made anew', async () => {
     const hall = { id: 'hall', type: 'shard', object: large(), at: [0, 0, 0], height: 9 }
     write([hall, shard('b', [0, 0, 0], 9)])

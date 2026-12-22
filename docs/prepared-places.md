@@ -58,7 +58,7 @@ A relay's own words go into `place.json.check/relay.txt`, not onto the screen.
 
 ## The key and its folder
 
-Give a place a key of its own, in a folder no agent's server is started on. An agent has the key in its own folder, so it could come upon the place and speak of it. `check` and `place` refuse a folder a server has run on; `status` and `down` still work there, so nothing is ever stranded. `cyberspace-mcp init --client none --state <folder>` makes a key without starting anything.
+Give a place a key of its own, in a folder no agent's server is started on. An agent has the key in its own folder, so it could come upon the place and speak of it. `check` and `place` refuse a folder a server has run on; `status` and `down` still work there, so nothing is ever stranded. `cyberspace-mcp init --client none --no-publish --state <folder>` makes a key and sends nothing. Without `--no-publish`, `init` publishes a profile with the new key to the relays and starts a server in the folder once, so the key is known before the place is, and `place` refuses the folder.
 
 If a server is started on the folder later all the same, its tools leave the place alone. The folder's `keys/apart.json` names the bags the place writes, with the time of their newest version and nothing else: no key, no cube, nothing of what they hold. The tools do not list, open, move, delete or write those bags, and do not say that there are any. An agent that goes to the place itself sees what any visitor sees. One that hides something there, in the very cube of such a bag, is told that this bag is not written by the tools. A server on another folder with a copy of the same key knows nothing of this.
 
