@@ -104,7 +104,7 @@ describe('the server', () => {
   it('keeps the waker\'s tools whenever a waker runs, whatever the selection', async () => {
     const client = await connect(STARTER_TOOLS, WAKER)
     expect(await names(client)).toEqual([...STARTER_TOOLS, 'wake_again', 'work_done'].sort())
-    expect(client.getInstructions()).toContain('shows 11 of its 59 tools')
+    expect(client.getInstructions()).toContain('shows 11 of its 60 tools')
     await client.close()
   })
 
