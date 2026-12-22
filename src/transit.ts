@@ -1337,6 +1337,11 @@ export class Transit {
     }
   }
 
+  /** The coordinate of a block's stop, or null when the line is not verified that far in this session. */
+  stopCoordHex(height: number): string | null {
+    return this.store.line.stopCoordHex(height)
+  }
+
   /** Where the agent stands after a ride to `to`, in words and data. */
   private arrivalWords(to: number): { text: string; data: Record<string, unknown> } {
     const line = this.store.line
