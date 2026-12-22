@@ -9,8 +9,9 @@
 //
 // The subcommands (arkinox, 2026-10-13): `serve` (one long-lived agent over
 // HTTP on 127.0.0.1, with its waker), `init` (the first run), `doctor` (what
-// is missing), `wake pause|resume|status`, and `kits add|list|remove` (the
-// building kits on this machine, docs/kits.md).
+// is missing), `wake pause|resume|status`, `kits add|list|remove` (the building
+// kits on this machine, docs/kits.md), and `prepared` (a whole place from one
+// private plan, docs/prepared-places.md).
 
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { Agent } from './agent.js'
@@ -242,6 +243,7 @@ async function main(): Promise<void> {
     case 'doctor': return doctor(rest)
     case 'wake': return wake(rest)
     case 'kits': return kits(rest)
+    case 'prepared': process.exit(await (await import('./prepared/command.js')).prepared(rest, { print }))
     case 'stdio': return stdio(rest)
     default: return stdio(argv)
   }
