@@ -16,6 +16,40 @@ export const CATALOG_FORMAT = 'cyberspace-kit-catalog-1';
 /** A refusal-shaped error: the kit tools turn it into the tool's refusal. */
 export class KitError extends Error {
 }
+/** The tag by which a kit marks a piece that may be given away: seal_chest puts no other kit piece in a chest. */
+export const GIFT_TAG = 'gift';
+const isObject = (x) => typeof x === 'object' && x !== null && !Array.isArray(x);
+const isV3 = (x) => Array.isArray(x) && x.length === 3 && x.every((n) => Number.isFinite(n));
+const FACES = ['+x', '-x', '+y', '-y', '+z', '-z'];
+/**
+ * What is missing or unreadable in a catalog's entry, by field; empty for a
+ * sound one. `kits add` writes every one of these fields, so a gap means the
+ * catalog was written or changed by something else. The optional fields count
+ * only when they are given.
+ */
+function damageOf(p) {
+    const bad = [];
+    const need = (field, good) => { if (!good)
+        bad.push(field); };
+    const given = (field, good) => { if (p[field] != null)
+        need(field, good(p[field])); };
+    for (const f of ['file', 'name'])
+        need(f, typeof p[f] === 'string' && p[f] !== '');
+    for (const f of ['bytes', 'unit'])
+        need(f, Number.isFinite(p[f]));
+    need('bounds', isObject(p.bounds) && isV3(p.bounds.min) && isV3(p.bounds.max));
+    need('bag', isObject(p.bag) && Number.isFinite(p.bag.minHeight));
+    for (const f of ['set', 'group', 'kind'])
+        given(f, (x) => typeof x === 'string');
+    for (const f of ['tags', 'notes', 'footprint'])
+        given(f, (x) => Array.isArray(x));
+    given('openings', (x) => Array.isArray(x) && x.every((o) => isObject(o) && FACES.includes(o.face) && isV3(o.cell)));
+    given('floorSeals', (x) => Array.isArray(x) && x.every((o) => isObject(o) && isV3(o.cell) && Array.isArray(o.seals)));
+    for (const f of ['edges', 'plug', 'reducer'])
+        given(f, isObject);
+    given('wall', (x) => isObject(x) && Array.isArray(x.segments) && x.segments.every((s) => Array.isArray(s) && s.length === 2 && s.every((q) => Array.isArray(q))));
+    return bad;
+}
 /** Where kits are looked for, in order: the setting alone when it is given, else <state>/kits and <state>/../kits. */
 export function kitsDirCandidates(stateDir, kitsDir) {
     if (kitsDir)
@@ -25,6 +59,7 @@ export function kitsDirCandidates(stateDir, kitsDir) {
 /** The kits in one directory, read once and again whenever a catalog file changes. */
 export class KitLibrary {
     candidates;
+    /** `damaged`: the entries that cannot be used, with why; `unread`: the folders whose whole catalog cannot be. */
     loaded = null;
     constructor(candidates) {
         this.candidates = candidates;
@@ -51,32 +86,52 @@ export class KitLibrary {
             return this.loaded;
         const catalogs = [];
         const byId = new Map();
+        const damaged = new Map();
+        const unread = [];
         for (const f of files) {
+            const folder = f.split(sep).slice(-2)[0];
             let c;
             try {
                 c = JSON.parse(readFileSync(f, 'utf8'));
             }
             catch {
+                unread.push(folder);
                 continue;
             }
-            if (c.format !== CATALOG_FORMAT || !Array.isArray(c.pieces))
+            if (!isObject(c) || c.format !== CATALOG_FORMAT || !Array.isArray(c.pieces)) {
+                unread.push(folder);
                 continue;
-            const folder = f.split(sep).slice(-2)[0];
+            }
             // The catalog names its kit; the folder is only where it lives (a kit copied to another folder keeps its rules).
             c.folder = folder;
             c.kit = typeof c.kit === 'string' && c.kit ? c.kit : folder;
-            for (const p of c.pieces) {
-                p.kit = c.kit;
-                p.folder = folder;
-                p.tags ??= [];
-                p.notes ??= [];
-                byId.set(p.id, p);
-            }
+            c.title = typeof c.title === 'string' ? c.title : c.kit;
+            // An entry this server cannot use is set aside, so that it neither breaks a search nor hides why it is not there.
+            c.pieces = c.pieces.filter((p) => {
+                if (!isObject(p) || typeof p.id !== 'string' || !p.id)
+                    return false;
+                const entry = p;
+                entry.kit = c.kit;
+                entry.folder = folder;
+                const bad = damageOf(p);
+                if (bad.length) {
+                    damaged.set(entry.id, { entry, why: `The kit "${c.kit}" is damaged: its catalog does not say, or not readably, the ${bad.join(', ')} of ${entry.id}. That piece cannot be used until your human installs the kit again (cyberspace-mcp kits add; docs/kits.md).` });
+                    return false;
+                }
+                entry.tags = (entry.tags ?? []).map(String);
+                entry.notes = (entry.notes ?? []).map(String);
+                entry.set ??= '';
+                entry.group ??= '';
+                entry.kind ??= 'piece';
+                entry.bag.note ??= '';
+                byId.set(entry.id, entry);
+                return true;
+            });
             catalogs.push(c);
         }
         if (!catalogs.length)
             throw new KitError(`${this.noKits()} (${dir} has catalogs, but none in the format ${CATALOG_FORMAT}.)`);
-        this.loaded = { dir, stamp, catalogs, byId };
+        this.loaded = { dir, stamp, catalogs, byId, damaged, unread };
         return this.loaded;
     }
     catalogs() {
@@ -118,10 +173,11 @@ export class KitLibrary {
     }
     /**
      * One piece by its id (<kit>/<set>/<folder>/<piece>), or by the end of its
-     * id when only one piece ends that way (<folder>/<piece>, <piece>). Refused with the candidates when it fits several.
+     * id when only one piece ends that way (<folder>/<piece>, <piece>). Refused with the candidates when it fits several,
+     * and with what is wrong when the piece's entry in its catalog is damaged.
      */
     get(name) {
-        const { byId } = this.load();
+        const { byId, damaged, unread } = this.load();
         const q = String(name ?? '').trim().replace(/\.json$/, '').replace(/^\/+/, '');
         if (!q)
             throw new KitError('Name a kit piece: its id as kit lists it.');
@@ -129,12 +185,25 @@ export class KitLibrary {
         if (exact)
             return exact;
         const hits = [...byId.values()].filter((p) => p.id.endsWith(`/${q}`));
+        const broken = damaged.get(q) ?? (hits.length ? undefined : [...damaged.values()].find((d) => d.entry.id.endsWith(`/${q}`)));
+        if (broken)
+            throw new KitError(broken.why);
         if (hits.length === 1)
             return hits[0];
         if (hits.length > 1)
             throw new KitError(`"${q}" fits ${hits.length} pieces: ${hits.slice(0, 8).map((p) => p.id).join(', ')}${hits.length > 8 ? ', ...' : ''}. Give the whole id.`);
         const loose = [...byId.values()].filter((p) => p.id.includes(q) || p.name.toLowerCase() === q.toLowerCase());
-        throw new KitError(`No kit piece "${q}".${loose.length ? ` Close: ${loose.slice(0, 8).map((p) => p.id).join(', ')}.` : ' Search with kit.'}`);
+        throw new KitError(`No kit piece "${q}".${loose.length ? ` Close: ${loose.slice(0, 8).map((p) => p.id).join(', ')}.` : ' Search with kit.'}${unread.length ? ` The catalog of ${unread.map((f) => `"${f}"`).join(', ')} cannot be read, so its pieces are not known: your human should install it again (cyberspace-mcp kits add; docs/kits.md).` : ''}`);
+    }
+    /** What a list of the kits must not leave out: entries that cannot be used, and kits that cannot be read. Empty when all is well. */
+    trouble() {
+        const { damaged, unread } = this.load();
+        const parts = [];
+        if (damaged.size)
+            parts.push(`${damaged.size} piece${damaged.size === 1 ? ' is' : 's are'} left out because the kit's catalog is damaged (${[...damaged.keys()].slice(0, 5).join(', ')}${damaged.size > 5 ? ', ...' : ''}); kit_piece says what is missing`);
+        if (unread.length)
+            parts.push(`the catalog of ${unread.map((f) => `"${f}"`).join(', ')} cannot be read`);
+        return parts.length ? `Damaged: ${parts.join('; ')}. Your human should install the kit again (cyberspace-mcp kits add; docs/kits.md).` : '';
     }
     /**
      * Every piece's shape fingerprint (shapeKey), read once per catalog: what a
@@ -146,7 +215,8 @@ export class KitLibrary {
         if (l.shapes)
             return l.shapes;
         const shapes = new Map();
-        for (const e of l.byId.values()) {
+        // A damaged entry's piece is still a kit's piece.
+        for (const e of [...l.byId.values(), ...[...l.damaged.values()].map((d) => d.entry)]) {
             try {
                 const raw = this.payload(e);
                 if (Array.isArray(raw.vertices) && Array.isArray(raw.faces))

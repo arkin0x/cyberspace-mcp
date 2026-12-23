@@ -63,7 +63,7 @@ import { SeenObjects } from './hidden/seenObjects.js';
 import { DoorStore, FoundDoorStore, MAX_LOOK_BYTES, ROOM_BAG_SETTINGS, doorHeightOf, doorMisplaced, doorSecretWithKey, inRoom, openedDoorOf, roomBagOf, roomEntries, roomKey, roomLookupId } from './hidden/doors.js';
 import { shiftModel, splitOffset, ticksPerGibson, turnModel } from './kits/transform.js';
 import { KitError, KitLibrary, kitsDirCandidates } from './kits/library.js';
-import { KIT_PUBLISH_REFUSAL, checkLayoutTool, clipWords, kitCall, kitPieceIn, kitPieceTool, kitShard, kitTool, renderLayout } from './kits/tools.js';
+import { KIT_PUBLISH_REFUSAL, checkLayoutTool, clipWords, giftPiece, kitCall, kitPieceIn, kitPieceTool, kitShard, kitTool, renderLayout } from './kits/tools.js';
 import { kitObject } from './kits/transform.js';
 import { chosenConstrainOf, walkWords, withAuthoredConstrain } from './walkConstrain.js';
 import { DEFAULT_PUBLISH_PER_DAY, MAX_ALT_LENGTH, MAX_NAME_LENGTH, dProblem, newObjectId, objectPointers, publicObjectTemplate } from './publicObject.js';
@@ -2577,6 +2577,7 @@ export class Agent {
             const forged = [];
             // Each object sealed in it carries its WALK setting; said back, as for a placed one (DECK-0003 1.12; review of #44, L1).
             const objectWalks = [];
+            const pieces = [];
             for (const e of contents.chest.entries ?? []) {
                 if ('message' in e) {
                     const text = String(e.message);
@@ -2587,8 +2588,12 @@ export class Agent {
                     // A rumor in a chest as in a bag: the chest's signature vouches for it.
                     inner.push(this.rumor(messageInnerTemplate(text, at.position, at.plane, now)));
                 }
-                else if ('object' in e) {
-                    const shard = this.shardFrom(e.object);
+                else if ('object' in e || 'kit' in e) {
+                    // A kit piece is an object like one written out, once its kit says it may be given away.
+                    const gift = 'kit' in e ? giftPiece(this.kits, e) : null;
+                    const shard = gift ? gift.shard : this.shardFrom(e.object);
+                    if (gift)
+                        pieces.push({ piece: gift.piece, name: shard.name, turn: gift.turn, scale: gift.scale, bytes: gift.bytes });
                     inner.push(this.sign(shardInnerTemplate(shard, at.position, at.plane, now)));
                     objectWalks.push(`"${shard.name}" ${walkWords(withAuthoredConstrain(shard))}${chosenConstrainOf(shard) ? '' : ' (the default)'}`);
                 }
@@ -2607,17 +2612,18 @@ export class Agent {
                     inner.push(this.sign(keyInnerTemplate(keyItemOfHeld(held), at.position, at.plane, now)));
                 }
                 else {
-                    throw new Refusal('Each chest entry is one of: { message }, { object }, { key: { name, about } } (a new item), or { item } (an item you hold, by name or public key).');
+                    throw new Refusal('Each chest entry is one of: { message }, { object }, { kit, turn, scale } (a kit piece marked as a gift), { key: { name, about } } (a new item), or { item } (an item you hold, by name or public key).');
                 }
             }
             if (inner.length === 0)
                 throw new Refusal('A chest needs at least one entry: a message, an object or an item.');
+            const pieceWords = pieces.map((p) => `${p.piece}${p.turn ? ` turned ${p.turn}` : ''}${p.scale ? ` at scale ${p.scale}` : ''}, as "${p.name}" (${p.bytes} bytes)`).join('; ');
             let sealed;
             try {
                 sealed = sealEntries(inner, lock.pubkey);
             }
             catch (err) {
-                throw new Refusal(err instanceof Error ? err.message : String(err));
+                throw new Refusal(`${err instanceof Error ? err.message : String(err)}${pieces.length ? ` Nothing was sent. From your kits: ${pieceWords}.` : ''}`);
             }
             // ONOSENDAI's composer defaults (ChestCompose): "the <item>" for an item, "being the one it was sealed for" for a person.
             const requires = (contents.chest.requires ?? (lock.item ? `the ${lock.item.name}` : lock.person ? 'being the one it was sealed for' : '')).trim().slice(0, MAX_ITEM_NAME);
@@ -2628,11 +2634,11 @@ export class Agent {
                     this.keys.holdItem({ itemPubkey: f.key.itemPubkey, secretHex: f.key.secretHex, name: f.key.name, about: f.key.about, foundIn: where.lookupId, at: now, source: 'forged', hider: this.pubkey, eventId: f.event.id, place, from: { chestId: event.id, chestName: name }, ...lookOf(f.key), carried: carriedTags(f.event.tags) });
                 }
             };
-            const counts = ['message', 'object', 'item'].map((k) => [k, (contents.chest.entries ?? []).filter((e) => k in e || (k === 'item' && 'key' in e)).length]).filter(([, n]) => n > 0).map(([k, n]) => `${n} ${k}${n === 1 ? '' : 's'}`);
+            const counts = ['message', 'object', 'item'].map((k) => [k, (contents.chest.entries ?? []).filter((e) => k in e || (k === 'item' && 'key' in e) || (k === 'object' && 'kit' in e)).length]).filter(([, n]) => n > 0).map(([k, n]) => `${n} ${k}${n === 1 ? '' : 's'}`);
             return {
                 entries: [event],
-                what: `a chest "${name}" (id ${handle(event.id)}) sealed to ${lock.words}, holding ${counts.join(', ')}${forged.length ? `; you hold the new item(s) ${forged.map((f) => `"${f.key.name}" (public key ${f.key.itemPubkey})`).join(', ')}` : ''}`,
-                chest: { id: event.id, name, lock: lock.pubkey, requires },
+                what: `a chest "${name}" (id ${handle(event.id)}) sealed to ${lock.words}, holding ${counts.join(', ')}${pieces.length ? `; from your kits: ${pieceWords}` : ''}${forged.length ? `; you hold the new item(s) ${forged.map((f) => `"${f.key.name}" (public key ${f.key.itemPubkey})`).join(', ')}` : ''}`,
+                chest: { id: event.id, name, lock: lock.pubkey, requires, ...(pieces.length ? { kit: pieces } : {}) },
                 hold,
                 ...(objectWalks.length ? { walk: ` WALK for the object(s) sealed in it: ${objectWalks.join('; ')}.` } : {}),
             };
