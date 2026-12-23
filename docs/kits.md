@@ -11,7 +11,9 @@ locked room, or `place_layout` for a whole build in one bag).
 Kits are local data. Nothing here downloads, publishes or sends a kit. A kit
 you install stays on your machine; the agent places its pieces only inside
 its own builds (into its bags, under the piece's own name, never the kit's),
-and `publish_object` and `set_avatar` refuse a kit piece on its own. Kits of
+and `publish_object` and `set_avatar` refuse a kit piece on its own. The one
+exception is yours to make: a piece you tag `gift` may be sealed in a chest
+(`seal_chest` with `kit`), and whoever opens the chest keeps it. Kits of
 your own can be as private as you like.
 
 ## Installing
@@ -29,7 +31,9 @@ or removes a folder it wrote.
 The kits directory is, in order: `--kits-dir <dir>`; `kitsDir` in
 `<state>/config.json`; `<state>/kits` or `<state>/../kits`, whichever holds
 kits (else `<state>/kits`). `cyberspace-mcp doctor` says which and how many
-pieces. With no kits, every kit tool says so and where it looked.
+pieces. With no kits, every kit tool says so and where it looked. A piece whose entry
+in `catalog.json` is damaged is left out and `kit` says so; `kit_piece` names
+what is missing. Install the kit again to mend it.
 
 ## The kit zip (format cyberspace-kit-1)
 
@@ -41,7 +45,8 @@ pieces. With no kits, every kit tool says so and where it looked.
 The payloads sit in folders exactly as a workshop zip holds them (the same zip
 ONOSENDAI's workshop imports can carry `kit.json` beside them). A piece's id
 is its path without `.json`. A payload that is not valid SNO, or that places
-other objects (parts), is left out and listed.
+other objects (parts), or whose fields in `kit.json` have a form the tables
+below do not give, is left out and listed.
 
 `add` measures every payload itself: its bytes, vertex and face counts, its
 bounds, the bag height it needs and where its point may sit in that bag.
@@ -85,6 +90,7 @@ carries the kit's name.
 | Field | What it says |
 |---|---|
 | `name`, `kind`, `set`, `group`, `tags`, `notes`, `blurb`, `origin` | what the piece is and how it is placed, in words |
+| `tags`: `gift` | this piece may be given away: `seal_chest` takes it by its id. A piece without the tag is refused |
 | `role` | a standard job (below), so a hint can name the piece without naming it in code |
 | `cells`, `openings`, `floorSeals`, `levels`, `footprint` | rooms: the tile cells it fills, each opening (face, size name, width, height, cell), and which ceiling hatches its floor seals from above (`<size>` for a hatch lying along the tile's z, `<size>-x` along its x) |
 | `plug`, `reducer`, `closes`, `host`, `cap`, `mount`, `size` | rooms: what a plug seals (`side`: wall, floor, ceiling, ceiling-recessed; `size`), what a reducer joins (`side`, `from`, `to`), the opening a door closes, an insert's host, decor's mount and size |

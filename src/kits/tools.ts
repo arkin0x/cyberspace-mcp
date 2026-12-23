@@ -6,7 +6,7 @@
 import type { ShardModel } from 'sno-core/shards'
 import { renderShard, type NamedView } from '../render.js'
 import { Refusal, type ToolResult } from '../tool.js'
-import { KitError, overview, pieceLine, searchKits, shapeKey, type KitEntry, type KitLibrary, type KitQuery } from './library.js'
+import { GIFT_TAG, KitError, overview, pieceLine, searchKits, shapeKey, type KitEntry, type KitLibrary, type KitQuery } from './library.js'
 import { checkLayout, layoutModel, resolvePlacements, type LayoutInput, type Placed } from './layout.js'
 import { kitObject, quarters, scaleStep, turnY } from './transform.js'
 
@@ -29,7 +29,7 @@ export function kitTool(lib: KitLibrary, q: KitQuery): ToolResult {
     if (!filtered) {
       const o = overview(lib)
       return {
-        text: `Kits installed (local, for building; never publish a kit or a piece on its own):\n${o.text}\nSearch with text and filters (kit, set, group, kind, tags, opening, edge, max_bytes, max_bag_height); kit_piece gives one piece in full. ${GUIDE}`,
+        text: `Kits installed (local, for building; never publish a kit or a piece on its own):\n${o.text}\n${lib.trouble() ? `${lib.trouble()}\n` : ''}Search with text and filters (kit, set, group, kind, tags, opening, edge, max_bytes, max_bag_height); kit_piece gives one piece in full. ${GUIDE}`,
         data: { dir: lib.dir(), kits: o.kits },
       }
     }
@@ -98,6 +98,15 @@ export function kitShard(lib: KitLibrary, input: { kit: string; turn?: number; s
   return kitCall(() => {
     const k = kitObject(lib, input.kit, { turn: input.turn, scale: input.scale })
     return { shard: k.shard, source: `kit piece ${k.entry.id}${k.turn ? ` turned ${k.turn}` : ''}${k.scale ? ` scale ${k.scale}` : ''}` }
+  })
+}
+
+/** A kit piece for a chest, as place would copy it, with its size as a payload. Only a piece its kit marks as a gift: whoever opens the chest has it for good. */
+export function giftPiece(lib: KitLibrary, input: { kit: string; turn?: number; scale?: number }): { shard: ShardModel; piece: string; turn: number; scale: number; bytes: number } {
+  return kitCall(() => {
+    const { entry, shard, payload, turn, scale } = kitObject(lib, String(input.kit), { turn: input.turn, scale: input.scale })
+    if (!entry.tags.includes(GIFT_TAG)) throw new KitError(`Not sealed: ${entry.id} is not marked as a gift. A kit piece goes in a chest only when its kit tags it "${GIFT_TAG}", which your human decides; kit with tags ["${GIFT_TAG}"] lists those that are.`)
+    return { shard, piece: entry.id, turn, scale, bytes: new TextEncoder().encode(JSON.stringify(payload)).length }
   })
 }
 

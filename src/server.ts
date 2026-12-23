@@ -262,12 +262,17 @@ const ITEMS_WORDS = 'An item is a keypair hidden in a bag: whoever finds it hold
 
 const lockWords = 'What the chest is locked to: the name or public key of an item you hold (items lists them), an item public key someone gave you, or a person\'s npub (a gift only they can open; your operator\'s npub makes a gift for your operator).'
 
-/** One thing to seal in a chest. */
+/** One thing to seal in a chest. Loose, so that an entry naming two things reaches the agent, which refuses it in words. */
 const chestEntry = z.union([
-  z.object({ message: z.string().describe('Text, up to 10000 characters. A Cashu token in it makes it a coin.') }),
-  z.object({ object: snoPayload }),
-  z.object({ key: z.object({ name: z.string(), about: z.string().optional() }) }).describe('A new item forged into the chest (chaining: the next key). You hold it too.'),
-  z.object({ item: z.string().describe('An item you hold, by name or public key: a copy of it goes in the chest, so its finder holds it too.') }),
+  z.looseObject({ message: z.string().describe('Text, up to 10000 characters. A Cashu token in it makes it a coin.') }),
+  z.looseObject({ object: snoPayload }),
+  z.looseObject({
+    kit: z.string().describe('A kit piece by its id as kit lists it.'),
+    turn: z.number().int().optional().describe('Quarter turns about Y in degrees (0, 90, 180, 270), as place.'),
+    scale: z.number().int().min(0).optional().describe('Each step doubles the piece, as place.'),
+  }).describe('A kit piece, copied from your kits as place copies it. Only one its kit tags "gift": whoever opens the chest keeps it.'),
+  z.looseObject({ key: z.object({ name: z.string(), about: z.string().optional() }) }).describe('A new item forged into the chest (chaining: the next key). You hold it too.'),
+  z.looseObject({ item: z.string().describe('An item you hold, by name or public key: a copy of it goes in the chest, so its finder holds it too.') }),
 ])
 
 const contents = z.union([
@@ -628,7 +633,7 @@ export function createServer(agent: Agent, log: (line: string) => void = () => {
 
   server.registerTool('seal_chest', {
     title: 'Seal a chest',
-    description: ITEMS_WORDS + ' Seal things in a chest locked to a public key and hide it at a coordinate inside a cube of the given height (0 to 16; h0 is the single gibson), where you stand by default. Contents: messages (a Cashu token in one makes it a coin), SNO objects, new items forged into it (chaining: the next key; you hold them too) and copies of items you hold. A finder needs the region\'s key to see the chest and the lock\'s item to open it. Sealed with a key used once and thrown away: not even you can open it unless you hold what it is locked to. ONOSENDAI opens it exactly as its own chests.',
+    description: ITEMS_WORDS + ' Seal things in a chest locked to a public key and hide it at a coordinate inside a cube of the given height (0 to 16; h0 is the single gibson), where you stand by default. Contents: messages (a Cashu token in one makes it a coin), SNO objects, kit pieces their kit marks as gifts (kit, turn, scale), new items forged into it (chaining: the next key; you hold them too) and copies of items you hold. A finder needs the region\'s key to see the chest and the lock\'s item to open it. Sealed with a key used once and thrown away: not even you can open it unless you hold what it is locked to. ONOSENDAI opens it exactly as its own chests.',
     inputSchema: {
       name: z.string().min(1).max(64).describe('What a finder sees before it opens.'),
       lock: z.string().describe(lockWords),

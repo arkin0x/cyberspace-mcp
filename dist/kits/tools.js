@@ -4,7 +4,7 @@
 // signed, published or sent. A KitError becomes the tool's refusal.
 import { renderShard } from '../render.js';
 import { Refusal } from '../tool.js';
-import { KitError, overview, pieceLine, searchKits, shapeKey } from './library.js';
+import { GIFT_TAG, KitError, overview, pieceLine, searchKits, shapeKey } from './library.js';
 import { checkLayout, layoutModel, resolvePlacements } from './layout.js';
 import { kitObject, quarters, scaleStep, turnY } from './transform.js';
 /** Run a kit function, turning its KitError into a refusal. */
@@ -26,7 +26,7 @@ export function kitTool(lib, q) {
         if (!filtered) {
             const o = overview(lib);
             return {
-                text: `Kits installed (local, for building; never publish a kit or a piece on its own):\n${o.text}\nSearch with text and filters (kit, set, group, kind, tags, opening, edge, max_bytes, max_bag_height); kit_piece gives one piece in full. ${GUIDE}`,
+                text: `Kits installed (local, for building; never publish a kit or a piece on its own):\n${o.text}\n${lib.trouble() ? `${lib.trouble()}\n` : ''}Search with text and filters (kit, set, group, kind, tags, opening, edge, max_bytes, max_bag_height); kit_piece gives one piece in full. ${GUIDE}`,
                 data: { dir: lib.dir(), kits: o.kits },
             };
         }
@@ -93,6 +93,15 @@ export function kitShard(lib, input) {
     return kitCall(() => {
         const k = kitObject(lib, input.kit, { turn: input.turn, scale: input.scale });
         return { shard: k.shard, source: `kit piece ${k.entry.id}${k.turn ? ` turned ${k.turn}` : ''}${k.scale ? ` scale ${k.scale}` : ''}` };
+    });
+}
+/** A kit piece for a chest, as place would copy it, with its size as a payload. Only a piece its kit marks as a gift: whoever opens the chest has it for good. */
+export function giftPiece(lib, input) {
+    return kitCall(() => {
+        const { entry, shard, payload, turn, scale } = kitObject(lib, String(input.kit), { turn: input.turn, scale: input.scale });
+        if (!entry.tags.includes(GIFT_TAG))
+            throw new KitError(`Not sealed: ${entry.id} is not marked as a gift. A kit piece goes in a chest only when its kit tags it "${GIFT_TAG}", which your human decides; kit with tags ["${GIFT_TAG}"] lists those that are.`);
+        return { shard, piece: entry.id, turn, scale, bytes: new TextEncoder().encode(JSON.stringify(payload)).length };
     });
 }
 /** render's layout option: the planned build as one picture. */

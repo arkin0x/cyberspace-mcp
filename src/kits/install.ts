@@ -21,7 +21,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, w
 import { dirname, join, resolve, sep } from 'node:path'
 import { ticksOf } from 'sno-core/shards'
 import { validateSnoPayload } from '../sno.js'
-import { CATALOG_FORMAT, KitError, type KitEntry, type V3 } from './library.js'
+import { CATALOG_FORMAT, KitError, damageOf, type KitEntry, type V3 } from './library.js'
 import { readZip } from './zip.js'
 
 export const MANIFEST_FORMAT = 'cyberspace-kit-1'
@@ -112,8 +112,13 @@ export function installKit(zipFile: string, kitsDir: string, now: Date = new Dat
       bag, tags: [], notes: [],
     }
     for (const f of PIECE_FIELDS) if (d[f] !== undefined) (entry as unknown as Record<string, unknown>)[f] = d[f]
+    // A name that is only the kit's title leaves nothing: the file's own name stands in.
+    if (entry.name === '') entry.name = inner[inner.length - 1]
     entry.tags = Array.isArray(entry.tags) ? entry.tags.map(String) : []
     entry.notes = [bag.note, ...(Array.isArray(entry.notes) ? entry.notes.map(String).filter((n) => n !== bag.note) : [])]
+    // The library would set such an entry aside as damaged: said now, to the human who can mend kit.json.
+    const bad = damageOf(entry as unknown as Record<string, unknown>)
+    if (bad.length) { skipped.push({ id, why: `kit.json gives it ${bad.join(', ')} in a form this server cannot read (docs/kits.md)` }); continue }
     pieces.push(entry)
     files.set(e.name, e.data)
   }
