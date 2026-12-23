@@ -130,6 +130,12 @@ describe('a kit piece in a chest', () => {
     expect(crooked.isError).toBe(true)
     expect(crooked.text).toMatch(/^REFUSED: .*turn/)
 
+    // Two things in one entry, or a turn with nothing to turn: never one of them quietly left out.
+    const both = await seal({ kit: 'whistle', object: crate('box') })
+    expect(both.text).toBe('REFUSED: One chest entry gives object and kit: give each thing an entry of its own.')
+    const turned = await seal({ message: 'hello', turn: 90 })
+    expect(turned.text).toMatch(/^REFUSED: turn and scale go with kit/)
+
     const one = new TextEncoder().encode(JSON.stringify(kitObject(new KitLibrary([kits]), 'mountain').payload)).length
     expect(one).toBeGreaterThan(CHEST_MAX_PLAINTEXT)
     const large = await seal({ kit: 'mountain' })
@@ -187,6 +193,17 @@ describe('a kit whose catalog is damaged', () => {
     const sealed = await w.call('seal_chest', { name: 'No', lock: w.agent.npub, height: 5, coordinate: HERE, contents: [{ kit: 'cracked/things/no-bag' }] })
     for (const r of [placed, sealed]) expect(r.text).toMatch(/^REFUSED: The kit "cracked" is damaged/)
     expect(w.relays[0].all()).toHaveLength(sent)
+  })
+
+  it('a short name that fits a sound piece and a damaged one is refused, never taken for the sound one', () => {
+    const two = join(mkdtempSync(join(tmpdir(), 'two-kits-')), 'kits')
+    const lamp = wedge('lamp')
+    writeKit(two, 'alpha', 'Alpha', [{ entry: without(entryOf('alpha/a/lamp', lamp), 'bag'), payload: lamp }])
+    writeKit(two, 'beta', 'Beta', [{ entry: entryOf('beta/b/lamp', lamp), payload: lamp }])
+    const lib = new KitLibrary([two])
+    expect(() => lib.get('lamp')).toThrow('"lamp" fits 2 pieces: beta/b/lamp, alpha/a/lamp. Give the whole id.')
+    expect(lib.get('b/lamp').id).toBe('beta/b/lamp')
+    expect(() => lib.get('a/lamp')).toThrow('The kit "alpha" is damaged')
   })
 
   it('leaves the sound pieces working, and says what it left out', async () => {

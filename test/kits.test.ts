@@ -192,6 +192,32 @@ describe('kits add, list, remove', () => {
   })
 })
 
+describe('kits add and the library agree', () => {
+  it('leaves out, with the field named, a piece the library could not read, and names a piece whose name is only the title', () => {
+    const dir = join(ROOT, 'agree')
+    const P = (id: string) => `odd/${id}`
+    const ids = ['title-only', 'face', 'cell', 'plug', 'edges', 'wall', 'group', 'sound']
+    const files = Object.fromEntries(ids.map((id) => [`${P(id)}.json`, json(box(id === 'title-only' ? 'Odd: ' : id, [0, 0, 0], [1, 1, 1]))]))
+    const pieces = {
+      [P('face')]: { openings: [{ face: 'px', size: 'gate', w: 1, h: 1, cell: [0, 0, 0] }] },
+      [P('cell')]: { openings: [{ face: '+x', size: 'gate', w: 1, h: 1 }] },
+      [P('plug')]: { plug: 'wall' }, [P('edges')]: { edges: ['FLAT'] }, [P('wall')]: { wall: { kind: 'step' } }, [P('group')]: { group: 7 },
+    }
+    const zip = join(ROOT, 'odd.zip')
+    writeFileSync(zip, zipOf({ 'kit.json': json({ format: 'cyberspace-kit-1', kit: 'odd', title: 'Odd', pieces }), ...files }))
+    const report = installKit(zip, dir)
+    expect(report.pieces).toBe(2)
+    expect(report.skipped.map((s) => [s.id, s.why.split(' in a form')[0]])).toEqual([
+      [P('face'), 'kit.json gives it openings'], [P('cell'), 'kit.json gives it openings'], [P('plug'), 'kit.json gives it plug'],
+      [P('edges'), 'kit.json gives it edges'], [P('wall'), 'kit.json gives it wall'], [P('group'), 'kit.json gives it group'],
+    ])
+    const odd = new KitLibrary([dir])
+    expect(odd.trouble()).toBe('')
+    expect(odd.get(P('title-only')).name).toBe('title-only')
+    expect(kitObject(odd, P('title-only')).payload.name).toBe('title-only')
+  })
+})
+
 describe('kits: the library', () => {
   it('says plainly that no kits are installed, and where it looked', () => {
     const none = new KitLibrary(kitsDirCandidates(join(ROOT, 'nowhere', 'state')))

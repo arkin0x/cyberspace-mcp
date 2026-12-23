@@ -23,18 +23,18 @@ const isV3 = (x) => Array.isArray(x) && x.length === 3 && x.every((n) => Number.
 const FACES = ['+x', '-x', '+y', '-y', '+z', '-z'];
 /**
  * What is missing or unreadable in a catalog's entry, by field; empty for a
- * sound one. `kits add` writes every one of these fields, so a gap means the
- * catalog was written or changed by something else. The optional fields count
- * only when they are given.
+ * sound one. `kits add` leaves out a piece this finds fault with, so a gap
+ * here means the catalog was written or changed by something else, or before
+ * that. The optional fields count only when they are given.
  */
-function damageOf(p) {
+export function damageOf(p) {
     const bad = [];
     const need = (field, good) => { if (!good)
         bad.push(field); };
     const given = (field, good) => { if (p[field] != null)
         need(field, good(p[field])); };
-    for (const f of ['file', 'name'])
-        need(f, typeof p[f] === 'string' && p[f] !== '');
+    need('file', typeof p.file === 'string' && p.file !== '');
+    need('name', typeof p.name === 'string');
     for (const f of ['bytes', 'unit'])
         need(f, Number.isFinite(p[f]));
     need('bounds', isObject(p.bounds) && isV3(p.bounds.min) && isV3(p.bounds.max));
@@ -120,6 +120,7 @@ export class KitLibrary {
                 }
                 entry.tags = (entry.tags ?? []).map(String);
                 entry.notes = (entry.notes ?? []).map(String);
+                entry.name ||= entry.id.split('/').pop();
                 entry.set ??= '';
                 entry.group ??= '';
                 entry.kind ??= 'piece';
@@ -184,8 +185,9 @@ export class KitLibrary {
         const exact = byId.get(q);
         if (exact)
             return exact;
-        const hits = [...byId.values()].filter((p) => p.id.endsWith(`/${q}`));
-        const broken = damaged.get(q) ?? (hits.length ? undefined : [...damaged.values()].find((d) => d.entry.id.endsWith(`/${q}`)));
+        // A damaged piece counts as a hit, so a short name never slides from it to another piece.
+        const hits = [...byId.values(), ...[...damaged.values()].map((d) => d.entry)].filter((p) => p.id.endsWith(`/${q}`));
+        const broken = damaged.get(q) ?? (hits.length === 1 ? damaged.get(hits[0].id) : undefined);
         if (broken)
             throw new KitError(broken.why);
         if (hits.length === 1)

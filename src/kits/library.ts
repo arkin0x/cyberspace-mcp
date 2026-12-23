@@ -116,15 +116,16 @@ const FACES: readonly unknown[] = ['+x', '-x', '+y', '-y', '+z', '-z']
 
 /**
  * What is missing or unreadable in a catalog's entry, by field; empty for a
- * sound one. `kits add` writes every one of these fields, so a gap means the
- * catalog was written or changed by something else. The optional fields count
- * only when they are given.
+ * sound one. `kits add` leaves out a piece this finds fault with, so a gap
+ * here means the catalog was written or changed by something else, or before
+ * that. The optional fields count only when they are given.
  */
-function damageOf(p: Record<string, unknown>): string[] {
+export function damageOf(p: Record<string, unknown>): string[] {
   const bad: string[] = []
   const need = (field: string, good: boolean): void => { if (!good) bad.push(field) }
   const given = (field: string, good: (x: never) => boolean): void => { if (p[field] != null) need(field, good(p[field] as never)) }
-  for (const f of ['file', 'name']) need(f, typeof p[f] === 'string' && p[f] !== '')
+  need('file', typeof p.file === 'string' && p.file !== '')
+  need('name', typeof p.name === 'string')
   for (const f of ['bytes', 'unit']) need(f, Number.isFinite(p[f]))
   need('bounds', isObject(p.bounds) && isV3(p.bounds.min) && isV3(p.bounds.max))
   need('bag', isObject(p.bag) && Number.isFinite(p.bag.minHeight))
@@ -195,6 +196,7 @@ export class KitLibrary {
         }
         entry.tags = (entry.tags ?? []).map(String)
         entry.notes = (entry.notes ?? []).map(String)
+        entry.name ||= entry.id.split('/').pop()!
         entry.set ??= ''
         entry.group ??= ''
         entry.kind ??= 'piece'
@@ -260,8 +262,9 @@ export class KitLibrary {
     if (!q) throw new KitError('Name a kit piece: its id as kit lists it.')
     const exact = byId.get(q)
     if (exact) return exact
-    const hits = [...byId.values()].filter((p) => p.id.endsWith(`/${q}`))
-    const broken = damaged.get(q) ?? (hits.length ? undefined : [...damaged.values()].find((d) => d.entry.id.endsWith(`/${q}`)))
+    // A damaged piece counts as a hit, so a short name never slides from it to another piece.
+    const hits = [...byId.values(), ...[...damaged.values()].map((d) => d.entry)].filter((p) => p.id.endsWith(`/${q}`))
+    const broken = damaged.get(q) ?? (hits.length === 1 ? damaged.get(hits[0].id) : undefined)
     if (broken) throw new KitError(broken.why)
     if (hits.length === 1) return hits[0]
     if (hits.length > 1) throw new KitError(`"${q}" fits ${hits.length} pieces: ${hits.slice(0, 8).map((p) => p.id).join(', ')}${hits.length > 8 ? ', ...' : ''}. Give the whole id.`)

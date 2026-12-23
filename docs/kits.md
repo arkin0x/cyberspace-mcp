@@ -45,7 +45,8 @@ what is missing. Install the kit again to mend it.
 The payloads sit in folders exactly as a workshop zip holds them (the same zip
 ONOSENDAI's workshop imports can carry `kit.json` beside them). A piece's id
 is its path without `.json`. A payload that is not valid SNO, or that places
-other objects (parts), is left out and listed.
+other objects (parts), or whose fields in `kit.json` have a form the tables
+below do not give, is left out and listed.
 
 `add` measures every payload itself: its bytes, vertex and face counts, its
 bounds, the bag height it needs and where its point may sit in that bag.

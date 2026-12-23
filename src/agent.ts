@@ -2658,6 +2658,10 @@ export class Agent {
       const objectWalks: string[] = []
       const pieces: Array<{ piece: string; name: string; turn: number; scale: number; bytes: number }> = []
       for (const e of contents.chest.entries ?? []) {
+        // One thing each, as place takes one: of two, one would be left out without a word.
+        const given = (['message', 'object', 'kit', 'key', 'item'] as const).filter((k) => (e as Record<string, unknown>)[k] !== undefined)
+        if (given.length > 1) throw new Refusal(`One chest entry gives ${given.join(' and ')}: give each thing an entry of its own.`)
+        if (!('kit' in e) && ['turn', 'scale'].some((k) => (e as Record<string, unknown>)[k] !== undefined)) throw new Refusal('turn and scale go with kit (a kit piece) in a chest entry; anything else is sealed as it is.')
         if ('message' in e) {
           const text = String(e.message)
           if (!text.trim()) throw new Refusal('A message in the chest is empty.')

@@ -2579,6 +2579,12 @@ export class Agent {
             const objectWalks = [];
             const pieces = [];
             for (const e of contents.chest.entries ?? []) {
+                // One thing each, as place takes one: of two, one would be left out without a word.
+                const given = ['message', 'object', 'kit', 'key', 'item'].filter((k) => e[k] !== undefined);
+                if (given.length > 1)
+                    throw new Refusal(`One chest entry gives ${given.join(' and ')}: give each thing an entry of its own.`);
+                if (!('kit' in e) && ['turn', 'scale'].some((k) => e[k] !== undefined))
+                    throw new Refusal('turn and scale go with kit (a kit piece) in a chest entry; anything else is sealed as it is.');
                 if ('message' in e) {
                     const text = String(e.message);
                     if (!text.trim())
