@@ -25,7 +25,8 @@ import { TICKS_PER_UNIT, readOpacity, ticksOf, toPayload, type ShardModel } from
 import { EYE_FIELD, EYE_REACH, drawnEye, eyeChosen, readEye, type Eye } from 'sno-core/eye'
 import { FACE_FIELD, FACE_MODES, drawnFace, readFace, type FaceMode } from 'sno-core/face'
 import { Budget, DAILY_BUDGET_FILE, DEFAULT_CAP_DAILY_SECONDS } from './budget.js'
-import { ACTION_KIND, chainTemplateProblem, hopTemplate, sidestepTemplate, spawnTemplate } from './chain/builder.js'
+import { ACTION_KIND, chainTemplateProblem, hopTemplate, sidestepTemplate, spawnTemplate, withBuilderNaming } from './chain/builder.js'
+import { Blocks } from './blocks/blocks.js'
 import { findDivergence } from './chain/divergence.js'
 import { CHAIN_RULES_REVISION, buildChain, chainStatus, newestSpawn, type ActionEvent } from './chain/events.js'
 import { Holders } from './chain/holders.js'
@@ -138,6 +139,12 @@ export interface AgentConfig {
   allowRespawn: boolean
   /** Tests: hidden objects sent a second by place_layout and hide (default OBJECTS_PER_SECOND). */
   objectsPerSecond?: number
+  /** Blocks (blocks/blocks.ts): the survey hold and the time a block takes, in ms, and the survey charge in seconds (tests). */
+  blocksHoldMs?: number
+  /** The gap between a batch survey's claims, in ms (tests). */
+  blocksClaimGapMs?: number
+  blocksDigMs?: number
+  blocksChargeSeconds?: number
   /** Tests: the fake network's WebSocket, a known calibration, shorter relay waits. */
   websocketImplementation?: unknown
   calibration?: Calibration
@@ -456,6 +463,8 @@ export class Agent {
   readonly deleteApprovals: DeleteApprovals
   /** The agent's own notes: what it built where, and why (notes.ts). */
   readonly notes: Notes
+  /** Survey, dig and build with blocks (blocks/blocks.ts): the builder key, the agent's layers, the bag, the survey charge. */
+  readonly blocks: Blocks
   /** Restores in flight, by trash entry: one at a time each (review of 485a2df). */
   private readonly restoring = new Map<string, Promise<void>>()
   calibration: Calibration
@@ -513,6 +522,8 @@ export class Agent {
         if (this.keeper.events.some((e) => e.id === event.id)) {
           this.keeper.markPublished(event.id, 'ok')
           this.holders.note(accepted)
+          // A move that names the builder key, taken by the canonical relay: the key is named from now on (DECK-0009 §4.2).
+          if (accepted.includes(normalizeURL(this.relays.canonical))) this.blocks.noteAccepted(event)
         }
         // A deletion of one of the agent's bags that the canonical relay took on a retry counts as done from then on (placed.ts).
         if (event.kind === 5 && accepted.includes(normalizeURL(this.relays.canonical))) {
@@ -525,6 +536,15 @@ export class Agent {
       guard: (event) => this.guardChainEvent(event),
     })
     this.keys = new KeyStore(dir)
+    this.blocks = new Blocks({
+      pubkey: this.pubkey, dir, relays: this.relays, outbox: this.outbox,
+      head: () => (this.keeper.head() ? this.keeper.place() : null),
+      // The operator's layers rank as a follow's: the agent's only follow (DECK-0009 §7.3).
+      operator: () => (this.operatorProblem() ? null : this.operatorOfProfile()),
+      sealToSelf: (text) => this.sealToSelf(text), openFromSelf: (payload) => this.openFromSelf(payload),
+      sign: (t) => this.sign(t), assertLock: (what) => held.assert(what), log: this.log,
+      holdMs: config.blocksHoldMs, claimGapMs: config.blocksClaimGapMs, digMs: config.blocksDigMs, chargeSeconds: config.blocksChargeSeconds,
+    })
     this.budget = new Budget(config.capCallSeconds, config.capSessionSeconds, {
       capDailySeconds: config.capDailySeconds ?? DEFAULT_CAP_DAILY_SECONDS,
       store: { read: () => dir.readJson<unknown>(DAILY_BUDGET_FILE, null), write: (r) => dir.writeJson(DAILY_BUDGET_FILE, r) },
@@ -1530,6 +1550,9 @@ export class Agent {
     const arrived = await this.landingRefusal(step, target, from, false)
     if (arrived) throw new Refusal(`${arrived} They arrived while the proof was computed, so it (${seconds.toFixed(1)} s of work) was discarded unsigned.`)
 
+    // The builder key, when one waits to be named, rides on this move (DECK-0009 §4.2): the chain rules never read it.
+    const naming = this.blocks.pendingNaming()
+    if (naming) template = withBuilderNaming(template, naming)
     const problem = chainTemplateProblem(template, this.pubkey)
     if (problem) throw new Error(`refusing to sign a malformed chain event: ${problem}`)
     // A cancel that came while the head was confirmed is honored here, the last moment before the signature (review of #72).
@@ -4079,6 +4102,30 @@ export class Agent {
       s.dropped.length ? `Dropped:\n${s.dropped.map((e) => `  ${e.event.id.slice(0, 8)}...: ${e.dropped}`).join('\n')}` : '',
     ].filter(Boolean).join('\n')
     return { text, data: { pending: s.pending.map(row), refused: s.refused.map(row), dropped: s.dropped.map(row), nextRetryMs: s.nextRetryMs, canonical: this.relays.canonical } }
+  }
+
+  // ---- blocks (blocks/blocks.ts) ----------------------------------------------
+
+  blocksStatus(): Promise<ToolResult> { return this.blocks.status() }
+
+  async surveyChunk(input: { at?: CoordinateInput; around?: boolean }): Promise<ToolResult> {
+    await this.refreshChain()
+    return this.blocks.surveyChunk(input)
+  }
+
+  async lookBlocks(): Promise<ToolResult> {
+    await this.refreshChain()
+    return this.blocks.lookBlocks()
+  }
+
+  async dig(input: { cells?: CoordinateInput[]; from?: CoordinateInput; direction?: { dx?: number; dy?: number; dz?: number }; length?: number }): Promise<ToolResult> {
+    await this.refreshChain()
+    return this.blocks.dig(input)
+  }
+
+  async placeBlocks(input: { block: number | string; cells?: CoordinateInput[]; from?: CoordinateInput; direction?: { dx?: number; dy?: number; dz?: number }; length?: number }): Promise<ToolResult> {
+    await this.refreshChain()
+    return this.blocks.placeBlocks(input)
   }
 
   /** Where the agent stands right now, without asking the relays. */

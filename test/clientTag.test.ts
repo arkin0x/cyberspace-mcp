@@ -96,6 +96,8 @@ describe('the client tag', () => {
       'prepared/gameItems.ts': /const e = finalizeEvent\(template, secretKey\)/,
       // Relay auth and wallet requests, signed with the wallet connection's own key, never the agent's.
       'nwc.ts': /finalizeEvent\(t, sk\)|finalizeEvent\(\{ kind: NWC_REQUEST_KIND,/,
+      // Block layers (kind 33339), signed by the builder key: a layer "MUST NOT carry ... a client tag" (DECK-0009 §5.1).
+      'blocks/blocks.ts': /const ev = finalizeEvent\(template, this\.builder\.secret\(\)\)/,
     }
     for (const file of sources(SRC)) {
       const name = relative(SRC, file)

@@ -25,6 +25,8 @@ import { NEARBY_SHARDS_MAX, NEARBY_SHARDS_SHOWN } from './nearby.js'
 import { SURVEYS_PER_MINUTE, SURVEY_THINGS_MAX, SURVEY_THINGS_SHOWN } from './survey.js'
 import { SURVEY_MAX_DEPTH, SURVEY_MIN_DEPTH } from './space/surveyKeys.js'
 import { ITEMS_KEPT } from './space/regionKeys.js'
+import { BLOCK_REACH, CELLS_PER_CALL, CHUNK_REACH } from './blocks/blocks.js'
+import { SURVEY_CHARGE_CHUNKS, SURVEY_CHARGE_SECONDS } from './blocks/state.js'
 
 /** The seven rules with no undo (agents note 6), as the resource carries them. */
 const FATAL_RULES = [
@@ -147,7 +149,7 @@ export const STARTER_TOOLS: readonly string[] = ['identity', 'whereami', 'look',
  */
 export const TOOL_NAMES: readonly string[] = [
   'identity', 'whereami', 'look', 'plan_hop', 'hop', 'station', 'board', 'ride', 'ride_status', 'say', 'listen', 'wait_for',
-  'find', 'survey', 'playtest', 'hide', 'items', 'drop_item', 'forge_item', 'seal_chest', 'seal_door', 'open_chest', 'comment', 'take', 'place', 'place_layout', 'placed', 'remove_placed',
+  'find', 'survey', 'playtest', 'hide', 'items', 'drop_item', 'forge_item', 'seal_chest', 'seal_door', 'open_chest', 'comment', 'take', 'place', 'place_layout', 'blocks', 'survey_chunk', 'look_blocks', 'dig', 'place_blocks', 'placed', 'remove_placed',
   'move_placed', 'constrain_placed', 'builds', 'build', 'build_add', 'build_rename', 'build_use', 'build_notes', 'notes', 'delete_build', 'trash', 'restore_build', 'set_avatar', 'publish_object', 'validate_object', 'render', 'scene', 'kit', 'kit_piece', 'check_layout', 'budget', 'outbox', 'inbox',
   'orders_waiting', 'follow_operator', 'roam', 'visit', 'wallet', 'message_operator', 'log_travel', 'wake_again', 'work_done',
 ]
@@ -730,6 +732,56 @@ export function createServer(agent: Agent, log: (line: string) => void = () => {
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
   }, async (args) => call(() => agent.placeLayout(args)))
+
+  // Blocks (DECK-0009; owner, 2026-12-27: "agents (cyberspace-mcp) can survey, dig, and build with blocks and materials").
+  const cellsArg = z.array(coordinate).min(1).max(CELLS_PER_CALL).optional().describe(`The cells, in order: offsets from where you stand ({ dx, dy, dz }, dx right, dy up, dz toward the black sun) as look_blocks gives them, or coordinates. Up to ${CELLS_PER_CALL}.`)
+  const lineArgs = {
+    from: coordinate.optional().describe('Instead of cells: the first cell of a straight line (an offset from where you stand).'),
+    direction: z.object({ dx: z.number().int().min(-1).max(1).optional(), dy: z.number().int().min(-1).max(1).optional(), dz: z.number().int().min(-1).max(1).optional() }).optional().describe('The line\'s step: one axis, +1 or -1 ({ "dx": 1 } is right).'),
+    length: z.number().int().min(1).max(32).optional().describe('How many cells the line runs (default 1).'),
+  }
+  const blockRules = `Within ${BLOCK_REACH} gibsons of where you stand, in a surveyed chunk; in sight by the block cursor's rule (a straight line from your eye that no block stops). A call stops at the first cell it may not touch and says why, keeping what it did before; a move during it stops it with nothing done. Each cell takes a quarter second. Never a cell another player's layer changed, and never a chunk in the home of a player who has built there.`
+
+  server.registerTool('blocks', {
+    title: 'Your blocks',
+    description: 'Your bag of blocks (the same synced bag ONOSENDAI shows a player: blocks you dug, less those you placed), whether your builder key is named (your blocks show to players only once it is; your next hop names it), and when your survey charge is ready. Reads your bag\'s record from the relays; changes nothing.',
+    inputSchema: {},
+    annotations: { readOnlyHint: true },
+  }, async () => call(() => agent.blocksStatus()))
+
+  server.registerTool('survey_chunk', {
+    title: 'Survey a chunk',
+    description: `SURVEY, as a player does in ONOSENDAI: reveal the ground of a chunk (32 gibsons a side) within ${CHUNK_REACH} gibsons of you, after the same 5-second hold, and read its survey card: the ground type, its hardness, and every kind of block it holds, rarest first, with how many are left, how many show and how many are buried. The card never says where a block lies: buried finds are reached by digging. With around: true, the ${SURVEY_CHARGE_CHUNKS} chunks round you at once (the 3x3x3 with yours in the middle, past the ${CHUNK_REACH}-gibson reach, as the Brawler's ULTRASURVEY), nearest first, each with a short card. Your survey is published as your block layer for each chunk, sealed to the chunk, and reveals the ground for everyone who comes. A chunk someone already surveyed shows its card at once and publishes nothing. Pace: one survey charge every ${SURVEY_CHARGE_SECONDS} s, half the Brawler's rate; one chunk or all ${SURVEY_CHARGE_CHUNKS} round you cost the same charge, so survey around you when you can. Needs your builder key named (your next hop names it).`,
+    inputSchema: {
+      at: coordinate.optional().describe('A place in the chunk: default the chunk you stand in.'),
+      around: z.boolean().optional().describe(`true: the ${SURVEY_CHARGE_CHUNKS} chunks round you on one charge, in place of one chunk.`),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  }, async (args) => call(() => agent.surveyChunk(args)))
+
+  server.registerTool('look_blocks', {
+    title: 'Look at the blocks round you',
+    description: `The blocks in sight within ${BLOCK_REACH} gibsons of you, by kind, rarest first, each as an offset [right, up, toward the black sun] from where you stand: what a player's block cursor can reach (a straight line from your eye that no block stops; clear blocks stop it too). Buried blocks are never listed. Use the offsets in dig and place_blocks. Reads the relays; changes nothing.`,
+    inputSchema: {},
+    annotations: { readOnlyHint: true },
+  }, async () => call(() => agent.lookBlocks()))
+
+  server.registerTool('dig', {
+    title: 'Dig blocks',
+    description: `MINE, as a player does: take blocks of the ground in sight into your bag, cell by cell (cells), or a straight tunnel (from, direction, length). ${blockRules} Each dug block opens the view behind it, so a tunnel goes one cell at a time; a cell out of sight is refused with the same answer whether a block is there or not. A block someone placed is stuck (it needs the Hammer). The change goes into your block layer for the chunk, one version per call; your bag's record is written after.`,
+    inputSchema: { cells: cellsArg, ...lineArgs },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+  }, async (args) => call(() => agent.dig(args)))
+
+  server.registerTool('place_blocks', {
+    title: 'Place blocks',
+    description: `PLACE, as a player does: put blocks from your bag onto the face of a block in sight, into open space, cell by cell (cells), or along a line (from, direction, length). ${blockRules} Not where you stand. Only blocks you hold: dig them first. The change goes into your block layer for the chunk, one version per call; your bag's record is written after.`,
+    inputSchema: {
+      block: z.union([z.number().int().min(1).max(254), z.string()]).describe('The block: its name as blocks lists it ("Gridstone") or its id.'),
+      cells: cellsArg, ...lineArgs,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+  }, async (args) => call(() => agent.placeBlocks(args)))
 
   /** How a placed thing is named, said once for the tools that take one (arkinox, 2026-10-20). */
   const targetWords = 'Which thing (required): "last" (the newest thing you placed or moved, of any type unless you give type; also "this" or "it"), its exact name as placed lists it (a shard\'s name, a message\'s first words, a key\'s or chest\'s name; never part of a name), or its id (at least 8 hex characters, as placed, hide or move_placed gave it). When a name fits several things the call is refused with the candidates and their ids; nothing is changed.'

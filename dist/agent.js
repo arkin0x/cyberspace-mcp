@@ -23,7 +23,8 @@ import { TICKS_PER_UNIT, readOpacity, ticksOf, toPayload } from 'sno-core/shards
 import { EYE_FIELD, EYE_REACH, drawnEye, eyeChosen, readEye } from 'sno-core/eye';
 import { FACE_FIELD, FACE_MODES, drawnFace, readFace } from 'sno-core/face';
 import { Budget, DAILY_BUDGET_FILE, DEFAULT_CAP_DAILY_SECONDS } from './budget.js';
-import { ACTION_KIND, chainTemplateProblem, hopTemplate, sidestepTemplate, spawnTemplate } from './chain/builder.js';
+import { ACTION_KIND, chainTemplateProblem, hopTemplate, sidestepTemplate, spawnTemplate, withBuilderNaming } from './chain/builder.js';
+import { Blocks } from './blocks/blocks.js';
 import { findDivergence } from './chain/divergence.js';
 import { CHAIN_RULES_REVISION, buildChain, chainStatus, newestSpawn } from './chain/events.js';
 import { Holders } from './chain/holders.js';
@@ -286,6 +287,8 @@ export class Agent {
     deleteApprovals;
     /** The agent's own notes: what it built where, and why (notes.ts). */
     notes;
+    /** Survey, dig and build with blocks (blocks/blocks.ts): the builder key, the agent's layers, the bag, the survey charge. */
+    blocks;
     /** Restores in flight, by trash entry: one at a time each (review of 485a2df). */
     restoring = new Map();
     calibration;
@@ -344,6 +347,9 @@ export class Agent {
                 if (this.keeper.events.some((e) => e.id === event.id)) {
                     this.keeper.markPublished(event.id, 'ok');
                     this.holders.note(accepted);
+                    // A move that names the builder key, taken by the canonical relay: the key is named from now on (DECK-0009 §4.2).
+                    if (accepted.includes(normalizeURL(this.relays.canonical)))
+                        this.blocks.noteAccepted(event);
                 }
                 // A deletion of one of the agent's bags that the canonical relay took on a retry counts as done from then on (placed.ts).
                 if (event.kind === 5 && accepted.includes(normalizeURL(this.relays.canonical))) {
@@ -357,6 +363,15 @@ export class Agent {
             guard: (event) => this.guardChainEvent(event),
         });
         this.keys = new KeyStore(dir);
+        this.blocks = new Blocks({
+            pubkey: this.pubkey, dir, relays: this.relays, outbox: this.outbox,
+            head: () => (this.keeper.head() ? this.keeper.place() : null),
+            // The operator's layers rank as a follow's: the agent's only follow (DECK-0009 §7.3).
+            operator: () => (this.operatorProblem() ? null : this.operatorOfProfile()),
+            sealToSelf: (text) => this.sealToSelf(text), openFromSelf: (payload) => this.openFromSelf(payload),
+            sign: (t) => this.sign(t), assertLock: (what) => held.assert(what), log: this.log,
+            holdMs: config.blocksHoldMs, claimGapMs: config.blocksClaimGapMs, digMs: config.blocksDigMs, chargeSeconds: config.blocksChargeSeconds,
+        });
         this.budget = new Budget(config.capCallSeconds, config.capSessionSeconds, {
             capDailySeconds: config.capDailySeconds ?? DEFAULT_CAP_DAILY_SECONDS,
             store: { read: () => dir.readJson(DAILY_BUDGET_FILE, null), write: (r) => dir.writeJson(DAILY_BUDGET_FILE, r) },
@@ -1390,6 +1405,10 @@ export class Agent {
         const arrived = await this.landingRefusal(step, target, from, false);
         if (arrived)
             throw new Refusal(`${arrived} They arrived while the proof was computed, so it (${seconds.toFixed(1)} s of work) was discarded unsigned.`);
+        // The builder key, when one waits to be named, rides on this move (DECK-0009 §4.2): the chain rules never read it.
+        const naming = this.blocks.pendingNaming();
+        if (naming)
+            template = withBuilderNaming(template, naming);
         const problem = chainTemplateProblem(template, this.pubkey);
         if (problem)
             throw new Error(`refusing to sign a malformed chain event: ${problem}`);
@@ -4164,6 +4183,24 @@ export class Agent {
             s.dropped.length ? `Dropped:\n${s.dropped.map((e) => `  ${e.event.id.slice(0, 8)}...: ${e.dropped}`).join('\n')}` : '',
         ].filter(Boolean).join('\n');
         return { text, data: { pending: s.pending.map(row), refused: s.refused.map(row), dropped: s.dropped.map(row), nextRetryMs: s.nextRetryMs, canonical: this.relays.canonical } };
+    }
+    // ---- blocks (blocks/blocks.ts) ----------------------------------------------
+    blocksStatus() { return this.blocks.status(); }
+    async surveyChunk(input) {
+        await this.refreshChain();
+        return this.blocks.surveyChunk(input);
+    }
+    async lookBlocks() {
+        await this.refreshChain();
+        return this.blocks.lookBlocks();
+    }
+    async dig(input) {
+        await this.refreshChain();
+        return this.blocks.dig(input);
+    }
+    async placeBlocks(input) {
+        await this.refreshChain();
+        return this.blocks.placeBlocks(input);
     }
     /** Where the agent stands right now, without asking the relays. */
     here() {

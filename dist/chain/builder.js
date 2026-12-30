@@ -218,6 +218,37 @@ function countTag(t, key) {
     return t.tags.filter((x) => x[0] === 'e' && x[3] === marker).length;
 }
 /**
+ * DECK-0009 §4.2: the move with a builder key named on it, `["builder", k]`
+ * and its index tag `["b", k]`, added after every tag the template already
+ * has. Only a hop or a sidestep the agent signs anyway carries them, so naming
+ * the key costs no signature of its own. The chain rules never read either
+ * tag (§4.5): the proof commits to the coordinates, the terrain and the
+ * previous id, never to the event's own tags, so the move is the same move.
+ * A template that already names a key is returned as it is.
+ */
+export function withBuilderNaming(t, builderPubkey) {
+    if (!HEX_64.test(builderPubkey))
+        throw new Error('a builder key is named by its 32-byte public key in lowercase hex');
+    const action = t.tags.find((x) => x[0] === 'A')?.[1];
+    if (t.kind !== ACTION_KIND || (action !== 'hop' && action !== 'sidestep'))
+        throw new Error('a builder key is named only on a hop or a sidestep this server signs');
+    if (t.tags.some((x) => x[0] === 'builder' || x[0] === 'b'))
+        return t;
+    return { ...t, tags: [...t.tags, ['builder', builderPubkey], ['b', builderPubkey]] };
+}
+/** Why a template's builder tags are malformed (DECK-0009 §4.2: each `builder` with its `b`, the same 64 hex), or null. */
+function builderTagsProblem(t) {
+    const named = t.tags.filter((x) => x[0] === 'builder').map((x) => x[1] ?? '');
+    const indexed = t.tags.filter((x) => x[0] === 'b').map((x) => x[1] ?? '');
+    if (named.length === 0 && indexed.length === 0)
+        return null;
+    if (named.some((k) => !HEX_64.test(k)))
+        return 'a builder tag does not name a 32-byte lowercase hex key';
+    if (named.length !== indexed.length || named.some((k) => indexed.filter((b) => b === k).length !== 1))
+        return 'every builder tag needs exactly one b tag with the same key beside it (DECK-0009 §4.2)';
+    return null;
+}
+/**
  * Why a template is not a well-formed chain event, or null. Checked before
  * every signature: exactly one A tag naming an action this module builds;
  * every tag the rules read exactly once with a value; the sector tags equal
@@ -273,7 +304,7 @@ export function chainTemplateProblem(t, pubkey) {
         if (got !== v)
             return `${k} says ${got} where C is in ${v}`;
     }
-    return null;
+    return builderTagsProblem(t);
 }
 /**
  * Why a ride's own tags are malformed, or null (DECK-0001 5.2, 5.6, 8). The
