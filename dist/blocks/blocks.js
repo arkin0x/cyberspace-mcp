@@ -53,6 +53,9 @@ export const SURVEY_HOLD_MS = 5000;
  * of 8), so 27 claims never trip it and the key checks after them answer.
  */
 export const CLAIM_GAP_MS = 400;
+/** The survey queue's back-off while nothing can move on: 5 s, doubling, at most 5 minutes. */
+const QUEUE_BACKOFF_S = 5;
+const QUEUE_BACKOFF_MAX_S = 300;
 /** How long a block takes to dig: about a fast player's clicking. */
 export const DIG_MS = 250;
 /** A chunk is surveyed and built in only with the chain's head within this many gibsons of its box (ONOSENDAI world.ts REACH). */
@@ -505,7 +508,8 @@ export class Blocks {
         const radius = queue ? 2 : 1;
         // The queue's work ends with a STOP or its own stop, even part way: claims already out stay out.
         const halted = () => !!queue && (!!this.deps.halted?.() || !this.queue.active());
-        let r = await this.read(center, radius);
+        // What to claim is decided from the 27 round the agent, never from the wider read the queue's cards come from.
+        let r = await this.read(center);
         if (!r.answered)
             throw new Refusal('The canonical relay did not answer, so who has surveyed those chunks is not known. Nothing was surveyed; try again in a moment.');
         // Nearest first, as ULTRASURVEY fills round you: your own chunk, the six faces, the twelve edges, the eight corners.
@@ -525,6 +529,7 @@ export class Blocks {
                 targets.push(n.chunk);
         }
         const made = new Set();
+        const refused = new Set();
         if (targets.length) {
             const charging = this.charge.refusal(now);
             if (charging)
@@ -541,15 +546,18 @@ export class Blocks {
                 if (halted())
                     break;
                 const why = await this.claimChunk(c, now);
-                if (why)
+                if (why) {
                     skipped.set(chunkId(c), `Not surveyed: ${why}.`);
+                    refused.add(chunkId(c));
+                }
                 else
                     made.add(chunkId(c));
             }
             if (made.size)
                 this.charge.spend(now);
-            r = await this.read(center, radius);
         }
+        if (targets.length || queue)
+            r = await this.read(center, radius);
         const rows = offsets.map((n) => {
             const id = chunkId(n.chunk);
             const v = r.views.get(id);
@@ -578,6 +586,7 @@ export class Blocks {
                 data: { surveyedNow: made.size, chunks: rows },
             },
             read: r,
+            refused,
         };
     }
     /**
@@ -707,31 +716,45 @@ export class Blocks {
         }
         if (this.charge.wait(this.now()) > 0)
             return;
+        const t = this.queueTrouble;
+        if (t && t.at === head.hex && this.now() < t.nextAt)
+            return;
         try {
             await this.one(async () => {
-                const { read } = await this.surveyAround({ only: new Set(reach.map((c) => c.id)) });
+                const { read, refused } = await this.surveyAround({ only: new Set(reach.map((c) => c.id)) });
                 if (!read.answered)
                     throw new Refusal('The canonical relay did not answer, so who has surveyed those chunks is not known.');
                 // Every card from the one read: each of the 27 has its neighbors in it.
+                let progressed = false;
+                let unanswered = 0;
                 for (const c of reach) {
                     const chunk = chunkFromId(c.id);
                     const v = read.views.get(c.id);
                     const closed = Blocks.chunkRefusal(v);
                     // A relay that did not answer for a key leaves the chunk waiting; only a real closure skips it.
-                    if (v.closed === 'unanswered')
+                    if (v.closed === 'unanswered') {
+                        unanswered++;
                         continue;
+                    }
                     if (closed) {
                         this.queue.mark(c.id, 'skipped', { why: closed });
+                        progressed = true;
                         continue;
                     }
                     if (v.surveyed) {
                         this.queue.mark(c.id, 'surveyed', { card: this.card(v, Blocks.hoodFor(read, chunk)) });
+                        progressed = true;
                         continue;
                     }
-                    // Not surveyed (its claim refused, or the queue stopped first): tried again, and given up after a few tries.
-                    if (this.queue.tried(c.id) >= QUEUE_TRIES)
+                    // Its claim refused: tried again, and given up after a few tries. A chunk a STOP left unclaimed was not tried.
+                    if (refused.has(c.id) && this.queue.tried(c.id) >= QUEUE_TRIES) {
                         this.queue.mark(c.id, 'skipped', { why: `not surveyed after ${QUEUE_TRIES} tries` });
+                        progressed = true;
+                    }
                 }
+                // Nothing moved on because the relay did not answer for a key: trouble, so it backs off and, if it lasts, wakes the model.
+                if (!progressed && unanswered)
+                    throw new Refusal(`${unanswered} queued chunk(s) round you cannot be checked right now: the canonical relay did not answer whether the builder keys of the blocks there are valid.`);
             });
             this.queueTrouble = null;
         }
@@ -739,10 +762,12 @@ export class Blocks {
             const msg = err instanceof Error ? err.message : String(err);
             const now = this.now();
             const same = this.queueTrouble?.message === msg;
-            this.queueTrouble = { message: msg, since: same ? this.queueTrouble.since : now, steps: same ? this.queueTrouble.steps + 1 : 1, wake: this.queueTrouble?.wake ?? null };
-            // The model is needed when the builder key is the trouble, or when the same trouble lasts (a minute and three steps).
+            const steps = same ? this.queueTrouble.steps + 1 : 1;
+            // Backing off while nothing can move on (5 s, doubling, at most 5 minutes); a move of the agent's tries again at once.
+            this.queueTrouble = { message: msg, since: same ? this.queueTrouble.since : now, steps, wake: this.queueTrouble?.wake ?? null, nextAt: now + Math.min(QUEUE_BACKOFF_S * 2 ** (steps - 1), QUEUE_BACKOFF_MAX_S), at: head.hex };
+            // The model is needed when the builder key itself is the trouble (not named, or retired; an unanswered check is a hiccup), or when the same trouble lasts (a minute and three steps).
             const t = this.queueTrouble;
-            if (!t.wake && (/builder key/.test(msg) || (t.steps >= 3 && now - t.since >= 60)))
+            if (!t.wake && (/builder key is not named|builder key was retired/.test(msg) || (t.steps >= 3 && now - t.since >= 60)))
                 t.wake = `stuck:${this.queue.file?.startedAt ?? 0}:${now}`;
             this.deps.log(`survey queue: ${msg}; tried again shortly`);
         }

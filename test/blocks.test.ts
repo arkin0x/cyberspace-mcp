@@ -318,24 +318,32 @@ describe('blocks', () => {
     const w = await agentBeside({ blocksQueueMs: 3_600_000, blocksClaimGapMs: 1 })
     expect((await w.call('survey_chunk')).isError).toBe(true)
     await w.agent.hop({ target: { dx: -1 } })
-    expect((await w.call('survey_queue', { radius: 1 })).isError).toBe(false)
     const blocks = w.agent.blocks as unknown as { sleep: (ms: number) => Promise<void>; now: () => number; read: () => Promise<unknown> }
+    const reads = vi.spyOn(blocks as unknown as { read: (c: unknown, radius?: number) => Promise<unknown> }, 'read')
+    expect((await w.call('survey_queue', { radius: 1 })).isError).toBe(false)
     // The operator's STOP lands in the gap after the first claim: the rest are never claimed.
     blocks.sleep = async (ms) => { if (ms === 1) w.agent.blocks.queue.stop() }
     await w.agent.blocks.pump()
     expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey)).toHaveLength(1)
     expect(w.agent.blocks.queueData()!.state).toBe('stopped')
+    // What to claim came from the 27 round the agent; only the cards from the wider read.
+    expect(reads.mock.calls.map((c) => c[1] ?? 1)).toEqual([1, 2])
+    reads.mockRestore()
+    // The chunks the STOP left unclaimed were never tried.
+    expect(w.agent.blocks.queue.file!.chunks.every((c) => !c.tries)).toBe(true)
     // A new queue whose steps keep failing the same way: after a minute and three steps the model is woken, once.
     blocks.sleep = async () => {}
     expect((await w.call('survey_queue', { radius: 1, replace: true })).isError).toBe(false)
     let t = nowSeconds()
     blocks.now = () => t
-    const spy = vi.spyOn(blocks, 'read').mockRejectedValue(new Refusal('the relay is down'))
-    for (let i = 0; i < 3; i++) { await w.agent.blocks.pump(); expect(w.agent.blocks.queueData()!.wake).toBeNull(); t += 10 }
+    // An unanswered key check is a hiccup, not a key problem: it does not wake the model at once.
+    const hiccup = 'The canonical relay did not answer whether your builder key is still valid, so nothing was changed. Try again in a moment.'
+    const spy = vi.spyOn(blocks, 'read').mockRejectedValue(new Refusal(hiccup))
+    for (let i = 0; i < 3; i++) { await w.agent.blocks.pump(); expect(w.agent.blocks.queueData()!.wake).toBeNull(); t += 20 }
     t += 60
     await w.agent.blocks.pump()
     const d = w.agent.blocks.queueData()!
-    expect(d).toMatchObject({ wake: 'stuck', problem: 'the relay is down' })
+    expect(d).toMatchObject({ wake: 'stuck', problem: hiccup })
     const ow = await w.agent.ordersWaiting()
     expect(ow.text).toMatch(/Survey queue stuck/)
     expect((ow.data.surveyQueue as { wakeKey: string }).wakeKey).toBe(d.wakeKey)
@@ -344,6 +352,7 @@ describe('blocks', () => {
     await w.agent.blocks.pump()
     expect(w.agent.blocks.queueData()!.wakeKey).toBe(d.wakeKey)
     spy.mockRestore()
+    t += 300
     await w.agent.blocks.pump()
     expect(w.agent.blocks.queueData()!.wake).not.toBe('stuck')
   }, 180_000)
@@ -438,11 +447,24 @@ describe('blocks', () => {
     // The survey queue the same: a chunk the relay did not answer for stays waiting, never skipped for good.
     expect((await w.call('survey_queue', { at: { dx: 5 }, radius: 0 })).isError).toBe(false)
     const spy2 = vi.spyOn(checks, 'ask').mockImplementation(async (f) => (f['#b'] ? null : real(f)))
+    const clock = w.agent.blocks as unknown as { now: () => number }
+    let t = nowSeconds()
+    clock.now = () => t
     await w.agent.blocks.pump()
+    expect(w.agent.blocks.queueData()).toMatchObject({ waiting: 1, skipped: 0, wake: null })
+    expect(w.agent.blocks.queueData()!.problem).toMatch(/cannot be checked right now/)
+    // It backs off (5 s, then 10, 20), and once it has lasted a minute and three steps the model is woken.
+    const readSpy = vi.spyOn(w.agent.blocks as unknown as { read: () => Promise<unknown> }, 'read')
+    await w.agent.blocks.pump()
+    expect(readSpy).not.toHaveBeenCalled()
+    for (const step of [5, 10, 20, 40]) { t += step; await w.agent.blocks.pump() }
+    expect(readSpy.mock.calls.length).toBeGreaterThanOrEqual(4)
+    readSpy.mockRestore()
+    expect(w.agent.blocks.queueData()).toMatchObject({ wake: 'stuck', waiting: 1 })
     spy2.mockRestore()
-    expect(w.agent.blocks.queueData()).toMatchObject({ waiting: 1, skipped: 0 })
+    t += 300
     await w.agent.blocks.pump()
-    expect(w.agent.blocks.queueData()).toMatchObject({ state: 'done', surveyed: 1 })
+    expect(w.agent.blocks.queueData()).toMatchObject({ state: 'done', surveyed: 1, wake: 'done', problem: null })
     // Answered again, the named layer counts.
     const again = await w.call('survey_chunk', { at: { dx: 5 } })
     expect(again.data.surveyedNow).toBe(false)
