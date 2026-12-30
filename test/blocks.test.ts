@@ -16,6 +16,7 @@ import { cellIndex, chunkKeys, decodePlane, encodePlane, groundOf, type ChunkBas
 import { LAYER_KIND, openLayer } from '../src/blocks/view.js'
 import { INVENTORY_KIND, openRecord, totalsOf } from '../src/blocks/inventory.js'
 import { keyOf, world, type World } from './hiddenWorld.js'
+import { Refusal } from '../src/tool.js'
 import { fakeHopProof } from './fakeHop.js'
 
 const CANON = 'wss://canon.test'
@@ -305,8 +306,46 @@ describe('blocks', () => {
     expect(text.match(/https:\/\/www\.onosendai\.tech\/C\/[0-9a-f]{64}/g)!.length).toBeGreaterThan(1)
     expect(text).not.toMatch(/not listed/)
     if (/showing/.test(text)) expect(text).toMatch(/\d+ showing, \d+ buried/)
-    // STOP-free stop: a stopped queue does nothing more.
-    expect((await w.call('survey_queue', { stop: true })).text).toMatch(/No survey queue is running/)
+    // A done queue nobody reported: a new one is refused unless it says to drop the cards.
+    const over = await w.call('survey_queue', { radius: 0 })
+    expect(over.isError).toBe(true)
+    expect(over.text).toMatch(/1?\d+ surveyed chunk\(s\) whose cards were not reported yet/)
+    expect((await w.call('survey_queue', { radius: 0, replace: true })).isError).toBe(false)
+    expect(w.agent.blocks.queueData()!.total).toBe(1)
+  }, 180_000)
+
+  it('stops a queue\'s charge part way on a STOP, and wakes the model when the queue is stuck', async () => {
+    const w = await agentBeside({ blocksQueueMs: 3_600_000, blocksClaimGapMs: 1 })
+    expect((await w.call('survey_chunk')).isError).toBe(true)
+    await w.agent.hop({ target: { dx: -1 } })
+    expect((await w.call('survey_queue', { radius: 1 })).isError).toBe(false)
+    const blocks = w.agent.blocks as unknown as { sleep: (ms: number) => Promise<void>; now: () => number; read: () => Promise<unknown> }
+    // The operator's STOP lands in the gap after the first claim: the rest are never claimed.
+    blocks.sleep = async (ms) => { if (ms === 1) w.agent.blocks.queue.stop() }
+    await w.agent.blocks.pump()
+    expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey)).toHaveLength(1)
+    expect(w.agent.blocks.queueData()!.state).toBe('stopped')
+    // A new queue whose steps keep failing the same way: after a minute and three steps the model is woken, once.
+    blocks.sleep = async () => {}
+    expect((await w.call('survey_queue', { radius: 1, replace: true })).isError).toBe(false)
+    let t = nowSeconds()
+    blocks.now = () => t
+    const spy = vi.spyOn(blocks, 'read').mockRejectedValue(new Refusal('the relay is down'))
+    for (let i = 0; i < 3; i++) { await w.agent.blocks.pump(); expect(w.agent.blocks.queueData()!.wake).toBeNull(); t += 10 }
+    t += 60
+    await w.agent.blocks.pump()
+    const d = w.agent.blocks.queueData()!
+    expect(d).toMatchObject({ wake: 'stuck', problem: 'the relay is down' })
+    const ow = await w.agent.ordersWaiting()
+    expect(ow.text).toMatch(/Survey queue stuck/)
+    expect((ow.data.surveyQueue as { wakeKey: string }).wakeKey).toBe(d.wakeKey)
+    // The same trouble keeps the same wake key: one wake. Once a step works, it is gone.
+    t += 10
+    await w.agent.blocks.pump()
+    expect(w.agent.blocks.queueData()!.wakeKey).toBe(d.wakeKey)
+    spy.mockRestore()
+    await w.agent.blocks.pump()
+    expect(w.agent.blocks.queueData()!.wake).not.toBe('stuck')
   }, 180_000)
 
   it('ignores a throwaway key\'s forged survey and tunnel: the chunk is unsurveyed and the buried block stays out of sight', async () => {
@@ -396,6 +435,14 @@ describe('blocks', () => {
     expect(row, batch.text).toBeDefined()
     expect(row!.total).toBeUndefined()
     expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey).every((e) => !e.tags.some((t) => t[0] === 'd' && t[1] === chunkKeys(C).lookupId))).toBe(true)
+    // The survey queue the same: a chunk the relay did not answer for stays waiting, never skipped for good.
+    expect((await w.call('survey_queue', { at: { dx: 5 }, radius: 0 })).isError).toBe(false)
+    const spy2 = vi.spyOn(checks, 'ask').mockImplementation(async (f) => (f['#b'] ? null : real(f)))
+    await w.agent.blocks.pump()
+    spy2.mockRestore()
+    expect(w.agent.blocks.queueData()).toMatchObject({ waiting: 1, skipped: 0 })
+    await w.agent.blocks.pump()
+    expect(w.agent.blocks.queueData()).toMatchObject({ state: 'done', surveyed: 1 })
     // Answered again, the named layer counts.
     const again = await w.call('survey_chunk', { at: { dx: 5 } })
     expect(again.data.surveyedNow).toBe(false)

@@ -772,12 +772,13 @@ export function createServer(agent: Agent, log: (line: string) => void = () => {
 
   server.registerTool('survey_queue', {
     title: 'Survey the chunks round a place',
-    description: `Queue the survey of the chunks round a place (a nebula, say): the chunks within radius of its chunk, optionally only those of at least min_hardness (see nebula). Between your turns the queue surveys every queued chunk your charge reaches from where you stand, the ${SURVEY_CHARGE_CHUNKS} round you on each charge (one every ${SURVEY_CHARGE_SECONDS} s), and reads each chunk's card. It never moves you: when the rest needs a hop, orders_waiting says where (surveyQueue) and your waker wakes you; hop there and it goes on. When all are surveyed, call survey_report. A new queue replaces the old one. With no arguments: where the queue stands. stop: true stops it.`,
+    description: `Queue the survey of the chunks round a place (a nebula, say): the chunks within radius of its chunk, optionally only those of at least min_hardness (see nebula). Between your turns the queue surveys every queued chunk your charge reaches from where you stand, the ${SURVEY_CHARGE_CHUNKS} round you on each charge (one every ${SURVEY_CHARGE_SECONDS} s), and reads each chunk's card. It never moves you: when the rest needs a hop, orders_waiting says where (surveyQueue) and your waker wakes you; hop there and it goes on. When all are surveyed, call survey_report. A new queue replaces the old one; over one whose cards were not reported yet it is refused unless replace: true. A STOP stops it, even part way through a charge. When it is stuck (your builder key not named, or the same trouble lasting a minute), orders_waiting says why and your waker wakes you. With no arguments: where the queue stands. stop: true stops it.`,
     inputSchema: {
       at: coordinate.optional().describe('A place in the middle chunk: default where you stand.'),
       radius: z.number().int().min(0).max(NEBULA_RADIUS_MAX).optional().describe('Chunks out from the middle: 1 (default) is the 27.'),
       min_hardness: z.number().int().min(0).max(8).optional().describe('Only chunks whose hardest cube is at least this hard (0 to 8; default 0, every chunk).'),
       stop: z.boolean().optional().describe('true: stop the queue. What it surveyed stays surveyed.'),
+      replace: z.boolean().optional().describe('true: start over a queue whose cards were not reported yet, dropping them.'),
     },
     annotations: { readOnlyHint: false, destructiveHint: false },
   }, async (args) => call(() => agent.surveyQueue(args)))

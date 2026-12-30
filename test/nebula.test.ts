@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { StateDir } from '../src/state/dir.js'
 import { chunkId, chunkPlus, groundOf, type ChunkBase } from '../src/blocks/ground.js'
-import { SurveyQueue, chunkHardness, chunksApart } from '../src/blocks/nebula.js'
+import { REPORT_MAX, SurveyQueue, chunkHardness, chunksApart, chunksRound, surveyReportText, type QueueFile } from '../src/blocks/nebula.js'
 
 const C: ChunkBase = { X: 3n << 60n, Y: 5n << 60n, Z: 7n << 60n, P: 0 }
 
@@ -62,5 +62,44 @@ describe('the survey queue', () => {
     expect(hard.every((c) => c.hardness >= 6)).toBe(true)
     q.stop()
     expect(q.file!.state).toBe('stopped')
+  })
+})
+
+describe('the survey report', () => {
+  const link = (id: string): string => `https://www.onosendai.tech/C/${id.replace(/[^0-9a-f]/g, '').padStart(64, '0').slice(0, 64)}`
+  const rich = { hardness: { max: 7, mean: 3.1, outOf: 8 }, finds: [1, 2, 3, 4, 5, 6].map((id) => ({ id, name: 'Voidpearl shard of length', left: 1234, showing: 34, buried: 1200 })) }
+  const plain = { hardness: { max: 2, mean: 1, outOf: 8 }, finds: [] }
+  const queue = (nRich: number, nPlain: number): QueueFile => ({
+    version: 1, middle: chunkId(C), radius: 2, minHardness: 0, startedAt: 1, state: 'done', nextSpot: null,
+    chunks: chunksRound(C, 2).slice(0, nRich + nPlain).map((n, i) => ({ id: chunkId(n.chunk), offset: n.offset, hardness: 7, state: 'surveyed' as const, card: { text: '', data: i < nRich ? rich : plain } })),
+  })
+
+  it('never goes past message_operator\'s 4,000 characters, and counts what it leaves out', () => {
+    for (const [r, p] of [[0, 1], [1, 0], [5, 5], [20, 0], [21, 0], [22, 0], [0, 125], [20, 105], [125, 0], [60, 65]]) {
+      const text = surveyReportText(queue(r, p), link, (id) => id)
+      expect(text.length, `${r} rich, ${p} plain`).toBeLessThanOrEqual(REPORT_MAX)
+      const listed = (text.match(/\[-?\d,-?\d,-?\d\] h\d/g) ?? []).length
+      const more = Number(/And (\d+) more not listed here\./.exec(text)?.[1] ?? 0)
+      expect(listed + more, `${r} rich, ${p} plain`).toBe(r + p)
+    }
+  })
+
+  it('fills to the edge: every size of a long report stays within the limit', () => {
+    for (let r = 0; r <= 125; r += 1) {
+      const text = surveyReportText(queue(r, 125 - r), link, (id) => id)
+      expect(text.length).toBeLessThanOrEqual(REPORT_MAX)
+    }
+  })
+
+  it('remembers tries and unreported cards', () => {
+    const q = new SurveyQueue(StateDir.open(mkdtempSync(join(tmpdir(), 'cyberspace-mcp-queue-'))))
+    const f = q.start(C, 0, 0, 1)
+    expect(q.tried(f.chunks[0].id)).toBe(1)
+    expect(q.tried(f.chunks[0].id)).toBe(2)
+    expect(q.unreported()).toBe(0)
+    q.mark(f.chunks[0].id, 'surveyed', { card: { text: '', data: plain } })
+    expect(q.unreported()).toBe(1)
+    q.reported()
+    expect(q.unreported()).toBe(0)
   })
 })

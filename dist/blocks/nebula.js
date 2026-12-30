@@ -145,6 +145,21 @@ export class SurveyQueue {
         q.nextSpot = best ? chunkId(best) : null;
         this.save();
     }
+    /** One more pass that left a chunk unsurveyed; how many now. */
+    tried(id) {
+        const c = this.q?.chunks.find((x) => x.id === id);
+        if (!c)
+            return 0;
+        c.tries = (c.tries ?? 0) + 1;
+        return c.tries;
+    }
+    /** Surveyed chunks whose cards no report has sent yet. */
+    unreported() {
+        const q = this.q;
+        if (!q || q.state === 'reported')
+            return 0;
+        return q.chunks.filter((c) => c.state === 'surveyed' && c.card).length;
+    }
     reported() {
         if (!this.q)
             return;
@@ -155,6 +170,69 @@ export class SurveyQueue {
         if (this.q)
             this.dir.writeJson(QUEUE_FILE, this.q);
     }
+}
+/** Passes that leave a chunk unsurveyed (its claim refused) before the queue gives it up. */
+export const QUEUE_TRIES = 3;
+// ---- the report --------------------------------------------------------------------------------------------------
+/** The most a survey report holds: message_operator's limit (operator.ts MAX_OPERATOR_MESSAGE). */
+export const REPORT_MAX = 4000;
+/** The chunks of a report with a link of their own (the richest), and the kinds of find listed for each. */
+export const REPORT_LINKS = 5;
+export const REPORT_FINDS = 4;
+/**
+ * The words of the one DM a survey report is: a link to the middle chunk,
+ * each chunk with finds by its offset (the richest with a link of their
+ * own), rarest first by `rank`, then the chunks of common rock; never more
+ * than REPORT_MAX characters, what does not fit counted on a last line kept
+ * room for from the start.
+ */
+export function surveyReportText(q, link, rank) {
+    const done = q.chunks.filter((c) => c.state === 'surveyed' && c.card);
+    const findsOf = (c) => (c.card.data.finds ?? []);
+    const rich = done.filter((c) => findsOf(c).length > 0).sort((a, b) => rank(findsOf(a)[0].id) - rank(findsOf(b)[0].id));
+    const plain = done.filter((c) => findsOf(c).length === 0);
+    const waiting = q.chunks.filter((c) => c.state === 'waiting').length;
+    const skipped = q.chunks.filter((c) => c.state === 'skipped').length;
+    const head = `Survey of ${q.chunks.length} chunk(s) round ${link(q.middle)}: ${done.length} surveyed${skipped ? `, ${skipped} skipped` : ''}${waiting ? `, ${waiting} not yet` : ''}. Each is surveyed for everyone now: walk in and dig. Chunks as [right, up, toward the black sun] from the middle one, h its hardness of 8; finds rarest first, how many left (buried). Never where a block lies.`;
+    const where = (c) => `[${c.offset.join(',')}]`;
+    const h = (c) => { const x = c.card.data.hardness; return x ? `h${x.max}` : 'plot'; };
+    const finds = (c) => {
+        const all = findsOf(c);
+        const top = all.slice(0, REPORT_FINDS).map((f) => `${f.name} ${f.left}${f.buried ? ` (${f.buried} buried)` : ''}`).join(', ');
+        return all.length > REPORT_FINDS ? `${top}, ${all.length - REPORT_FINDS} more kind(s)` : top;
+    };
+    const moreLine = (n) => `And ${n} more not listed here.`;
+    // Room for the last line from the start, sized for every chunk, so adding it never goes past the limit.
+    const reserve = 1 + moreLine(done.length).length;
+    let text = head;
+    let left = 0;
+    const fits = (more) => text.length + more.length + reserve <= REPORT_MAX;
+    rich.forEach((c, i) => {
+        const l = `\n${i < REPORT_LINKS ? `${link(c.id)} ` : ''}${where(c)} ${h(c)}: ${finds(c)}.`;
+        if (fits(l))
+            text += l;
+        else
+            left++;
+    });
+    if (plain.length) {
+        const header = `\nOnly common rock in ${plain.length} chunk(s):`;
+        let shown = 0;
+        if (fits(header + ` ${where(plain[0])} ${h(plain[0])}.`)) {
+            text += header;
+            for (const c of plain) {
+                const part = ` ${where(c)} ${h(c)},`;
+                if (!fits(part))
+                    break;
+                text += part;
+                shown++;
+            }
+            text = text.replace(/,$/, '.');
+        }
+        left += plain.length - shown;
+    }
+    if (left)
+        text += `\n${moreLine(left)}`;
+    return text;
 }
 /** The center of a chunk, as a place: where a hop to the chunk aims and where a report's link points. */
 export function chunkCenter(c) {

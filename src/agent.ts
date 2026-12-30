@@ -4132,7 +4132,7 @@ export class Agent {
   }
 
   /** Start, stop or show the survey queue (blocks/blocks.ts pump): it goes on between turns and never moves the agent. */
-  async surveyQueue(input: { at?: CoordinateInput; radius?: number; min_hardness?: number; stop?: boolean }): Promise<ToolResult> {
+  async surveyQueue(input: { at?: CoordinateInput; radius?: number; min_hardness?: number; stop?: boolean; replace?: boolean }): Promise<ToolResult> {
     await this.refreshChain()
     return this.blocks.surveyQueue(input)
   }
