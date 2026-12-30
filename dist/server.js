@@ -24,7 +24,7 @@ import { SURVEYS_PER_MINUTE, SURVEY_THINGS_MAX, SURVEY_THINGS_SHOWN } from './su
 import { SURVEY_MAX_DEPTH, SURVEY_MIN_DEPTH } from './space/surveyKeys.js';
 import { ITEMS_KEPT } from './space/regionKeys.js';
 import { BLOCK_REACH, CELLS_PER_CALL, CHUNK_REACH } from './blocks/blocks.js';
-import { DEFAULT_PACE } from './blocks/state.js';
+import { SURVEY_CHARGE_CHUNKS, SURVEY_CHARGE_SECONDS } from './blocks/state.js';
 /** The seven rules with no undo (agents note 6), as the resource carries them. */
 const FATAL_RULES = [
     'Never share a key between two running agents, and never hold a human\'s secret key. This server made its own key; there is no way to import another. A human\'s own chain moves here only through their remote signer, with their approval on every move.',
@@ -670,14 +670,17 @@ export function createServer(agent, log = () => { }, hooks = {}, options = {}) {
     const blockRules = `Within ${BLOCK_REACH} gibsons of where you stand, in a surveyed chunk; in sight by the block cursor's rule (a straight line from your eye that no block stops). A call stops at the first cell it may not touch and says why, keeping what it did before; a move during it stops it with nothing done. Each cell takes a quarter second. Never a cell another player's layer changed, and never a chunk in the home of a player who has built there.`;
     server.registerTool('blocks', {
         title: 'Your blocks',
-        description: 'Your bag of blocks (the same synced bag ONOSENDAI shows a player: blocks you dug, less those you placed), whether your builder key is named (your blocks show to players only once it is; your next hop names it), and how many new chunks the pace still allows this hour and today. Reads your bag\'s record from the relays; changes nothing.',
+        description: 'Your bag of blocks (the same synced bag ONOSENDAI shows a player: blocks you dug, less those you placed), whether your builder key is named (your blocks show to players only once it is; your next hop names it), and when your survey charge is ready. Reads your bag\'s record from the relays; changes nothing.',
         inputSchema: {},
         annotations: { readOnlyHint: true },
     }, async () => call(() => agent.blocksStatus()));
     server.registerTool('survey_chunk', {
         title: 'Survey a chunk',
-        description: `SURVEY, as a player does in ONOSENDAI: reveal the ground of a chunk (32 gibsons a side) within ${CHUNK_REACH} gibsons of you, after the same 5-second hold, and read its survey card: the ground type, its hardness, and every kind of block it holds, rarest first, with how many are left, how many show and how many are buried. The card never says where a block lies: buried finds are reached by digging. Your survey is published as your block layer for that chunk, sealed to the chunk, and reveals the ground for everyone who comes. A chunk someone already surveyed shows its card at once and publishes nothing. Pace: at most ${DEFAULT_PACE.perHour} new chunks an hour and ${DEFAULT_PACE.perDay} a day (surveyed, read or dug in), the pace the rare finds are tuned for; a chunk you began today stays free. Needs your builder key named (your next hop names it).`,
-        inputSchema: { at: coordinate.optional().describe('A place in the chunk: default the chunk you stand in.') },
+        description: `SURVEY, as a player does in ONOSENDAI: reveal the ground of a chunk (32 gibsons a side) within ${CHUNK_REACH} gibsons of you, after the same 5-second hold, and read its survey card: the ground type, its hardness, and every kind of block it holds, rarest first, with how many are left, how many show and how many are buried. The card never says where a block lies: buried finds are reached by digging. With around: true, the ${SURVEY_CHARGE_CHUNKS} chunks round you at once (the 3x3x3 with yours in the middle, past the ${CHUNK_REACH}-gibson reach, as the Brawler's ULTRASURVEY), nearest first, each with a short card. Your survey is published as your block layer for each chunk, sealed to the chunk, and reveals the ground for everyone who comes. A chunk someone already surveyed shows its card at once and publishes nothing. Pace: one survey charge every ${SURVEY_CHARGE_SECONDS} s, half the Brawler's rate; one chunk or all ${SURVEY_CHARGE_CHUNKS} round you cost the same charge, so survey around you when you can. Needs your builder key named (your next hop names it).`,
+        inputSchema: {
+            at: coordinate.optional().describe('A place in the chunk: default the chunk you stand in.'),
+            around: z.boolean().optional().describe(`true: the ${SURVEY_CHARGE_CHUNKS} chunks round you on one charge, in place of one chunk.`),
+        },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     }, async (args) => call(() => agent.surveyChunk(args)));
     server.registerTool('look_blocks', {

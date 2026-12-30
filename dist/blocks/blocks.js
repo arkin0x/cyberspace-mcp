@@ -9,6 +9,8 @@
 //   claim layer, then shows the survey card: what the chunk holds, rarest
 //   first, how many show and how many are buried, never where. A chunk
 //   someone already surveyed is shown at once, and nothing is published.
+//   With around: the 27 chunks round the agent on one charge, nearest first,
+//   past the reach rule, as the Brawler's ULTRASURVEY (one charge every 20 s).
 // - LOOK (look_blocks): the blocks in sight within the agent's reach, by the
 //   block cursor's own rule (sight.ts: a ray from the eye stops at the first
 //   block); a buried block is never listed.
@@ -27,9 +29,10 @@
 // retired, not muted, not dated ahead, the 64 authors. Stricter than a player,
 // by design: the agent never touches a cell any other layer changed, counted
 // or not; it leaves alone a chunk in the home of an author whose counted layer
-// is there (an empty home it cannot know); and it never mines a placed block. The pace guard (state.ts Pace) holds it to the pace
-// the rare finds are tuned for. The tools never compute or show the ground of
-// a chunk nobody has surveyed.
+// is there (an empty home it cannot know); and it never mines a placed block.
+// The survey charge (state.ts SurveyCharge; owner, 2026-12-30) holds its
+// surveying to half the Brawler's ULTRASURVEY rate. The tools never compute
+// or show the ground of a chunk nobody has surveyed.
 import { finalizeEvent } from 'nostr-tools/pure';
 import { normalizeURL } from 'nostr-tools/utils';
 import { encryptForRegion } from '../hidden/crypto.js';
@@ -37,7 +40,7 @@ import { parseCoordinate } from '../space/coords.js';
 import { Refusal } from '../tool.js';
 import { CELLS, LAYER_MAX_BYTES, NEWEST_GROUND_REVISION, OPEN_GROUND, blockName, cellIndex, chunkId, chunkKeys, chunkOf, decodePlane, encodePlane, groundOf, inHome, isMade, } from './ground.js';
 import { Hood, LAYER_KIND, chunkView, hoodChunks, newestPerBuilder, openLayer, serializedBytes } from './view.js';
-import { BuilderKey, DEFAULT_PACE, OwnLayers, Pace, UndoneLayers } from './state.js';
+import { BuilderKey, OwnLayers, SurveyCharge, SURVEY_CHARGE_CHUNKS, SURVEY_CHARGE_SECONDS, UndoneLayers } from './state.js';
 import { AUTHORS_MAX, BuilderChecks, CHECK_AUTHORS_MAX, FUTURE_SLACK_SECONDS } from './keys.js';
 import { inSight, placeableInSight } from './sight.js';
 import { Inventory } from './inventory.js';
@@ -63,7 +66,7 @@ export class Blocks {
     builder;
     own;
     undone;
-    pace;
+    charge;
     inventory;
     checks;
     /** The builder key last found fit to name (never retired), by namedOrRefuse. */
@@ -76,7 +79,7 @@ export class Blocks {
         this.builder = new BuilderKey(deps.dir);
         this.own = new OwnLayers(deps.dir);
         this.undone = new UndoneLayers(deps.dir);
-        this.pace = new Pace(deps.dir, deps.pace ?? DEFAULT_PACE);
+        this.charge = new SurveyCharge(deps.dir, deps.chargeSeconds ?? SURVEY_CHARGE_SECONDS);
         this.now = deps.now ?? (() => Math.floor(Date.now() / 1000));
         this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
         this.checks = new BuilderChecks(deps.relays, this.now);
@@ -250,8 +253,6 @@ export class Blocks {
             return 'That chunk was surveyed at a newer revision of the ground than this server reads. Update cyberspace-mcp to work there.';
         return null;
     }
-    /** The pace key of a chunk: its lookup id and plane (never its coordinate). */
-    static paceKey(c) { return `${chunkKeys(c).lookupId}:${c.P}`; }
     /**
      * The builder key, checked against the canonical relay before it is used or
      * named (§4.2, §4.4). Retired by name, or caught by an `all` retirement (one
@@ -319,6 +320,18 @@ export class Blocks {
         return !h || h.hex !== start.hex;
     }
     // ---- the card --------------------------------------------------------------------------------------------------
+    /** A chunk's ground and what it holds, rarest first, without where (the batch survey's row). */
+    counts(v) {
+        const n = new Map();
+        for (let o = 0; o < CELLS; o++) {
+            const id = v.values[o];
+            if (id !== 0 && !isMade(id))
+                n.set(id, (n.get(id) ?? 0) + 1);
+        }
+        const rows = [...n].map(([id, left]) => ({ id, name: blockName(id), left })).sort((a, b) => rankOf(a.id) - rankOf(b.id));
+        const f = v.ground?.facts ?? null;
+        return { ground: f ? GROUND_NAMES[f.family] ?? f.family : null, plot: v.baseRevision === OPEN_GROUND, revision: v.baseRevision, finds: rows.filter((x) => !COMMON.has(x.id)), total: rows.reduce((a, x) => a + x.left, 0) };
+    }
     /** The survey card of a chunk: its ground, hardness, and every kind it holds, rarest first; never where. */
     card(v, hood) {
         const counts = new Map();
@@ -366,13 +379,13 @@ export class Blocks {
         return { text, data: { ground, plot, revision: v.baseRevision, hardness, finds, common, total, minedByYou: mined } };
     }
     // ---- the tools -------------------------------------------------------------------------------------------------
-    /** blocks: the bag, the builder key, the pace. */
+    /** blocks: the bag, the builder key, the survey charge. */
     async status() {
         const read = await this.inventory.load();
         const totals = this.inventory.totals();
         const held = Object.entries(totals).filter(([k, n]) => /^\d+$/.test(k) && n > 0).map(([k, n]) => ({ id: Number(k), name: blockName(Number(k)), count: n })).sort((a, b) => rankOf(a.id) - rankOf(b.id));
         const now = this.now();
-        const left = this.pace.left(now);
+        const wait = this.charge.wait(now);
         const named = this.builder.named;
         const key = this.builder.pubkey;
         const lines = [
@@ -380,12 +393,47 @@ export class Blocks {
             read.status === 'unknown' ? `The bag's record on the relays could not be read (${read.why}); this shows what this server knows.` : '',
             this.inventory.unsynced ? 'Some changes to your bag are not on the relays yet; they are sent with your next block action.' : '',
             named ? 'Your builder key is named: your blocks show to players.' : key ? 'Your builder key is made but not named yet: your next hop names it.' : 'You have no builder key yet: survey_chunk makes one, and your next hop names it.',
-            `Pace: ${left.hour} new chunks left this hour, ${left.day} today (${this.pace.limits.perHour} an hour, ${this.pace.limits.perDay} a day).`,
+            wait ? `Survey charge: ready in ${wait} s (one survey, of one chunk or the 27 round you, every ${this.charge.seconds} s).` : `Survey charge: ready (one survey, of one chunk or the 27 round you, every ${this.charge.seconds} s).`,
         ].filter(Boolean);
-        return { text: lines.join('\n'), data: { held, builderKey: key, builderNamed: named, pace: { hour: left.hour, day: left.day, perHour: this.pace.limits.perHour, perDay: this.pace.limits.perDay }, bagRead: read.status, unsynced: this.inventory.unsynced } };
+        return { text: lines.join('\n'), data: { held, builderKey: key, builderNamed: named, surveyCharge: { readyIn: wait, everySeconds: this.charge.seconds, chunks: SURVEY_CHARGE_CHUNKS }, bagRead: read.status, unsynced: this.inventory.unsynced } };
     }
-    /** survey_chunk: SURVEY the chunk at a place (where the agent stands by default), or show its card if it is surveyed. */
+    /**
+     * Publish the agent's survey claim of a chunk nobody's claim counts in (the
+     * newest revision, as ONOSENDAI's first claim, §3.10). A claim the
+     * canonical relay refuses outright, and no relay took, is dropped and
+     * remembered as undone; its words are returned.
+     */
+    async claimChunk(c, now) {
+        const revision = NEWEST_GROUND_REVISION;
+        if (!groundOf(c, revision))
+            return 'claimed at a revision of the ground this server does not read';
+        const lookupId = chunkKeys(c).lookupId;
+        const prev = this.own.get(lookupId);
+        const entry = await this.signLayer(c, { revision, surveyed: now, changes: new Map() });
+        await this.deps.outbox.send(entry);
+        const refused = entry.refused?.[normalizeURL(this.deps.relays.canonical)];
+        if (refused && entry.accepted.length === 0) {
+            this.own.restore(lookupId, prev);
+            this.undone.note(entry.event.id, lookupId, entry.event.created_at);
+            this.deps.log(`survey layer ${entry.event.id.slice(0, 8)}... refused by the canonical relay (${refused}); the claim is dropped`);
+            return `the canonical relay refused it (${refused}) and no relay took it`;
+        }
+        return null;
+    }
+    /**
+     * survey_chunk: SURVEY the chunk at a place (where the agent stands by
+     * default), or, with `around`, the 27 chunks round the agent at once, as
+     * the Brawler's ULTRASURVEY does (past the reach rule). Either costs one
+     * survey charge (state.ts SurveyCharge: a single chunk a full charge, so a
+     * batch is the better use of it); a chunk already surveyed costs nothing
+     * and shows its card.
+     */
     surveyChunk(input) {
+        if (input.around) {
+            if (input.at !== undefined)
+                return Promise.reject(new Refusal('Give at, or around: true for the 27 chunks round you, not both.'));
+            return this.one(() => this.surveyAround());
+        }
         return this.one(async () => {
             const head = this.headOrRefuse();
             const at = input.at === undefined ? head : parseCoordinate(input.at, head);
@@ -394,11 +442,8 @@ export class Blocks {
             const c = chunkOf(at.position, at.plane);
             const reach = Blocks.toBox(head.position, c);
             if (reach > CHUNK_REACH)
-                throw new Refusal(`That chunk is ${reach} gibsons from you; you survey within ${CHUNK_REACH} of a chunk's walls, as a player does. hop closer first.`);
+                throw new Refusal(`That chunk is ${reach} gibsons from you; you survey one chunk within ${CHUNK_REACH} of its walls, as a player does. hop closer first, or survey the 27 chunks round you with around: true.`);
             const now = this.now();
-            const paced = this.pace.refusal(Blocks.paceKey(c), now);
-            if (paced)
-                throw new Refusal(paced);
             let r = await this.read(c);
             if (!r.answered)
                 throw new Refusal('The canonical relay did not answer, so who has surveyed that chunk is not known. Nothing was surveyed; try again in a moment.');
@@ -408,35 +453,91 @@ export class Blocks {
                 throw new Refusal(refused);
             let surveyed = false;
             if (!v.surveyed) {
+                const charging = this.charge.refusal(now);
+                if (charging)
+                    throw new Refusal(charging);
                 await this.namedOrRefuse();
                 // The same hold a player makes (5 s), then the claim, before anything about the ground is shown.
                 await this.sleep(this.deps.holdMs ?? SURVEY_HOLD_MS);
-                // Nobody's claim counts here, so the first claim is the newest revision, as ONOSENDAI's (§3.10).
-                const revision = NEWEST_GROUND_REVISION;
-                if (!groundOf(c, revision))
-                    throw new Refusal('That chunk was claimed at a revision of the ground this server does not read. Nothing was surveyed.');
                 if (this.moved(head))
                     throw new Refusal('You moved during the survey, so it was not finished. Nothing was published; ask again from where you stand.');
-                const lookupId = chunkKeys(c).lookupId;
-                const prev = this.own.get(lookupId);
-                const entry = await this.signLayer(c, { revision, surveyed: now, changes: new Map() });
-                await this.deps.outbox.send(entry);
-                const refused = entry.refused?.[normalizeURL(this.deps.relays.canonical)];
-                if (refused && entry.accepted.length === 0) {
-                    this.own.restore(lookupId, prev);
-                    this.undone.note(entry.event.id, lookupId, entry.event.created_at);
-                    this.deps.log(`survey layer ${entry.event.id.slice(0, 8)}... refused by the canonical relay (${refused}); the claim is dropped`);
-                    throw new Refusal(`The canonical relay refused your survey (${refused}), and no relay took it, so the chunk is not surveyed. Nothing was kept.`);
-                }
+                const why = await this.claimChunk(c, now);
+                if (why)
+                    throw new Refusal(`Your survey was not made: ${why}. The chunk is not surveyed, and nothing was kept.`);
+                this.charge.spend(now);
                 surveyed = true;
                 r = await this.read(c);
                 v = r.views.get(chunkId(c));
             }
-            this.pace.note(Blocks.paceKey(c), now);
             const card = this.card(v, r.hood);
             const by = surveyed ? 'Surveyed: the ground is revealed, for you and for everyone who comes here.' : v.own ? 'You surveyed this chunk before.' : 'Someone surveyed this chunk before you: it is yours to dig and build in at once.';
             return { text: `${by}\n${card.text}`, data: { surveyedNow: surveyed, ...card.data } };
         });
+    }
+    /** survey_chunk with around: the 27 chunks round the agent on one charge, nearest first, past the reach rule. */
+    async surveyAround() {
+        const head = this.headOrRefuse();
+        const center = chunkOf(head.position, head.plane);
+        const now = this.now();
+        let r = await this.read(center);
+        if (!r.answered)
+            throw new Refusal('The canonical relay did not answer, so who has surveyed those chunks is not known. Nothing was surveyed; try again in a moment.');
+        // Nearest first, as ULTRASURVEY fills round you: your own chunk, the six faces, the twelve edges, the eight corners.
+        const offsets = hoodChunks(center).map((n) => ({ ...n, far: Math.abs(n.dx) + Math.abs(n.dy) + Math.abs(n.dz) })).sort((a, b) => a.far - b.far);
+        const skipped = new Map();
+        const targets = [];
+        for (const n of offsets) {
+            const v = r.views.get(chunkId(n.chunk));
+            if (v.surveyed)
+                continue;
+            const no = Blocks.chunkRefusal(v);
+            if (no)
+                skipped.set(chunkId(n.chunk), no);
+            else
+                targets.push(n.chunk);
+        }
+        const made = new Set();
+        if (targets.length) {
+            const charging = this.charge.refusal(now);
+            if (charging)
+                throw new Refusal(charging);
+            await this.namedOrRefuse();
+            await this.sleep(this.deps.holdMs ?? SURVEY_HOLD_MS);
+            if (this.moved(head))
+                throw new Refusal('You moved during the survey, so it was not finished. Nothing was published; ask again from where you stand.');
+            for (const c of targets) {
+                const why = await this.claimChunk(c, now);
+                if (why)
+                    skipped.set(chunkId(c), `Not surveyed: ${why}.`);
+                else
+                    made.add(chunkId(c));
+            }
+            if (made.size)
+                this.charge.spend(now);
+            r = await this.read(center);
+        }
+        const rows = offsets.map((n) => {
+            const id = chunkId(n.chunk);
+            const v = r.views.get(id);
+            const offset = [n.dx, n.dy, n.dz];
+            const state = made.has(id) ? 'surveyed now' : skipped.has(id) ? 'skipped' : v.surveyed ? 'surveyed before' : 'not surveyed';
+            const facts = v.surveyed && !skipped.has(id) ? this.counts(v) : null;
+            return { offset, state, why: skipped.get(id) ?? null, ...(facts ?? {}) };
+        });
+        const line = (x) => {
+            const where = `[${x.offset.join(',')}]`;
+            if (x.state === 'skipped')
+                return `${where} skipped: ${x.why}`;
+            if (!('ground' in x))
+                return `${where} not surveyed.`;
+            const finds = (x.finds ?? []).map((f) => `${f.name} ${f.left}`).join(', ');
+            return `${where} ${x.state}: ${x.plot ? 'a plot (open ground)' : `${x.ground} ground, revision ${x.revision}`}; ${finds ? `finds ${finds}` : 'no finds'}; ${x.total} blocks.`;
+        };
+        const head2 = made.size ? `Surveyed ${made.size} chunk(s) round you on one charge; the next charge is ready in ${this.charge.seconds} s.` : targets.length ? 'No chunk was surveyed.' : 'Every chunk round you that can be surveyed already is: no charge spent.';
+        return {
+            text: `${head2} Chunks as offsets [right, up, toward the black sun] from yours, nearest first; survey_chunk on one chunk gives its full card (showing and buried).\n${rows.map(line).join('\n')}`,
+            data: { surveyedNow: made.size, chunks: rows },
+        };
     }
     /** look_blocks: the blocks in sight within reach, as the cursor reaches them. */
     lookBlocks() {
@@ -595,11 +696,6 @@ export class Blocks {
                     stopped = `[${at.join(',')}]: that cell is out of sight from where you stand. Dig toward it from a block in sight, or move`;
                     break;
                 }
-                const paced = this.pace.refusal(Blocks.paceKey(v.chunk), now);
-                if (paced && !touched.has(chunkId(v.chunk))) {
-                    stopped = `[${at.join(',')}]: ${paced}`;
-                    break;
-                }
                 const id = v.values[o];
                 if (id === 0) {
                     stopped = `[${at.join(',')}]: there is no block there`;
@@ -613,7 +709,6 @@ export class Blocks {
                     stopped = `[${at.join(',')}]: that is a block you placed; a placed block is stuck without the Hammer or the Compiler, and you hold neither`;
                     break;
                 }
-                this.pace.note(Blocks.paceKey(v.chunk), now);
                 const claim = this.claimOf(v, now);
                 claim.changes.set(o, 0);
                 v.values[o] = 0;
@@ -686,16 +781,10 @@ export class Blocks {
                     stopped = `[${at.join(',')}]: you cannot aim there: a block goes onto the face of a block in sight, into open space`;
                     break;
                 }
-                const paced = this.pace.refusal(Blocks.paceKey(v.chunk), now);
-                if (paced && !touched.has(chunkId(v.chunk))) {
-                    stopped = `[${at.join(',')}]: ${paced}`;
-                    break;
-                }
                 if (v.others.has(o)) {
                     stopped = `[${at.join(',')}]: another player changed that cell; it is never yours to fill`;
                     break;
                 }
-                this.pace.note(Blocks.paceKey(v.chunk), now);
                 const claim = this.claimOf(v, now);
                 const base = v.ground?.blocks[o] ?? 0;
                 // Back to the ground's own block is no change (§5.4, writing changes).

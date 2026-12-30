@@ -28,7 +28,7 @@ const running: World[] = []
 afterEach(async () => { while (running.length) await running.pop()!.stop() })
 
 async function agentBeside(config: Parameters<typeof world>[1] = {}, start: Place = START, urls: string[] = [CANON]): Promise<World> {
-  const w = await world(urls, { blocksHoldMs: 0, blocksDigMs: 0, ...config })
+  const w = await world(urls, { blocksHoldMs: 0, blocksDigMs: 0, blocksChargeSeconds: 0, ...config })
   running.push(w)
   const sk = keyOf(w)
   const at = nowSeconds() - 600
@@ -191,8 +191,8 @@ describe('blocks', () => {
     expect(none.text).toMatch(/holds no/)
   }, 120_000)
 
-  it('never touches another player\'s blocks, and the pace stops a new chunk', async () => {
-    const w = await agentBeside({ blocksPace: { perHour: 1, perDay: 68 } })
+  it('never touches another player\'s blocks, and the survey charge spaces surveys', async () => {
+    const w = await agentBeside({ blocksChargeSeconds: 600 })
     // The first block action makes the key; the next hop names it.
     expect((await w.call('blocks')).data.builderNamed).toBe(false)
     expect((await w.call('survey_chunk', { at: { dx: 5 } })).isError).toBe(true)
@@ -220,11 +220,41 @@ describe('blocks', () => {
     expect((dig.data.dug as unknown[]).length).toBe(0)
     expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey)).toHaveLength(0)
 
-    // The chunk the agent stands in is a second new chunk this hour: refused before anything is published.
-    const second = await w.call('survey_chunk')
+    // Showing a chunk someone surveyed cost nothing: the chunk the agent stands in is surveyed on the charge.
+    const first = await w.call('survey_chunk')
+    expect(first.data.surveyedNow, first.text).toBe(true)
+    // The next new chunk waits for the charge: refused before anything is published.
+    const second = await w.call('survey_chunk', { at: { dy: 17 } })
     expect(second.isError).toBe(true)
-    expect(second.text).toMatch(/1 new chunks in the last hour/)
-    expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey)).toHaveLength(0)
+    expect(second.text).toMatch(/survey charge is not ready/)
+    expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey)).toHaveLength(1)
+    expect((await w.call('blocks')).data.surveyCharge).toMatchObject({ everySeconds: 600, chunks: 27 })
+  }, 120_000)
+
+  it('surveys the 27 chunks round the agent on one charge, past the reach rule, as ULTRASURVEY does', async () => {
+    const w = await agentBeside({ blocksChargeSeconds: 600 })
+    expect((await w.call('survey_chunk', { around: true })).isError).toBe(true)
+    await w.agent.hop({ target: { dx: -1 } })
+    const s = await w.call('survey_chunk', { around: true })
+    expect(s.isError, s.text).toBe(false)
+    expect(s.data.surveyedNow).toBe(27)
+    const rows = s.data.chunks as Array<{ offset: number[]; state: string }>
+    expect(rows).toHaveLength(27)
+    expect(rows[0].offset).toEqual([0, 0, 0])
+    expect(rows.every((r) => r.state === 'surveyed now')).toBe(true)
+    expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey)).toHaveLength(27)
+    // The cards say what and how many, never where.
+    expect(s.text).not.toMatch(/[0-9a-f]{64}/)
+    expect(JSON.stringify(s.data)).not.toMatch(/"(x|y|z|at|position)"/)
+    // All surveyed: asked again, it spends nothing and publishes nothing.
+    const again = await w.call('survey_chunk', { around: true })
+    expect(again.isError, again.text).toBe(false)
+    expect(again.data.surveyedNow).toBe(0)
+    expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey)).toHaveLength(27)
+    // One of them, asked alone, shows its full card at once, with no charge.
+    const past = await w.call('survey_chunk', { at: { dy: 17 } })
+    expect(past.isError, past.text).toBe(false)
+    expect(past.data.surveyedNow).toBe(false)
   }, 120_000)
 
   it('ignores a throwaway key\'s forged survey and tunnel: the chunk is unsurveyed and the buried block stays out of sight', async () => {
@@ -277,7 +307,7 @@ describe('blocks', () => {
     w.relays[0].policy.refuse = (ev) => (ev.kind === LAYER_KIND ? 'blocked: not today' : null)
     const s = await w.call('survey_chunk', { at: { dx: 5 } })
     expect(s.isError).toBe(true)
-    expect(s.text).toMatch(/refused your survey/)
+    expect(s.text).toMatch(/survey was not made: the canonical relay refused it/)
     expect(w.agent.blocks.own.count()).toBe(0)
     w.relays[0].policy.refuse = () => null
     expect((await w.call('survey_chunk', { at: { dx: 5 } })).data.surveyedNow).toBe(true)

@@ -14,7 +14,7 @@ import slim from './fixtures/blocks-vectors-slim.json' with { type: 'json' }
 import { CELLS, cellIndex, chunkKeys, decodePlane, encodePlane, groundOf, groundSha256, type ChunkBase } from '../src/blocks/ground.js'
 import { Hood, HOOD, type ChunkView } from '../src/blocks/view.js'
 import { openRecord, sealRecord, totalsOf, withDevice, Inventory } from '../src/blocks/inventory.js'
-import { Pace } from '../src/blocks/state.js'
+import { SurveyCharge, SURVEY_CHARGE_CHUNKS, SURVEY_CHARGE_SECONDS } from '../src/blocks/state.js'
 import { inSight, placeableInSight } from '../src/blocks/sight.js'
 import { builderKeyValid } from '../src/blocks/keys.js'
 import { chainTemplateProblem, hopTemplate, spawnTemplate, withBuilderNaming } from '../src/chain/builder.js'
@@ -214,19 +214,20 @@ describe('the bag\'s record', () => {
   })
 })
 
-describe('the pace', () => {
-  it('lets 17 new chunks begin an hour and 68 a day, and a chunk begun today stays free', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'cyberspace-mcp-pace-'))
-    const pace = new Pace(StateDir.open(dir))
-    let t = 1_000_000
-    for (let i = 0; i < 17; i++) { expect(pace.refusal(`c${i}`, t)).toBeNull(); pace.note(`c${i}`, t) }
-    expect(pace.refusal('c17', t)).toMatch(/17 new chunks in the last hour/)
-    expect(pace.refusal('c3', t)).toBeNull()
-    for (let h = 1; h < 4; h++) { t += 3600; for (let i = 0; i < 17; i++) pace.note(`h${h}c${i}`, t) }
-    t += 3600
-    expect(pace.left(t).day).toBe(0)
-    expect(pace.refusal('new', t)).toMatch(/68 new chunks today/)
-    expect(pace.refusal('h3c0', t)).toBeNull()
+describe('the survey charge', () => {
+  it('is half the Brawler\'s ULTRASURVEY: one survey every 20 s, kept across restarts', () => {
+    expect(SURVEY_CHARGE_SECONDS).toBe(20)
+    expect(SURVEY_CHARGE_CHUNKS).toBe(27)
+    const dir = mkdtempSync(join(tmpdir(), 'cyberspace-mcp-charge-'))
+    const charge = new SurveyCharge(StateDir.open(dir))
+    const t = 1_000_000
+    expect(charge.refusal(t)).toBeNull()
+    charge.spend(t)
+    expect(charge.refusal(t + 5)).toMatch(/15 s left/)
+    // A restart keeps it.
+    const again = new SurveyCharge(StateDir.open(dir))
+    expect(again.wait(t + 19)).toBe(1)
+    expect(again.refusal(t + 20)).toBeNull()
   })
 })
 

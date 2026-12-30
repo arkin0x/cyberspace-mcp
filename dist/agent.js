@@ -287,7 +287,7 @@ export class Agent {
     deleteApprovals;
     /** The agent's own notes: what it built where, and why (notes.ts). */
     notes;
-    /** Survey, dig and build with blocks (blocks/blocks.ts): the builder key, the agent's layers, the bag, the pace. */
+    /** Survey, dig and build with blocks (blocks/blocks.ts): the builder key, the agent's layers, the bag, the survey charge. */
     blocks;
     /** Restores in flight, by trash entry: one at a time each (review of 485a2df). */
     restoring = new Map();
@@ -370,7 +370,7 @@ export class Agent {
             operator: () => (this.operatorProblem() ? null : this.operatorOfProfile()),
             sealToSelf: (text) => this.sealToSelf(text), openFromSelf: (payload) => this.openFromSelf(payload),
             sign: (t) => this.sign(t), assertLock: (what) => held.assert(what), log: this.log,
-            holdMs: config.blocksHoldMs, digMs: config.blocksDigMs, pace: config.blocksPace,
+            holdMs: config.blocksHoldMs, digMs: config.blocksDigMs, chargeSeconds: config.blocksChargeSeconds,
         });
         this.budget = new Budget(config.capCallSeconds, config.capSessionSeconds, {
             capDailySeconds: config.capDailySeconds ?? DEFAULT_CAP_DAILY_SECONDS,

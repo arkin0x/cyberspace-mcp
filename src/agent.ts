@@ -27,7 +27,6 @@ import { FACE_FIELD, FACE_MODES, drawnFace, readFace, type FaceMode } from 'sno-
 import { Budget, DAILY_BUDGET_FILE, DEFAULT_CAP_DAILY_SECONDS } from './budget.js'
 import { ACTION_KIND, chainTemplateProblem, hopTemplate, sidestepTemplate, spawnTemplate, withBuilderNaming } from './chain/builder.js'
 import { Blocks } from './blocks/blocks.js'
-import type { PaceLimits } from './blocks/state.js'
 import { findDivergence } from './chain/divergence.js'
 import { CHAIN_RULES_REVISION, buildChain, chainStatus, newestSpawn, type ActionEvent } from './chain/events.js'
 import { Holders } from './chain/holders.js'
@@ -140,10 +139,10 @@ export interface AgentConfig {
   allowRespawn: boolean
   /** Tests: hidden objects sent a second by place_layout and hide (default OBJECTS_PER_SECOND). */
   objectsPerSecond?: number
-  /** Blocks (blocks/blocks.ts): the survey hold and the time a block takes, in ms (tests), and the pace guard's limits. */
+  /** Blocks (blocks/blocks.ts): the survey hold and the time a block takes, in ms, and the survey charge in seconds (tests). */
   blocksHoldMs?: number
   blocksDigMs?: number
-  blocksPace?: PaceLimits
+  blocksChargeSeconds?: number
   /** Tests: the fake network's WebSocket, a known calibration, shorter relay waits. */
   websocketImplementation?: unknown
   calibration?: Calibration
@@ -462,7 +461,7 @@ export class Agent {
   readonly deleteApprovals: DeleteApprovals
   /** The agent's own notes: what it built where, and why (notes.ts). */
   readonly notes: Notes
-  /** Survey, dig and build with blocks (blocks/blocks.ts): the builder key, the agent's layers, the bag, the pace. */
+  /** Survey, dig and build with blocks (blocks/blocks.ts): the builder key, the agent's layers, the bag, the survey charge. */
   readonly blocks: Blocks
   /** Restores in flight, by trash entry: one at a time each (review of 485a2df). */
   private readonly restoring = new Map<string, Promise<void>>()
@@ -542,7 +541,7 @@ export class Agent {
       operator: () => (this.operatorProblem() ? null : this.operatorOfProfile()),
       sealToSelf: (text) => this.sealToSelf(text), openFromSelf: (payload) => this.openFromSelf(payload),
       sign: (t) => this.sign(t), assertLock: (what) => held.assert(what), log: this.log,
-      holdMs: config.blocksHoldMs, digMs: config.blocksDigMs, pace: config.blocksPace,
+      holdMs: config.blocksHoldMs, digMs: config.blocksDigMs, chargeSeconds: config.blocksChargeSeconds,
     })
     this.budget = new Budget(config.capCallSeconds, config.capSessionSeconds, {
       capDailySeconds: config.capDailySeconds ?? DEFAULT_CAP_DAILY_SECONDS,
@@ -4107,7 +4106,7 @@ export class Agent {
 
   blocksStatus(): Promise<ToolResult> { return this.blocks.status() }
 
-  async surveyChunk(input: { at?: CoordinateInput }): Promise<ToolResult> {
+  async surveyChunk(input: { at?: CoordinateInput; around?: boolean }): Promise<ToolResult> {
     await this.refreshChain()
     return this.blocks.surveyChunk(input)
   }

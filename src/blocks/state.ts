@@ -5,10 +5,9 @@
 // - the agent's own layers (blocks-layers.json): the claim and the changes
 //   of each chunk it built in, so a new version carries everything it does
 //   not change; the same content is on the relays, sealed to each chunk;
-// - the pace (blocks-pace.json): the chunks the agent began work in lately,
-//   for the pace guard. Bookkeeping for a limit, not player state: a fresh
-//   or deleted state directory starts the pace again (it guards an agent
-//   playing on, not someone who controls its files).
+// - the survey charge (blocks-pace.json): when the agent's next survey may
+//   be made. Bookkeeping for a limit, not player state: a fresh or deleted
+//   state directory starts it again.
 // - the undone layers (blocks-undone.json): versions the canonical relay
 //   refused and the agent undid, never taken back from another relay.
 // The bag itself syncs across devices (inventory.ts).
@@ -160,67 +159,46 @@ export class UndoneLayers {
   }
 }
 
-/** The pace guard's limits: new chunks begun in an hour and in a day. */
-export interface PaceLimits { perHour: number; perDay: number }
+/**
+ * The agent's survey pace (owner, 2026-12-30, on #122): HALF the Brawler's
+ * ULTRASURVEY rate. ULTRASURVEY surveys the 27 chunks round the ship (the
+ * 3x3x3, past the reach rule) on one 10-second charge (ships/SHIP-CAPABILITIES.md
+ * 3b; ONOSENDAI lib/ships/ultrasurvey.ts), so an agent surveys up to those 27
+ * chunks once every 20 seconds. "Brawler should be an advantage the player
+ * can gain." The one number to change if the owner lifts or moves the cap.
+ */
+export const SURVEY_CHARGE_SECONDS = 20
+/** The chunks one charge surveys: the 3x3x3 round the agent. */
+export const SURVEY_CHARGE_CHUNKS = 27
 
 /**
- * The rare band's curve assumes 17 chunks surveyed an hour of play (DECK-0009
- * reference code SURVEYS_PER_HOUR); the day is 4 hours of it.
+ * The survey charge: when the next survey that claims a new chunk may be
+ * made. One charge pays for one survey, of one chunk or of the whole 3x3x3
+ * at once. Kept in the state directory (blocks-pace.json) across restarts:
+ * a fresh or deleted state directory starts it again (it guards an agent
+ * playing on, not someone who controls its files).
  */
-export const DEFAULT_PACE: PaceLimits = { perHour: 17, perDay: 68 }
+export class SurveyCharge {
+  private readyAt: number
 
-const HOUR = 3600
-const DAY = 86_400
-
-export class Pace {
-  private began: Record<string, number>
-
-  constructor(private readonly dir: StateDir, readonly limits: PaceLimits = DEFAULT_PACE) {
-    const f = dir.readJson<{ version?: number; began?: Record<string, number> } | null>(PACE_FILE, null)
-    this.began = f?.version === 1 && f.began && typeof f.began === 'object' ? f.began : {}
+  constructor(private readonly dir: StateDir, readonly seconds: number = SURVEY_CHARGE_SECONDS) {
+    const f = dir.readJson<{ version?: number; readyAt?: unknown } | null>(PACE_FILE, null)
+    this.readyAt = f?.version === 2 && typeof f.readyAt === 'number' ? f.readyAt : 0
   }
 
-  private live(now: number): Array<[string, number]> {
-    return Object.entries(this.began).filter(([, t]) => now - t < DAY)
+  /** Seconds until the charge is ready (0: ready now). */
+  wait(now: number): number { return Math.max(0, this.readyAt - now) }
+
+  /** Why a survey may not be made now, or null. */
+  refusal(now: number): string | null {
+    const w = this.wait(now)
+    if (w === 0) return null
+    return `Your survey charge is not ready: ${w} s left. An agent surveys up to the 27 chunks round it (survey_chunk with around: true) once every ${this.seconds} s, half the Brawler's ULTRASURVEY rate. Nothing was surveyed; ask again then.`
   }
 
-  /** Whether work in this chunk is free now: begun in the last day. */
-  counted(chunk: string, now: number): boolean {
-    const t = this.began[chunk]
-    return t !== undefined && now - t < DAY
+  /** A survey was made now: the next charge is ready in `seconds`. */
+  spend(now: number): void {
+    this.readyAt = now + this.seconds
+    this.dir.writeJson(PACE_FILE, { version: 2, readyAt: this.readyAt })
   }
-
-  /** What is left: new chunks this hour and today, and when the next frees up. */
-  left(now: number): { hour: number; day: number; hourFreesAt: number | null; dayFreesAt: number | null } {
-    const live = this.live(now).map(([, t]) => t).sort((a, b) => a - b)
-    const inHour = live.filter((t) => now - t < HOUR)
-    return {
-      hour: Math.max(0, this.limits.perHour - inHour.length),
-      day: Math.max(0, this.limits.perDay - live.length),
-      hourFreesAt: inHour.length >= this.limits.perHour ? inHour[inHour.length - this.limits.perHour] + HOUR : null,
-      dayFreesAt: live.length >= this.limits.perDay ? live[live.length - this.limits.perDay] + DAY : null,
-    }
-  }
-
-  /** Why work may not begin in a new chunk now, or null; a chunk already counted is always free. */
-  refusal(chunk: string, now: number): string | null {
-    if (this.counted(chunk, now)) return null
-    const l = this.left(now)
-    if (l.day === 0) return `You have begun work in ${this.limits.perDay} new chunks today, the most an agent may (the pace the rare finds are tuned for: about 4 hours of a player's surveying a day). Work in chunks you began today is still open; a new chunk frees up in ${minutes(l.dayFreesAt! - now)}.`
-    if (l.hour === 0) return `You have begun work in ${this.limits.perHour} new chunks in the last hour, the most an agent may (the pace a player surveys at, which the rare finds are tuned for). Work in chunks you began this hour is still open; a new chunk frees up in ${minutes(l.hourFreesAt! - now)}.`
-    return null
-  }
-
-  /** Count a chunk as begun now (once a day). */
-  note(chunk: string, now: number): void {
-    if (this.counted(chunk, now)) return
-    const kept = Object.fromEntries(this.live(now))
-    this.began = { ...kept, [chunk]: now }
-    this.dir.writeJson(PACE_FILE, { version: 1, began: this.began })
-  }
-}
-
-function minutes(s: number): string {
-  const m = Math.max(1, Math.ceil(s / 60))
-  return m >= 90 ? `about ${Math.round(m / 60)} h` : `${m} min`
 }
