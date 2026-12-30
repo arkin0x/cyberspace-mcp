@@ -46,10 +46,11 @@ const layersOn = (w: World): NostrEvent[] => w.relays[0].all().filter((e) => e.k
 /**
  * Another player's layer in the chunk: surveyed at revision 5, with these
  * cells changed. `named`: its builder key named on one of the author's own
- * moves (seeded beside it), so it counts; otherwise a throwaway forgery that
- * never counts.
+ * moves (seeded beside it), so it counts; 'retired': named, then retired by
+ * name on a later move (void: ignored, as ONOSENDAI ignores it); false: a
+ * throwaway forgery named nowhere.
  */
-async function othersLayer(w: World, changes: Map<number, number>, surveyed: number, named: boolean): Promise<void> {
+async function othersLayer(w: World, changes: Map<number, number>, surveyed: number, named: boolean | 'retired'): Promise<void> {
   const builder = generateSecretKey()
   const authorSk = generateSecretKey()
   const author = getPublicKey(authorSk)
@@ -59,6 +60,7 @@ async function othersLayer(w: World, changes: Map<number, number>, surveyed: num
   if (named) {
     const k = getPublicKey(builder)
     w.relays[0].seed(signEvent({ kind: 3333, created_at: surveyed - 60, content: '', tags: [['A', 'hop'], ['builder', k], ['b', k]] }, authorSk))
+    if (named === 'retired') w.relays[0].seed(signEvent({ kind: 3333, created_at: surveyed - 30, content: '', tags: [['A', 'hop'], ['builder-retire', k], ['R', k]] }, authorSk))
   }
 }
 
@@ -222,25 +224,67 @@ describe('blocks', () => {
     expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey)).toHaveLength(0)
   }, 120_000)
 
-  it('does not count a forged survey or a forged tunnel: the chunk is unsurveyed, the buried block stays out of sight', async () => {
+  it('closes a chunk to agents when a claim there does not count: a forged survey or tunnel changes nothing', async () => {
     const { y, z } = solidRow()
     const w = await namedAt(y, z)
     // A throwaway key, named nowhere, claims the chunk and carves a tunnel from the face to the fourth cell in.
     await othersLayer(w, new Map([[cellIndex(0, y, z), 0], [cellIndex(1, y, z), 0], [cellIndex(2, y, z), 0]]), nowSeconds() - 3600, false)
     const s = await w.call('survey_chunk', { at: { dx: 5 } })
+    expect(s.isError).toBe(true)
+    expect(s.text).toMatch(/closed to agents/)
+    // Nothing is published, nothing in reach is listed, and the buried block cannot be dug.
+    expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey)).toHaveLength(0)
+    const look = await w.call('look_blocks')
+    expect(look.isError).toBe(true)
+    expect(look.text).toMatch(/closed to agents/)
+    const deep = await w.call('dig', { cells: [{ dx: 5, dy: 0, dz: 0 }] })
+    expect(deep.isError).toBe(true)
+    expect((await w.call('blocks')).data.held).toEqual([])
+  }, 120_000)
+
+  it('ignores a claim whose key was retired, as ONOSENDAI does: the chunk is unsurveyed and open', async () => {
+    const { y, z } = solidRow()
+    const w = await namedAt(y, z)
+    await othersLayer(w, new Map([[cellIndex(0, y, z), 0]]), nowSeconds() - 3600, 'retired')
+    const s = await w.call('survey_chunk', { at: { dx: 5 } })
     expect(s.isError, s.text).toBe(false)
     expect(s.data.surveyedNow).toBe(true)
-    // The ground is whole for the agent: the face block is there, but the forger's cells are never its to touch.
-    const look = await w.call('look_blocks')
-    const listed = (look.data.kinds as Array<{ at: number[][] }>).flatMap((k) => k.at.map((a) => a.join(',')))
-    expect(listed).not.toContain('5,0,0')
-    expect(listed).not.toContain('2,0,0')
-    expect(look.data.othersBlocks).toBeGreaterThan(0)
-    const deep = await w.call('dig', { cells: [{ dx: 5, dy: 0, dz: 0 }] })
-    expect(deep.data.stopped).toMatch(/out of sight/)
+    // The retired layer's cell is still never the agent's to touch.
     const face = await w.call('dig', { cells: [{ dx: 2, dy: 0, dz: 0 }] })
     expect(face.data.stopped).toMatch(/another player's work/)
+  }, 120_000)
+
+  it('refuses when the relay does not answer for a builder key in the chunk', async () => {
+    const { y, z } = solidRow()
+    const w = await namedAt(y, z)
+    await othersLayer(w, new Map([[cellIndex(0, y, z), 0]]), nowSeconds() - 3600, true)
+    const checks = w.agent.blocks.checks as unknown as { ask: (f: Record<string, unknown>) => Promise<unknown> }
+    const real = checks.ask.bind(checks)
+    // Every b question times out; the R questions and the layers answer.
+    const spy = vi.spyOn(checks, 'ask').mockImplementation(async (f) => (f['#b'] ? null : real(f)))
+    const s = await w.call('survey_chunk', { at: { dx: 5 } })
+    spy.mockRestore()
+    expect(s.isError).toBe(true)
+    expect(s.text).toMatch(/cannot be checked right now/)
+    expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey)).toHaveLength(0)
+    // Answered again, the named layer counts.
+    const again = await w.call('survey_chunk', { at: { dx: 5 } })
+    expect(again.data.surveyedNow).toBe(false)
+  }, 120_000)
+
+  it('undoes a dig the canonical relay refuses for good, and puts the bag back', async () => {
+    const { y, z } = solidRow()
+    const w = await namedAt(y, z)
+    expect((await w.call('survey_chunk', { at: { dx: 5 } })).data.surveyedNow).toBe(true)
+    w.relays[0].policy.refuse = (ev) => (ev.kind === LAYER_KIND ? 'blocked: not today' : null)
+    const dug = await w.call('dig', { cells: [{ dx: 2, dy: 0, dz: 0 }] })
+    expect(dug.text).toMatch(/refused 1 layer/)
     expect((await w.call('blocks')).data.held).toEqual([])
+    w.relays[0].policy.refuse = () => null
+    // The cell is still the ground's: it digs once the relay takes layers again.
+    const again = await w.call('dig', { cells: [{ dx: 2, dy: 0, dz: 0 }] })
+    expect((again.data.dug as unknown[]).length).toBe(1)
+    expect(((await w.call('blocks')).data.held as Array<{ count: number }>)[0].count).toBe(1)
   }, 120_000)
 
   it('sees by line of sight: a block over a cave that opens far away is neither listed nor dug', async () => {
@@ -325,5 +369,28 @@ describe('blocks', () => {
     expect(t.text).toMatch(/builder key was retired/)
     expect(w.agent.blocks.builder.pubkey).not.toBe(old)
     expect(w.agent.blocks.builder.named).toBe(false)
+  }, 120_000)
+
+  it('never names again a key an all retirement voided: it is set aside and a new key is named', async () => {
+    const { y, z } = solidRow()
+    const w = await namedAt(y, z)
+    const old = w.agent.blocks.builder.pubkey!
+    expect((await w.call('survey_chunk', { at: { dx: 5 } })).data.surveyedNow).toBe(true)
+    // Another device of the agent's retired all its builder keys after this one was named.
+    w.relays[0].seed(signEvent({ kind: 3333, created_at: nowSeconds() + 1, content: '', tags: [['A', 'hop'], ['builder-retire', 'all'], ['R', 'all']] }, keyOf(w)))
+    w.agent.blocks.checks.forget(w.agent.pubkey, old)
+    const t = await w.call('dig', { cells: [{ dx: 2, dy: 0, dz: 0 }] })
+    expect(t.isError).toBe(true)
+    expect(t.text).toMatch(/retired all your builder keys/)
+    const fresh = w.agent.blocks.builder.pubkey!
+    expect(fresh).not.toBe(old)
+    expect(w.agent.blocks.builder.named).toBe(false)
+    expect(w.agent.blocks.pendingNaming()).toBe(fresh)
+    // The next hop names the new key, never the old one.
+    await w.agent.hop({ target: { dx: -1 } })
+    const named = w.relays[0].all().filter((e) => e.kind === 3333 && e.pubkey === w.agent.pubkey).flatMap((e) => e.tags.filter((t) => t[0] === 'builder').map((t) => t[1]))
+    expect(named.filter((k) => k === old)).toHaveLength(1)
+    expect(named).toContain(fresh)
+    expect(w.agent.blocks.builder.named).toBe(true)
   }, 120_000)
 })

@@ -64,10 +64,12 @@ function rayReaches(blockAt: BlockAt, toward: readonly [number, number, number],
     if (at > max) return false
     c[a] += step[a]
     tMax[a] += tDelta[a]
-    if (c[0] === t[0] && c[1] === t[1] && c[2] === t[2]) return true
     const id = blockAt(c[0], c[1], c[2])
+    // The eye's own liquid is passed through until open space, never aimed at (aimTest).
+    const swum = id !== 0 && !out && id === eye
+    if (c[0] === t[0] && c[1] === t[1] && c[2] === t[2] && !swum) return true
     if (id === 0) { out = true; continue }
-    if (LIQUID_IDS.has(id) && !out && id === eye) continue
+    if (swum) continue
     return false
   }
   return false
@@ -75,7 +77,8 @@ function rayReaches(blockAt: BlockAt, toward: readonly [number, number, number],
 
 /** Whether the cell at offset `t` from the eye's cell is in sight: some ray reaches it before any block, within `max`. */
 export function inSight(blockAt: BlockAt, t: readonly [number, number, number], max: number): boolean {
-  if (t[0] === 0 && t[1] === 0 && t[2] === 0) return true
+  // The eye's own cell: a block there is what the cursor takes at once; the liquid the eye is in, never.
+  if (t[0] === 0 && t[1] === 0 && t[2] === 0) return !LIQUID_IDS.has(blockAt(0, 0, 0))
   for (const p of aimPoints(t)) if (rayReaches(blockAt, p, t, max)) return true
   return false
 }

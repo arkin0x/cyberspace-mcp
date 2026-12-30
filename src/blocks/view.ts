@@ -113,6 +113,14 @@ export interface ChunkView {
   ownOtherKeys: number
   /** How many other authors' layers were read here. */
   authors: number
+  /**
+   * Why the chunk is closed to the agent, or null: 'unanswered' when the
+   * relay did not answer for the key of some author with a layer here;
+   * 'claimed' when a layer that does not count (and was not voided by a
+   * retirement) claims this plane, so players may see a ground the agent
+   * cannot. Set by the reader (blocks.ts read).
+   */
+  closed: 'unanswered' | 'claimed' | null
 }
 
 /** A layer as the Stack reads it for one plane. */
@@ -171,6 +179,7 @@ export function chunkView(c: ChunkBase, layers: readonly OpenedLayer[], unchecke
     chunk: c, surveyed: ground !== null, baseRevision: base, unreadable, ground, values, others, own: own.plane, homeOf,
     ownOtherKeys: [...layers, ...unchecked].filter((l) => l.author === me && l.builder !== own.builder).length,
     authors: new Set(layers.filter((l) => l.author !== me).map((l) => l.author)).size,
+    closed: null,
   }
 }
 

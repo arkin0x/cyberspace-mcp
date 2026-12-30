@@ -74,11 +74,12 @@ export class BuilderChecks {
         }
         if (want.length === 0)
             return out;
-        const unknown = { status: 'unknown', retiredByName: false, retiredByAll: false };
-        const done = (facts) => {
+        const done = (facts, lastAll) => {
             for (const k of want) {
-                const f = facts.get(k) ?? unknown;
-                this.keys.set(`${author}|${k}`, { facts: f, at: now });
+                const f = facts.get(k) ?? { status: 'unanswered', retiredByName: false, lastAll };
+                // An unanswered question is never kept: the next check asks again.
+                if (f.status !== 'unanswered')
+                    this.keys.set(`${author}|${k}`, { facts: f, at: now });
                 out.set(k, f);
             }
             return out;
@@ -90,40 +91,50 @@ export class BuilderChecks {
         for (const values of [want, ['all']]) {
             const got = await this.ask({ kinds: [ACTION], authors: [author], '#R': values });
             if (!got)
-                return done(new Map());
+                return done(new Map(), null);
             retirements.push(...own(got));
         }
+        let lastAll = null;
+        for (const e of retirements)
+            if (e.tags.some((t) => t[0] === 'builder-retire' && t[1] === 'all'))
+                lastAll = Math.max(lastAll ?? e.created_at, e.created_at);
         const facts = new Map();
         const byName = (k) => retirements.some((e) => e.tags.some((t) => t[0] === 'builder-retire' && t[1] === k));
         for (const k of want)
             if (byName(k))
-                facts.set(k, { status: 'void', retiredByName: true, retiredByAll: false });
+                facts.set(k, { status: 'void', retiredByName: true, lastAll });
         const ask = want.filter((k) => !facts.has(k));
         if (ask.length) {
             const limit = Math.min(NAMING_PAGE, NAMING_INDEX_PER_KEY * ask.length);
             const got = await this.ask({ kinds: [ACTION], authors: [author], '#b': ask, limit });
             if (!got)
-                return done(facts);
+                return done(facts, lastAll);
             const indexed = own(got);
             const namesOf = (k) => indexed.filter((e) => e.tags.some((t) => t[0] === 'builder' && t[1] === k));
+            const unanswered = new Set();
             if (ask.length > 1 && got.length >= limit) {
                 for (const k of ask.filter((x) => namesOf(x).length === 0).slice(0, ALONE_MAX)) {
                     const one = await this.ask({ kinds: [ACTION], authors: [author], '#b': [k], limit: NAMING_INDEX_PER_KEY });
                     if (one)
                         indexed.push(...own(one));
+                    else
+                        unanswered.add(k);
                 }
             }
             for (const k of ask) {
+                if (unanswered.has(k))
+                    continue;
                 const namings = namesOf(k);
                 if (namings.length === 0)
-                    continue;
-                if (builderKeyValid(k, [...retirements, ...namings]))
-                    facts.set(k, { status: 'valid', retiredByName: false, retiredByAll: false });
+                    facts.set(k, { status: 'unknown', retiredByName: false, lastAll });
+                else if (builderKeyValid(k, [...retirements, ...namings]))
+                    facts.set(k, { status: 'valid', retiredByName: false, lastAll });
+                // Named, but every naming before the newest `all`: void, as ONOSENDAI reads it.
                 else
-                    facts.set(k, { status: 'unknown', retiredByName: false, retiredByAll: true });
+                    facts.set(k, { status: 'void', retiredByName: false, lastAll });
             }
         }
-        return done(facts);
+        return done(facts, lastAll);
     }
     /** Forget what is kept of a key, so the next check asks again (after the agent names its own). */
     forget(author, key) { this.keys.delete(`${author}|${key}`); }

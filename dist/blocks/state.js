@@ -46,22 +46,16 @@ export class BuilderKey {
         this.file = { ...this.file, namedBy: eventId, namedAt: at };
         this.dir.writeJson(BUILDER_FILE, this.file);
     }
-    /** An `all` retirement came after the naming (§4.4 rule 3): the key is named again on the next move. */
-    unname() {
-        if (!this.file?.namedBy)
-            return;
-        this.file = { ...this.file, namedBy: null, namedAt: null };
-        this.dir.writeJson(BUILDER_FILE, this.file);
-    }
     /**
-     * The key was retired by name (§4.4 rule 2: void for good). Kept aside in
-     * its own file, never deleted, and a new key made, to be named on the next move.
+     * The key was retired, by name or by an `all` (§4.2: void for good, never
+     * named again). Kept aside in its own file, never deleted, and a new key
+     * made, dated `createdAt` (after the retirement), to be named on the next move.
      */
-    replace(now) {
+    replace(createdAt) {
         if (this.file)
             this.dir.writeJson(`keys/builder-retired-${this.file.pubkey.slice(0, 16)}.json`, this.file);
         this.file = null;
-        return this.ensure(now);
+        return this.ensure(createdAt);
     }
     /** The secret, to sign a layer; never shown. */
     secret() {
@@ -84,6 +78,16 @@ export class OwnLayers {
         this.dir.writeJson(LAYERS_FILE, { version: 1, layers: this.layers });
     }
     count() { return Object.keys(this.layers).length; }
+    /** Put a chunk's layer back as it was before a version the relay refused (none: forget it). */
+    restore(lookupId, prev) {
+        const next = { ...this.layers };
+        if (prev)
+            next[lookupId] = prev;
+        else
+            delete next[lookupId];
+        this.layers = next;
+        this.dir.writeJson(LAYERS_FILE, { version: 1, layers: this.layers });
+    }
     /** The layers of a retired builder key: kept aside in their own file, never deleted; the agent starts with none. */
     setAside(suffix) {
         if (this.count() === 0)

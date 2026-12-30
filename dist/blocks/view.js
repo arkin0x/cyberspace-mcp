@@ -145,6 +145,7 @@ export function chunkView(c, layers, unchecked, own, reader) {
         chunk: c, surveyed: ground !== null, baseRevision: base, unreadable, ground, values, others, own: own.plane, homeOf,
         ownOtherKeys: [...layers, ...unchecked].filter((l) => l.author === me && l.builder !== own.builder).length,
         authors: new Set(layers.filter((l) => l.author !== me).map((l) => l.author)).size,
+        closed: null,
     };
 }
 // ---------------------------------------------------------------------------------------------------------------

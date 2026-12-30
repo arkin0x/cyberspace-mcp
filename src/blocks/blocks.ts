@@ -46,7 +46,7 @@ import {
 } from './ground.js'
 import { Hood, LAYER_KIND, chunkView, hoodChunks, newestPerBuilder, openLayer, serializedBytes, type ChunkView, type OpenedLayer, type OwnPlane } from './view.js'
 import { BuilderKey, DEFAULT_PACE, OwnLayers, Pace, type PaceLimits } from './state.js'
-import { AUTHORS_MAX, BuilderChecks, CHECK_AUTHORS_MAX, FUTURE_SLACK_SECONDS } from './keys.js'
+import { AUTHORS_MAX, BuilderChecks, CHECK_AUTHORS_MAX, FUTURE_SLACK_SECONDS, type KeyStatus } from './keys.js'
 import { inSight, placeableInSight } from './sight.js'
 import { Inventory } from './inventory.js'
 
@@ -109,6 +109,8 @@ export class Blocks {
   readonly pace: Pace
   readonly inventory: Inventory
   readonly checks: BuilderChecks
+  /** The builder key last found fit to name (never retired), by namedOrRefuse. */
+  private cleared: string | null = null
   private busy = false
   private readonly now: () => number
   private readonly sleep: (ms: number) => Promise<void>
@@ -140,8 +142,15 @@ export class Blocks {
 
   // ---- the builder key on the next move --------------------------------------------------------------------------
 
-  /** The builder key to name on the next hop or sidestep, or null. */
-  pendingNaming(): string | null { return this.builder.pending() }
+  /**
+   * The builder key to name on the next hop or sidestep, or null: only a key
+   * the canonical relay was asked about this session and found neither
+   * retired by name nor made before an `all` retirement (namedOrRefuse).
+   */
+  pendingNaming(): string | null {
+    const k = this.builder.pending()
+    return k && k === this.cleared ? k : null
+  }
 
   /** A movement event the canonical relay took: if it names the builder key, the key is named from now on. */
   noteAccepted(event: NostrEvent): void {
@@ -220,11 +229,13 @@ export class Blocks {
     const live = (l: OpenedLayer): boolean => !mutes.has(l.author) && l.createdAt <= now + FUTURE_SLACK_SECONDS
     const byAuthor = new Map<string, Set<string>>()
     for (const l of all) if (live(l)) { const ks = byAuthor.get(l.author) ?? new Set<string>(); ks.add(l.builder); byAuthor.set(l.author, ks) }
-    const valid = new Set<string>()
+    // Each key's status; an author past the cap is not asked, and counts as unanswered.
+    const statusOf = new Map<string, KeyStatus>()
     for (const [author, ks] of [...byAuthor].slice(0, CHECK_AUTHORS_MAX)) {
       const st = await this.checks.status(author, [...ks])
-      for (const [k, f] of st) if (f.status === 'valid') valid.add(`${author}|${k}`)
+      for (const [k, f] of st) statusOf.set(`${author}|${k}`, f.status)
     }
+    const valid = new Set([...statusOf].filter(([, st]) => st === 'valid').map(([ak]) => ak))
     const views = new Map<string, ChunkView>()
     const hoodViews: Array<{ dx: number; dy: number; dz: number; view: ChunkView | null }> = []
     for (const k of keys) {
@@ -240,6 +251,10 @@ export class Blocks {
       const unchecked = list.filter((l) => !counted.includes(l))
       const own = this.ownPlane(k.chunk)
       const view = chunkView(k.chunk, counted, unchecked, { builder: mine ?? '', createdAt: own.createdAt, plane: own.plane }, reader)
+      // Closed when an author's key went unanswered, or a claim that does not count (not voided by a retirement) is here.
+      const stOf = (l: OpenedLayer): KeyStatus | undefined => statusOf.get(`${l.author}|${l.builder}`) ?? (live(l) && l.author !== this.deps.pubkey ? 'unanswered' : undefined)
+      if (list.some((l) => l.author !== this.deps.pubkey && stOf(l) === 'unanswered')) view.closed = 'unanswered'
+      else if (unchecked.some((l) => l.author !== this.deps.pubkey && stOf(l) !== 'void' && l.planes.some((p) => p.plane === k.chunk.P && p.survey))) view.closed = 'claimed'
       views.set(chunkId(k.chunk), view)
       hoodViews.push({ dx: k.dx, dy: k.dy, dz: k.dz, view })
     }
@@ -260,6 +275,8 @@ export class Blocks {
 
   /** Why a chunk is not one the agent works in, or null. */
   private static chunkRefusal(v: ChunkView): string | null {
+    if (v.closed === 'unanswered') return 'That chunk cannot be checked right now: the canonical relay did not answer whether the builder keys of the blocks there are valid. Nothing was changed; try again in a moment.'
+    if (v.closed === 'claimed') return 'That chunk is closed to agents: someone claimed it with blocks this server cannot count, so players may see a different ground there than the agent would. Agents leave it alone.'
     if (v.homeOf) return 'That chunk is in the home of a player who has built there (the 27 chunks round their spawn, where their blocks come first for everyone). Agents leave such chunks alone.'
     if (v.ownOtherKeys > 0) return 'Your blocks in that chunk were written with an earlier builder key of yours, which this server no longer holds. It does not carry another key\'s blocks forward yet, so it leaves that chunk alone.'
     if (v.unreadable) return 'That chunk was surveyed at a newer revision of the ground than this server reads. Update cyberspace-mcp to work there.'
@@ -271,25 +288,28 @@ export class Blocks {
 
   /**
    * The builder key, checked against the canonical relay before it is used or
-   * named (§4.4): retired by name, it is void for good, so it is set aside and
-   * a new one made; named before an `all` retirement, it is named again. A
-   * key the relay cannot vouch for yet (just named, not answered) stands.
+   * named (§4.2, §4.4). Retired by name, or caught by an `all` retirement (one
+   * dated at or after its naming, or, never named, at or after it was made),
+   * it is void for good and never named again: it and its layer file are set
+   * aside and a new key is made, dated after that `all`, to be named on the
+   * next move. With no answer from the relay nothing is done.
    */
   private async namedOrRefuse(): Promise<void> {
     const now = this.now()
-    const key = this.builder.ensure(now).pubkey
+    const file = this.builder.ensure(now)
+    const key = file.pubkey
     const st = (await this.checks.status(this.deps.pubkey, [key])).get(key)
-    if (st?.retiredByName) {
+    if (!st || st.status === 'unanswered') throw new Refusal('The canonical relay did not answer whether your builder key is still valid, so nothing was changed. Try again in a moment.')
+    const since = file.namedAt ?? file.createdAt
+    const byAll = st.lastAll !== null && st.lastAll >= since
+    if (st.retiredByName || byAll || st.status === 'void') {
       this.own.setAside(key.slice(0, 16))
-      this.builder.replace(now)
-      this.deps.log('builder key retired by name on the relays: a new one is made, to be named on the next move')
-      throw new Refusal('Your builder key was retired (one of your moves, maybe from another device, retired it by name), so blocks signed with it no longer count. A new key is made: your next hop names it. Hop once, then ask again. Your earlier layers stay on the relays; this server no longer changes them.')
+      this.builder.replace(Math.max(now, (st.lastAll ?? 0) + 1))
+      this.cleared = this.builder.pubkey
+      this.deps.log(`builder key retired on the relays (${st.retiredByName ? 'by name' : 'by an all retirement'}): set aside, a new one made, to be named on the next move`)
+      throw new Refusal(`Your builder key was retired (one of your moves, maybe from another device, retired ${st.retiredByName ? 'it by name' : 'all your builder keys'}), so blocks signed with it no longer count and it is never named again. A new key is made: your next hop names it. Hop once, then ask again. Your earlier layers stay on the relays; this server no longer changes them.`)
     }
-    if (st?.retiredByAll && this.builder.named) {
-      this.builder.unname()
-      this.checks.forget(this.deps.pubkey, key)
-      throw new Refusal('One of your moves retired all your builder keys after this one was named, so it must be named again. Your next hop names it: hop once, then ask again. Nothing was changed.')
-    }
+    this.cleared = key
     if (this.builder.named) return
     throw new Refusal('Your builder key is not named yet. Blocks you change are signed by a key of their own, and players read them only once one of your moves names it (DECK-0009 §4.2). Your next hop names it: hop once (a step of one gibson is enough), then ask again. Nothing was changed.')
   }
@@ -440,6 +460,8 @@ export class Blocks {
       const head = this.headOrRefuse()
       const c = chunkOf(head.position, head.plane)
       const r = await this.read(c)
+      const closed = Blocks.reachRefusal(head, r)
+      if (closed) throw new Refusal(closed)
       const sight = r.hood.around(head.position)
       const byKind = new Map<number, Array<[number, number, number]>>()
       let open = 0, theirs = 0, unsurveyed = 0
@@ -492,6 +514,23 @@ export class Blocks {
     return out
   }
 
+  /**
+   * Why the agent's reach is closed, or null: a chunk within the cursor's
+   * reach that cannot be checked or is claimed by a layer that does not count
+   * (sight there could differ from a player's).
+   */
+  private static reachRefusal(head: Place, r: Read): string | null {
+    const seen = new Set<string>()
+    for (const dx of [-BLOCK_REACH, BLOCK_REACH]) for (const dy of [-BLOCK_REACH, BLOCK_REACH]) for (const dz of [-BLOCK_REACH, BLOCK_REACH]) {
+      const id = chunkId(chunkOf({ x: head.position.x + BigInt(dx), y: head.position.y + BigInt(dy), z: head.position.z + BigInt(dz) }, head.plane))
+      if (seen.has(id)) continue
+      seen.add(id)
+      const v = r.views.get(id)
+      if (v?.closed) return Blocks.chunkRefusal(v)!.replace('That chunk', 'A chunk within your reach')
+    }
+    return null
+  }
+
   /** Why a cell is out of the agent's hand, or null: the plane, the reach, the chunk. */
   private cellRefusal(head: Place, p: Place, r: Read): { why: string } | { v: ChunkView; o: number; g: number } {
     if (p.plane !== head.plane) return { why: 'it is in the other plane' }
@@ -521,6 +560,8 @@ export class Blocks {
       await this.namedOrRefuse()
       const r = await this.read(chunkOf(head.position, head.plane))
       if (!r.answered) throw new Refusal('The canonical relay did not answer, so whose blocks are where is not known. Nothing was dug; try again in a moment.')
+      const closed = Blocks.reachRefusal(head, r)
+      if (closed) throw new Refusal(closed)
       await this.inventory.load()
       const now = this.now()
       const sight = r.hood.around(head.position)
@@ -552,7 +593,7 @@ export class Blocks {
       }
       // A move during the dig: from where the agent stands now these cells may be out of reach. Nothing is written.
       if (this.moved(head)) throw new Refusal('You moved during the dig, so it was stopped and nothing was dug. Ask again from where you stand.')
-      const sent = await this.commit(touched, (chunk) => { for (const d of dug) if (d.chunk === chunk && d.id > 0 && d.id < 255) this.inventory.add(d.id) })
+      const sent = await this.commit(touched, (chunk, back) => { for (const d of dug) if (d.chunk === chunk && d.id > 0 && d.id < 255) { if (back) this.inventory.spend(d.id); else this.inventory.add(d.id) } })
       const counts = new Map<string, number>()
       for (const d of dug) counts.set(d.name, (counts.get(d.name) ?? 0) + 1)
       const words = dug.length ? `Dug ${dug.length} block(s) into your bag: ${[...counts].map(([n, k]) => `${n} ${k}`).join(', ')}.` : 'Nothing was dug.'
@@ -575,6 +616,8 @@ export class Blocks {
       await this.namedOrRefuse()
       const r = await this.read(chunkOf(head.position, head.plane))
       if (!r.answered) throw new Refusal('The canonical relay did not answer, so whose blocks are where is not known. Nothing was placed; try again in a moment.')
+      const closed = Blocks.reachRefusal(head, r)
+      if (closed) throw new Refusal(closed)
       const now = this.now()
       const sight = r.hood.around(head.position)
       const placed: Array<{ at: [number, number, number]; chunk: string }> = []
@@ -605,7 +648,7 @@ export class Blocks {
         await this.sleep(this.deps.digMs ?? DIG_MS)
       }
       if (this.moved(head)) throw new Refusal('You moved while placing, so it was stopped and nothing was placed. Ask again from where you stand.')
-      const sent = await this.commit(touched, (chunk) => { for (const d of placed) if (d.chunk === chunk) this.inventory.spend(id) })
+      const sent = await this.commit(touched, (chunk, back) => { for (const d of placed) if (d.chunk === chunk) { if (back) this.inventory.add(id); else this.inventory.spend(id) } })
       const words = placed.length ? `Placed ${placed.length} ${blockName(id)} from your bag.` : 'Nothing was placed.'
       return {
         text: [words, stopped ? `Stopped at ${stopped}.` : '', sent.words].filter(Boolean).join('\n'),
@@ -629,24 +672,45 @@ export class Blocks {
    * Each chunk changed: its layer signed and in the outbox first, then the
    * bag changed for that chunk's cells (`bag`), so a failure leaves neither
    * without the other. Then the layers are sent and the bag's record written.
+   * A layer the canonical relay refuses for good, and no relay took, is
+   * undone: the agent's own layer goes back to what it was and the bag change
+   * for that chunk is reversed (`bag` with `back`). One the canonical relay
+   * refused but another relay took stays as it is, and is logged.
    */
-  private async commit(touched: ReadonlyMap<string, ChunkView>, bag: (chunk: string) => void): Promise<{ words: string; layers: Array<{ eventId: string; accepted: number }>; bagSynced: boolean }> {
-    const entries: OutboxEntry[] = []
+  private async commit(touched: ReadonlyMap<string, ChunkView>, bag: (chunk: string, back: boolean) => void): Promise<{ words: string; layers: Array<{ eventId: string; accepted: number }>; bagSynced: boolean; undone: number }> {
+    const done: Array<{ entry: OutboxEntry; chunk: string; lookupId: string; prev: ReturnType<OwnLayers['get']> }> = []
     for (const [chunk, v] of touched) {
-      entries.push(await this.signLayer(v.chunk, v.own!))
-      bag(chunk)
+      const lookupId = chunkKeys(v.chunk).lookupId
+      const prev = this.own.get(lookupId)
+      const entry = await this.signLayer(v.chunk, v.own!)
+      bag(chunk, false)
+      done.push({ entry, chunk, lookupId, prev })
     }
+    const canon = normalizeURL(this.deps.relays.canonical)
     const layers: Array<{ eventId: string; accepted: number }> = []
-    for (const e of entries) {
-      const r = await this.deps.outbox.send(e)
-      layers.push({ eventId: e.event.id, accepted: r.ok ? r.accepted.length : 0 })
+    let undone = 0
+    const refusedWhy: string[] = []
+    for (const d of done) {
+      const r = await this.deps.outbox.send(d.entry)
+      const refused = d.entry.refused?.[canon]
+      if (refused && d.entry.accepted.length === 0) {
+        this.own.restore(d.lookupId, d.prev)
+        bag(d.chunk, true)
+        undone++
+        refusedWhy.push(refused)
+        this.deps.log(`block layer ${d.entry.event.id.slice(0, 8)}... refused by the canonical relay (${refused}); undone, the bag put back`)
+      } else if (refused) {
+        this.deps.log(`block layer ${d.entry.event.id.slice(0, 8)}... refused by the canonical relay (${refused}) but taken by ${d.entry.accepted.length} other relay(s); kept`)
+      }
+      layers.push({ eventId: d.entry.event.id, accepted: r.ok ? r.accepted.length : 0 })
     }
-    const bagged = entries.length ? await this.inventory.sync() : { ok: true, why: null }
-    const unsent = layers.filter((l) => l.accepted === 0).length
+    const bagged = done.length ? await this.inventory.sync() : { ok: true, why: null }
+    const unsent = layers.filter((l) => l.accepted === 0).length - undone
     const words = [
-      unsent ? `${unsent} layer(s) are not on a relay yet; the outbox sends them again.` : '',
+      undone ? `The canonical relay refused ${undone} layer(s) (${refusedWhy[0]}): those changes were undone and your bag put back as it was.` : '',
+      unsent > 0 ? `${unsent} layer(s) are not on a relay yet; the outbox sends them again.` : '',
       bagged.ok ? '' : `Your bag is kept here; its record on the relays was not written: ${bagged.why}.`,
     ].filter(Boolean).join('\n')
-    return { words, layers, bagSynced: bagged.ok }
+    return { words, layers, bagSynced: bagged.ok, undone }
   }
 }

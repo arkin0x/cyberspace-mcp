@@ -74,7 +74,7 @@ describe('a layer\'s plane', () => {
 
 describe('what shows', () => {
   /** A view of one surveyed chunk with these values. */
-  const viewOf = (c: ChunkBase, values: Int32Array): ChunkView => ({ chunk: c, surveyed: true, baseRevision: 5, unreadable: false, ground: null, values, others: new Set(), own: null, homeOf: null, ownOtherKeys: 0, authors: 0 })
+  const viewOf = (c: ChunkBase, values: Int32Array): ChunkView => ({ chunk: c, surveyed: true, baseRevision: 5, unreadable: false, ground: null, values, others: new Set(), own: null, homeOf: null, ownOtherKeys: 0, authors: 0, closed: null })
   const c: ChunkBase = { X: 1024n, Y: 1024n, Z: 1024n, P: 0 }
   const at = (x: number, y: number, z: number) => ({ x: c.X + BigInt(x), y: c.Y + BigInt(y), z: c.Z + BigInt(z) })
 
@@ -138,6 +138,11 @@ describe('the cursor\'s sight', () => {
     const swim = worldOf({ '0,0,0': 11, '1,0,0': 11, '2,0,0': 1, '0,1,0': 12 })
     expect(inSight(swim, [2, 0, 0], 5)).toBe(true)
     expect(inSight(swim, [0, 1, 0], 5)).toBe(true)
+    // Never the eye's own liquid: not the cell it swims in, nor the next cell of it.
+    expect(inSight(swim, [1, 0, 0], 5)).toBe(false)
+    expect(inSight(swim, [0, 0, 0], 5)).toBe(false)
+    // Once out in open space, a liquid ahead is aimed at again.
+    expect(inSight(worldOf({ '0,0,0': 11, '2,0,0': 11 }), [2, 0, 0], 5)).toBe(true)
     expect(inSight(worldOf({ '0,0,0': 1, '1,0,0': 1 }), [1, 0, 0], 5)).toBe(false)
   })
 })
