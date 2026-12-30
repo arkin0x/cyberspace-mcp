@@ -667,7 +667,7 @@ export function createServer(agent, log = () => { }, hooks = {}, options = {}) {
         direction: z.object({ dx: z.number().int().min(-1).max(1).optional(), dy: z.number().int().min(-1).max(1).optional(), dz: z.number().int().min(-1).max(1).optional() }).optional().describe('The line\'s step: one axis, +1 or -1 ({ "dx": 1 } is right).'),
         length: z.number().int().min(1).max(32).optional().describe('How many cells the line runs (default 1).'),
     };
-    const blockRules = `Within ${BLOCK_REACH} gibsons of where you stand, in a surveyed chunk; a call stops at the first cell it may not touch and says why, keeping what it did before. Each cell takes a quarter second. Never another player's blocks or cells, never in another player's home.`;
+    const blockRules = `Within ${BLOCK_REACH} gibsons of where you stand, in a surveyed chunk; in sight by the block cursor's rule (a straight line from your eye that no block stops). A call stops at the first cell it may not touch and says why, keeping what it did before; a move during it stops it with nothing done. Each cell takes a quarter second. Never a cell another player's layer changed, and never a chunk in the home of a player who has built there.`;
     server.registerTool('blocks', {
         title: 'Your blocks',
         description: 'Your bag of blocks (the same synced bag ONOSENDAI shows a player: blocks you dug, less those you placed), whether your builder key is named (your blocks show to players only once it is; your next hop names it), and how many new chunks the pace still allows this hour and today. Reads your bag\'s record from the relays; changes nothing.',
@@ -682,19 +682,19 @@ export function createServer(agent, log = () => { }, hooks = {}, options = {}) {
     }, async (args) => call(() => agent.surveyChunk(args)));
     server.registerTool('look_blocks', {
         title: 'Look at the blocks round you',
-        description: `The blocks that show within ${BLOCK_REACH} gibsons of you, by kind, rarest first, each as an offset [right, up, toward the black sun] from where you stand: what a player sees of the ground (a block shows when one of its faces opens onto space reachable from outside). Buried blocks are never listed. Use the offsets in dig and place_blocks. Reads the relays; changes nothing.`,
+        description: `The blocks in sight within ${BLOCK_REACH} gibsons of you, by kind, rarest first, each as an offset [right, up, toward the black sun] from where you stand: what a player's block cursor can reach (a straight line from your eye that no block stops; clear blocks stop it too). Buried blocks are never listed. Use the offsets in dig and place_blocks. Reads the relays; changes nothing.`,
         inputSchema: {},
         annotations: { readOnlyHint: true },
     }, async () => call(() => agent.lookBlocks()));
     server.registerTool('dig', {
         title: 'Dig blocks',
-        description: `MINE, as a player does: take blocks of the ground that show into your bag, cell by cell (cells), or a straight tunnel (from, direction, length). ${blockRules} A block shows when a face of it opens onto reachable space, so a tunnel goes one cell at a time; a buried block is refused. A block someone placed is stuck (it needs the Hammer). The change goes into your block layer for the chunk, one version per call; your bag's record is written after.`,
+        description: `MINE, as a player does: take blocks of the ground in sight into your bag, cell by cell (cells), or a straight tunnel (from, direction, length). ${blockRules} Each dug block opens the view behind it, so a tunnel goes one cell at a time; a cell out of sight is refused with the same answer whether a block is there or not. A block someone placed is stuck (it needs the Hammer). The change goes into your block layer for the chunk, one version per call; your bag's record is written after.`,
         inputSchema: { cells: cellsArg, ...lineArgs },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     }, async (args) => call(() => agent.dig(args)));
     server.registerTool('place_blocks', {
         title: 'Place blocks',
-        description: `PLACE, as a player does: put blocks from your bag into open space you can see, cell by cell (cells), or along a line (from, direction, length). ${blockRules} Not where you stand. Only blocks you hold: dig them first. The change goes into your block layer for the chunk, one version per call; your bag's record is written after.`,
+        description: `PLACE, as a player does: put blocks from your bag onto the face of a block in sight, into open space, cell by cell (cells), or along a line (from, direction, length). ${blockRules} Not where you stand. Only blocks you hold: dig them first. The change goes into your block layer for the chunk, one version per call; your bag's record is written after.`,
         inputSchema: {
             block: z.union([z.number().int().min(1).max(254), z.string()]).describe('The block: its name as blocks lists it ("Gridstone") or its id.'),
             cells: cellsArg, ...lineArgs,

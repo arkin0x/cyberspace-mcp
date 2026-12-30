@@ -154,11 +154,12 @@ export class Inventory {
             if (!newest || ev.created_at > newest.created_at || (ev.created_at === newest.created_at && ev.id < newest.id))
                 newest = ev;
         }
+        // No record is real only when the canonical relay said so: another relay's silence or empty answer proves nothing.
         if (!newest)
-            return got.answered ? { status: 'none' } : { status: 'unknown', why: 'no relay answered' };
+            return got.answered ? { status: 'none' } : { status: 'unknown', why: 'the canonical relay did not answer' };
         try {
             const r = openRecord(newest.content, this.deps.openFromSelf);
-            return { status: 'found', record: { ...r, createdAt: newest.created_at } };
+            return { status: 'found', record: { ...r, createdAt: newest.created_at }, canonical: got.answered };
         }
         catch (err) {
             return { status: 'unknown', why: `the record on the relays could not be read (${err instanceof Error ? err.message : String(err)}), so it is never written over` };
@@ -218,6 +219,9 @@ export class Inventory {
         if (r.status === 'unknown')
             return { ok: false, why: r.why };
         this.take(r);
+        // Written only over a whole read: a record from another relay alone may be older than the canonical relay's.
+        if (r.status === 'found' && !r.canonical)
+            return { ok: false, why: 'the canonical relay did not answer, so the newest record is not known' };
         const raw = withDevice(this.last?.raw ?? null, this.device.id, this.device.a, this.device.s, this.deps.now());
         let key = this.last?.key ?? null;
         let wrapped = this.last?.wrapped ?? null;

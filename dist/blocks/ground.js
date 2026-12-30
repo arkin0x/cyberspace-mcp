@@ -114,10 +114,6 @@ const ctxOf = (r) => ({ reader: r.reader, follows: r.follows, chunk: r.chunk });
 export function baseRevisionOf(layers, r) {
     return R.baseRevision(R.countedSurveys(layers, ctxOf(r)));
 }
-/** What a first claim by the reader names (§3.10, §3.10a): the base its view gives, else the newest revision. */
-export function firstClaimRevision(layers, r, inOwnHome) {
-    return R.firstClaimGround(R.countedSurveys(layers, ctxOf(r)), 'survey', inOwnHome);
-}
 /** One cell by the Stack (§7.4, §8): the winning value, or null when no layer changed it (the base shows). */
 export function resolveCell(cell, layers, r) {
     const v = R.resolveCell(cell, layers, ctxOf(r));

@@ -164,11 +164,6 @@ export function baseRevisionOf(layers: readonly StackLayer[], r: StackReader): n
   return R.baseRevision(R.countedSurveys(layers, ctxOf(r))) as number | null
 }
 
-/** What a first claim by the reader names (§3.10, §3.10a): the base its view gives, else the newest revision. */
-export function firstClaimRevision(layers: readonly StackLayer[], r: StackReader, inOwnHome: boolean): number {
-  return R.firstClaimGround(R.countedSurveys(layers, ctxOf(r)), 'survey', inOwnHome) as number
-}
-
 /** One cell by the Stack (§7.4, §8): the winning value, or null when no layer changed it (the base shows). */
 export function resolveCell(cell: number, layers: readonly StackLayer[], r: StackReader): number | null {
   const v = R.resolveCell(cell, layers, ctxOf(r)) as { value: number } | null

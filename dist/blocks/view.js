@@ -5,10 +5,11 @@
 // without digging, across the chunk and its 26 neighbours (ONOSENDAI
 // lib/terrain/assay.ts reachOpen), which is all a player can see and touch.
 //
-// The agent reads conservatively. It never checks whose builder key is named
-// (that takes a walk through each author's chain); instead it treats every
-// readable layer as counted, which only ever makes it more careful: a cell any
-// other layer changed is never the agent's to dig or fill.
+// A layer counts (its claim, its cells, what it opens) only as ONOSENDAI
+// counts it: its builder key named and not retired, its author not muted,
+// dated no more than 600 s ahead, among the 64 authors a chunk counts
+// (keys.ts). A layer that does not count, or could not be checked, is still
+// read for one thing: the cells it changed are never the agent's to touch.
 import { isAuthentic, HEX_64 } from '../nostr/event.js';
 import { decryptForRegion } from '../hidden/crypto.js';
 import { CELLS, CLEAR_IDS, LAYER_MAX_BYTES, baseRevisionOf, cellXyz, chunkPlus, decodePlane, groundOf, inHome, resolveCell, } from './ground.js';
@@ -93,10 +94,12 @@ function stackLayer(l, plane) {
     };
 }
 /**
- * The view of one chunk plane: `layers` every opened layer at the chunk but
- * the agent's own builder key's, `own` the agent's own (as it keeps it).
+ * The view of one chunk plane: `layers` the counted layers at the chunk but
+ * the agent's own builder key's, `unchecked` those that do not count or could
+ * not be checked (their cells only kept out of the agent's hands), `own` the
+ * agent's own (as it keeps it).
  */
-export function chunkView(c, layers, own, reader) {
+export function chunkView(c, layers, unchecked, own, reader) {
     const me = reader.reader;
     const stack = layers.map((l) => stackLayer(l, c.P));
     if (own.plane) {
@@ -129,10 +132,18 @@ export function chunkView(c, layers, own, reader) {
         if (v !== null)
             values[o] = v;
     }
+    for (const l of unchecked) {
+        if (l.author === me && l.builder === own.builder)
+            continue;
+        const pl = l.planes.find((p) => p.plane === c.P);
+        if (pl?.changed)
+            for (const o of pl.changed.keys())
+                others.add(o);
+    }
     const homeOf = layers.find((l) => l.author !== me && inHome(l.author, c))?.author ?? null;
     return {
         chunk: c, surveyed: ground !== null, baseRevision: base, unreadable, ground, values, others, own: own.plane, homeOf,
-        ownOtherKeys: layers.filter((l) => l.author === me).length,
+        ownOtherKeys: [...layers, ...unchecked].filter((l) => l.author === me && l.builder !== own.builder).length,
         authors: new Set(layers.filter((l) => l.author !== me).map((l) => l.author)).size,
     };
 }
@@ -212,6 +223,16 @@ export class Hood {
         if (![dx, dy, dz].every((d) => Number.isInteger(d) && d >= 0 && d < 96))
             return -1;
         return (1 + dx) + HOOD * (1 + dz) + HOOD_PLANE * (1 + dy);
+    }
+    /** The cells round a gibson, by offset from it (open space past the hood), for the cursor's rays (sight.ts). */
+    around(eye) {
+        const ex = Number(eye.x - this.center.X) + 32, ey = Number(eye.y - this.center.Y) + 32, ez = Number(eye.z - this.center.Z) + 32;
+        return (i, j, k) => {
+            const x = ex + i, y = ey + j, z = ez + k;
+            if (x < 0 || y < 0 || z < 0 || x >= 96 || y >= 96 || z >= 96)
+                return 0;
+            return this.cells[(1 + x) + HOOD * (1 + z) + HOOD_PLANE * (1 + y)];
+        };
     }
     /** A cell's value. */
     at(g) { return this.cells[g]; }

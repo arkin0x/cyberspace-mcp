@@ -6,7 +6,9 @@
 //   of each chunk it built in, so a new version carries everything it does
 //   not change; the same content is on the relays, sealed to each chunk;
 // - the pace (blocks-pace.json): the chunks the agent began work in lately,
-//   for the pace guard. Bookkeeping for a limit, not player state.
+//   for the pace guard. Bookkeeping for a limit, not player state: a fresh
+//   or deleted state directory starts the pace again (it guards an agent
+//   playing on, not someone who controls its files).
 // The bag itself syncs across devices (inventory.ts).
 import { bytesToHex, hexToBytes } from '../nostr/event.js';
 import { generateSecretKey, getPublicKey } from 'nostr-tools/pure';
@@ -44,6 +46,23 @@ export class BuilderKey {
         this.file = { ...this.file, namedBy: eventId, namedAt: at };
         this.dir.writeJson(BUILDER_FILE, this.file);
     }
+    /** An `all` retirement came after the naming (§4.4 rule 3): the key is named again on the next move. */
+    unname() {
+        if (!this.file?.namedBy)
+            return;
+        this.file = { ...this.file, namedBy: null, namedAt: null };
+        this.dir.writeJson(BUILDER_FILE, this.file);
+    }
+    /**
+     * The key was retired by name (§4.4 rule 2: void for good). Kept aside in
+     * its own file, never deleted, and a new key made, to be named on the next move.
+     */
+    replace(now) {
+        if (this.file)
+            this.dir.writeJson(`keys/builder-retired-${this.file.pubkey.slice(0, 16)}.json`, this.file);
+        this.file = null;
+        return this.ensure(now);
+    }
     /** The secret, to sign a layer; never shown. */
     secret() {
         if (!this.file)
@@ -65,6 +84,14 @@ export class OwnLayers {
         this.dir.writeJson(LAYERS_FILE, { version: 1, layers: this.layers });
     }
     count() { return Object.keys(this.layers).length; }
+    /** The layers of a retired builder key: kept aside in their own file, never deleted; the agent starts with none. */
+    setAside(suffix) {
+        if (this.count() === 0)
+            return;
+        this.dir.writeJson(`blocks-layers-${suffix}.json`, { version: 1, layers: this.layers });
+        this.layers = {};
+        this.dir.writeJson(LAYERS_FILE, { version: 1, layers: this.layers });
+    }
 }
 /**
  * The rare band's curve assumes 17 chunks surveyed an hour of play (DECK-0009

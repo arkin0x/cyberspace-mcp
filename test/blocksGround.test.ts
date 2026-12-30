@@ -15,6 +15,8 @@ import { CELLS, cellIndex, chunkKeys, decodePlane, encodePlane, groundOf, ground
 import { Hood, HOOD, type ChunkView } from '../src/blocks/view.js'
 import { openRecord, sealRecord, totalsOf, withDevice, Inventory } from '../src/blocks/inventory.js'
 import { Pace } from '../src/blocks/state.js'
+import { inSight, placeableInSight } from '../src/blocks/sight.js'
+import { builderKeyValid } from '../src/blocks/keys.js'
 import { chainTemplateProblem, hopTemplate, spawnTemplate, withBuilderNaming } from '../src/chain/builder.js'
 import { bytesToHex, signEvent, type NostrEvent } from '../src/nostr/event.js'
 import { StateDir } from '../src/state/dir.js'
@@ -111,6 +113,43 @@ describe('what shows', () => {
     expect(hood.shows(hood.index(at(1, 4, 5)))).toBe(true)
     expect(hood.shows(hood.index(at(1, 3, 5)))).toBe(false)
     expect(hood.shows(hood.index(at(2, 5, 5)))).toBe(true)
+  })
+})
+
+describe('the cursor\'s sight', () => {
+  /** A little world of cells by offset from the eye. */
+  const worldOf = (cells: Record<string, number>) => (i: number, j: number, k: number): number => cells[`${i},${j},${k}`] ?? 0
+
+  it('reaches the first block on a line, and nothing behind it; clear blocks stop it too', () => {
+    const at = worldOf({ '3,0,0': 1, '4,0,0': 1, '0,3,0': 10, '0,4,0': 1 })
+    expect(inSight(at, [3, 0, 0], 5)).toBe(true)
+    expect(inSight(at, [4, 0, 0], 5)).toBe(false)
+    expect(inSight(at, [0, 3, 0], 5)).toBe(true)
+    expect(inSight(at, [0, 4, 0], 5)).toBe(false)
+    // Out of reach, even in the open.
+    expect(inSight(worldOf({ '6,0,0': 1 }), [6, 0, 0], 5)).toBe(false)
+    // Placed onto a block in sight, into open space; never onto nothing, never behind.
+    expect(placeableInSight(at, [2, 0, 0], 5)).toBe(true)
+    expect(placeableInSight(worldOf({}), [2, 0, 0], 5)).toBe(false)
+    expect(placeableInSight(worldOf({ '2,0,0': 1, '4,0,0': 1 }), [3, 0, 0], 5)).toBe(false)
+  })
+
+  it('passes through the liquid the eye is in, and stops at another', () => {
+    const swim = worldOf({ '0,0,0': 11, '1,0,0': 11, '2,0,0': 1, '0,1,0': 12 })
+    expect(inSight(swim, [2, 0, 0], 5)).toBe(true)
+    expect(inSight(swim, [0, 1, 0], 5)).toBe(true)
+    expect(inSight(worldOf({ '0,0,0': 1, '1,0,0': 1 }), [1, 0, 0], 5)).toBe(false)
+  })
+})
+
+describe('a builder key\'s validity (DECK-0009 §4.4)', () => {
+  it('is named, never retired by name, and named after the newest all', () => {
+    const k = 'a'.repeat(64)
+    expect(builderKeyValid(k, [])).toBe(false)
+    expect(builderKeyValid(k, [{ created_at: 10, tags: [['builder', k]] }])).toBe(true)
+    expect(builderKeyValid(k, [{ created_at: 10, tags: [['builder', k]] }, { created_at: 20, tags: [['builder-retire', 'all']] }])).toBe(false)
+    expect(builderKeyValid(k, [{ created_at: 30, tags: [['builder', k]] }, { created_at: 20, tags: [['builder-retire', 'all']] }])).toBe(true)
+    expect(builderKeyValid(k, [{ created_at: 30, tags: [['builder', k]] }, { created_at: 5, tags: [['builder-retire', k]] }])).toBe(false)
   })
 })
 

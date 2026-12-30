@@ -5,7 +5,7 @@
 // shows into its bag, and places a block back. Another player's work in the
 // chunk is never touched, and the pace stops a new chunk past its limit.
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import { v2 as nip44 } from 'nostr-tools/nip44'
 import { chainTemplateProblem, hopTemplate, spawnTemplate } from '../src/chain/builder.js'
@@ -19,6 +19,7 @@ import { keyOf, world, type World } from './hiddenWorld.js'
 import { fakeHopProof } from './fakeHop.js'
 
 const CANON = 'wss://canon.test'
+const MINOR = 'wss://minor.test'
 const C: ChunkBase = { X: 3n << 60n, Y: 5n << 60n, Z: 7n << 60n, P: 0 }
 /** Where the agent's seeded chain ends: two gibsons outside the chunk's x = 0 face, at its middle. */
 const START: Place = placeOf({ x: C.X - 1n, y: C.Y + 16n, z: C.Z + 16n }, 0)
@@ -26,13 +27,13 @@ const START: Place = placeOf({ x: C.X - 1n, y: C.Y + 16n, z: C.Z + 16n }, 0)
 const running: World[] = []
 afterEach(async () => { while (running.length) await running.pop()!.stop() })
 
-async function agentBeside(config: Parameters<typeof world>[1] = {}): Promise<World> {
-  const w = await world([CANON], { blocksHoldMs: 0, blocksDigMs: 0, ...config })
+async function agentBeside(config: Parameters<typeof world>[1] = {}, start: Place = START, urls: string[] = [CANON]): Promise<World> {
+  const w = await world(urls, { blocksHoldMs: 0, blocksDigMs: 0, ...config })
   running.push(w)
   const sk = keyOf(w)
   const at = nowSeconds() - 600
   const spawn = signEvent(spawnTemplate(getPublicKey(sk), at), sk)
-  const head = signEvent(hopTemplate({ createdAt: at + 1, genesisId: spawn.id, previousId: spawn.id, prevCoordHex: spawn.tags.find((t) => t[0] === 'C')![1], to: START.position, plane: 0, ...fakeHopProof() }), sk)
+  const head = signEvent(hopTemplate({ createdAt: at + 1, genesisId: spawn.id, previousId: spawn.id, prevCoordHex: spawn.tags.find((t) => t[0] === 'C')![1], to: start.position, plane: 0, ...fakeHopProof() }), sk)
   w.relays[0].seed(spawn, head)
   return w
 }
@@ -42,13 +43,41 @@ const nip44Self = (sk: Uint8Array) => (payload: string): string => nip44.decrypt
 
 const layersOn = (w: World): NostrEvent[] => w.relays[0].all().filter((e) => e.kind === LAYER_KIND)
 
-/** Another player's layer in the chunk: surveyed at revision 5, with these cells changed. */
-async function othersLayer(changes: Map<number, number>, surveyed: number): Promise<NostrEvent> {
+/**
+ * Another player's layer in the chunk: surveyed at revision 5, with these
+ * cells changed. `named`: its builder key named on one of the author's own
+ * moves (seeded beside it), so it counts; otherwise a throwaway forgery that
+ * never counts.
+ */
+async function othersLayer(w: World, changes: Map<number, number>, surveyed: number, named: boolean): Promise<void> {
   const builder = generateSecretKey()
-  const author = getPublicKey(generateSecretKey())
+  const authorSk = generateSecretKey()
+  const author = getPublicKey(authorSk)
   const { key, lookupId } = chunkKeys(C)
-  const plaintext = { planes: [encodePlane(C, 5, surveyed, changes)] }
-  return signEvent({ kind: LAYER_KIND, created_at: surveyed, content: '', tags: [['d', lookupId], ['p', author], ['encrypted', 'aes-256-gcm', await encryptForRegion(key, JSON.stringify(plaintext))], ['version', '1']] }, builder)
+  const plaintext = { planes: [encodePlane(C, 5, surveyed, changes)], cobuilders: [] }
+  w.relays[0].seed(signEvent({ kind: LAYER_KIND, created_at: surveyed, content: '', tags: [['d', lookupId], ['p', author], ['encrypted', 'aes-256-gcm', await encryptForRegion(key, JSON.stringify(plaintext))], ['version', '1']] }, builder))
+  if (named) {
+    const k = getPublicKey(builder)
+    w.relays[0].seed(signEvent({ kind: 3333, created_at: surveyed - 60, content: '', tags: [['A', 'hop'], ['builder', k], ['b', k]] }, authorSk))
+  }
+}
+
+/** A row of the chunk's x = 0 face where the ground is solid four cells deep (local x 0 to 3), near the middle. */
+function solidRow(): { y: number; z: number } {
+  const g = groundOf(C, 5)!
+  for (let r = 0; r < 14; r++) for (let y = 16 - r; y <= 16 + r; y++) for (let z = 16 - r; z <= 16 + r; z++) {
+    if ([0, 1, 2, 3].every((x) => g.blocks[cellIndex(x, y, z)] !== 0)) return { y, z }
+  }
+  throw new Error('no solid row')
+}
+
+/** An agent named and standing two gibsons outside the chunk's x = 0 face, at row (y, z). */
+async function namedAt(y: number, z: number, config: Parameters<typeof world>[1] = {}): Promise<World> {
+  const w = await agentBeside(config, placeOf({ x: C.X - 1n, y: C.Y + BigInt(y), z: C.Z + BigInt(z) }, 0))
+  expect((await w.call('survey_chunk', { at: { dx: 5 } })).isError).toBe(true)
+  await w.agent.hop({ target: { dx: -1 } })
+  expect(w.agent.blocks.builder.named).toBe(true)
+  return w
 }
 
 describe('blocks', () => {
@@ -119,7 +148,7 @@ describe('blocks', () => {
     }
     expect(buried).not.toBeNull()
     const deep = await w.call('dig', { cells: [{ dx: buried![0], dy: buried![1], dz: buried![2] }] })
-    expect(deep.data.stopped).toMatch(/buried/)
+    expect(deep.data.stopped).toMatch(/out of sight/)
     expect(layersOn(w)).toHaveLength(1)
 
     const dug = await w.call('dig', { cells: [{ dx, dy, dz }] })
@@ -166,11 +195,11 @@ describe('blocks', () => {
     expect(w.agent.blocks.builder.named).toBe(true)
     const head = w.agent.here().position
     const ground = groundOf(C, 5)!
-    // Someone surveyed the chunk and placed a block on its face right in front of the agent, where the ground is open or not.
+    // Someone (a named key) surveyed the chunk and placed a block on its face right in front of the agent.
     const y = Number(head.y - C.Y), z = Number(head.z - C.Z)
     const front = cellIndex(0, y, z)
     const placedId = ground.blocks[front] === 2 ? 3 : 2
-    w.relays[0].seed(await othersLayer(new Map([[front, placedId]]), nowSeconds() - 3600))
+    await othersLayer(w, new Map([[front, placedId]]), nowSeconds() - 3600, true)
 
     const s = await w.call('survey_chunk', { at: { dx: 5 } })
     expect(s.isError, s.text).toBe(false)
@@ -191,5 +220,110 @@ describe('blocks', () => {
     expect(second.isError).toBe(true)
     expect(second.text).toMatch(/1 new chunks in the last hour/)
     expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey)).toHaveLength(0)
+  }, 120_000)
+
+  it('does not count a forged survey or a forged tunnel: the chunk is unsurveyed, the buried block stays out of sight', async () => {
+    const { y, z } = solidRow()
+    const w = await namedAt(y, z)
+    // A throwaway key, named nowhere, claims the chunk and carves a tunnel from the face to the fourth cell in.
+    await othersLayer(w, new Map([[cellIndex(0, y, z), 0], [cellIndex(1, y, z), 0], [cellIndex(2, y, z), 0]]), nowSeconds() - 3600, false)
+    const s = await w.call('survey_chunk', { at: { dx: 5 } })
+    expect(s.isError, s.text).toBe(false)
+    expect(s.data.surveyedNow).toBe(true)
+    // The ground is whole for the agent: the face block is there, but the forger's cells are never its to touch.
+    const look = await w.call('look_blocks')
+    const listed = (look.data.kinds as Array<{ at: number[][] }>).flatMap((k) => k.at.map((a) => a.join(',')))
+    expect(listed).not.toContain('5,0,0')
+    expect(listed).not.toContain('2,0,0')
+    expect(look.data.othersBlocks).toBeGreaterThan(0)
+    const deep = await w.call('dig', { cells: [{ dx: 5, dy: 0, dz: 0 }] })
+    expect(deep.data.stopped).toMatch(/out of sight/)
+    const face = await w.call('dig', { cells: [{ dx: 2, dy: 0, dz: 0 }] })
+    expect(face.data.stopped).toMatch(/another player's work/)
+    expect((await w.call('blocks')).data.held).toEqual([])
+  }, 120_000)
+
+  it('sees by line of sight: a block over a cave that opens far away is neither listed nor dug', async () => {
+    const { y, z } = solidRow()
+    const w = await namedAt(y, z)
+    // A named builder hollowed a cave behind the face (local x 3) and a tunnel from it out of the far side (x 31).
+    const cave = new Map<number, number>()
+    for (let x = 3; x < 32; x++) cave.set(cellIndex(x, y, z), 0)
+    await othersLayer(w, cave, nowSeconds() - 3600, true)
+    const s = await w.call('survey_chunk', { at: { dx: 5 } })
+    expect(s.data.surveyedNow).toBe(false)
+    // Local x 2 opens onto the cave (the flood would call it showing) but no straight line from the agent reaches it.
+    const look = await w.call('look_blocks')
+    const listed = (look.data.kinds as Array<{ at: number[][] }>).flatMap((k) => k.at.map((a) => a.join(',')))
+    expect(listed).toContain('2,0,0')
+    expect(listed).not.toContain('4,0,0')
+    const dig = await w.call('dig', { cells: [{ dx: 4, dy: 0, dz: 0 }] })
+    expect(dig.data.stopped).toMatch(/out of sight/)
+    // The same answer for an open cell out of sight: nothing about the cave is told.
+    const hollow = await w.call('dig', { cells: [{ dx: 5, dy: 0, dz: 0 }] })
+    expect(hollow.data.stopped).toMatch(/out of sight/)
+  }, 120_000)
+
+  it('signs and queues the layer before the bag changes: a failure mid-dig leaves the bag as it was', async () => {
+    const { y, z } = solidRow()
+    const w = await namedAt(y, z)
+    expect((await w.call('survey_chunk', { at: { dx: 5 } })).data.surveyedNow).toBe(true)
+    const before = layersOn(w).length
+    const spy = vi.spyOn(w.agent.outbox, 'add').mockImplementationOnce(() => { throw new Error('the disk is full') })
+    const dug = await w.call('dig', { cells: [{ dx: 2, dy: 0, dz: 0 }] })
+    spy.mockRestore()
+    expect(dug.isError).toBe(true)
+    expect(layersOn(w)).toHaveLength(before)
+    expect(w.agent.blocks.inventory.unsynced).toBe(false)
+    expect((await w.call('blocks')).data.held).toEqual([])
+    expect(w.relays[0].all().filter((e) => e.kind === INVENTORY_KIND)).toHaveLength(0)
+    // The same cell digs once all is well, and is credited once.
+    const again = await w.call('dig', { cells: [{ dx: 2, dy: 0, dz: 0 }] })
+    expect((again.data.dug as unknown[]).length).toBe(1)
+    expect(((await w.call('blocks')).data.held as Array<{ count: number }>)[0].count).toBe(1)
+  }, 120_000)
+
+  it('stops with nothing done when the agent moves during a dig', async () => {
+    const { y, z } = solidRow()
+    const w = await namedAt(y, z)
+    expect((await w.call('survey_chunk', { at: { dx: 5 } })).data.surveyedNow).toBe(true)
+    const before = layersOn(w).length
+    const real = w.agent.keeper.place.bind(w.agent.keeper)
+    const load = w.agent.blocks.inventory.load.bind(w.agent.blocks.inventory)
+    let landed = false
+    // Once the dig has read the chunk and the bag, the head stands somewhere else, as if a move landed mid-dig.
+    const bag = vi.spyOn(w.agent.blocks.inventory, 'load').mockImplementation(async () => { const r = await load(); landed = true; return r })
+    const spy = vi.spyOn(w.agent.keeper, 'place').mockImplementation(() => (landed ? { ...real(), hex: 'f'.repeat(64) } : real()))
+    const dug = await w.call('dig', { from: { dx: 2 }, direction: { dx: 1 }, length: 2 })
+    spy.mockRestore()
+    bag.mockRestore()
+    expect(dug.isError).toBe(true)
+    expect(dug.text).toMatch(/moved during the dig/)
+    expect(layersOn(w)).toHaveLength(before)
+    expect((await w.call('blocks')).data.held).toEqual([])
+  }, 120_000)
+
+  it('writes the bag only over the canonical relay\'s answer', async () => {
+    const w = await agentBeside({}, START, [CANON, MINOR])
+    // The canonical relay is silent; the other relay has no record. That proves nothing: nothing is written.
+    w.relays[0].policy.silent = true
+    w.agent.blocks.inventory.add(1, 2)
+    const r = await w.agent.blocks.inventory.sync()
+    expect(r.ok).toBe(false)
+    expect(r.why).toMatch(/canonical relay did not answer/)
+    expect(w.relays[1].all().filter((e) => e.kind === INVENTORY_KIND)).toHaveLength(0)
+  }, 120_000)
+
+  it('replaces a builder key retired by name on one of its own moves', async () => {
+    const w = await agentBeside()
+    // One of the agent's own moves (another device's) retired its builder key by name: a new key is made.
+    const sk = keyOf(w)
+    const old = w.agent.blocks.builder.ensure(nowSeconds()).pubkey
+    w.relays[0].seed(signEvent({ kind: 3333, created_at: nowSeconds() - 30, content: '', tags: [['A', 'hop'], ['builder-retire', old], ['R', old]] }, sk))
+    const t = await w.call('survey_chunk')
+    expect(t.isError).toBe(true)
+    expect(t.text).toMatch(/builder key was retired/)
+    expect(w.agent.blocks.builder.pubkey).not.toBe(old)
+    expect(w.agent.blocks.builder.named).toBe(false)
   }, 120_000)
 })
