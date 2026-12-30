@@ -38,12 +38,13 @@ import { normalizeURL } from 'nostr-tools/utils';
 import { encryptForRegion } from '../hidden/crypto.js';
 import { parseCoordinate } from '../space/coords.js';
 import { Refusal } from '../tool.js';
-import { CELLS, LAYER_MAX_BYTES, NEWEST_GROUND_REVISION, OPEN_GROUND, blockName, cellIndex, chunkId, chunkKeys, chunkOf, decodePlane, encodePlane, groundOf, inHome, isMade, } from './ground.js';
+import { CELLS, LAYER_MAX_BYTES, NEWEST_GROUND_REVISION, OPEN_GROUND, blockName, cellIndex, chunkFromId, chunkId, chunkKeys, chunkOf, chunkPlus, decodePlane, encodePlane, groundOf, inHome, isMade, } from './ground.js';
 import { Hood, LAYER_KIND, chunkView, hoodChunks, newestPerBuilder, openLayer, serializedBytes } from './view.js';
 import { BuilderKey, OwnLayers, SurveyCharge, SURVEY_CHARGE_CHUNKS, SURVEY_CHARGE_SECONDS, UndoneLayers } from './state.js';
 import { AUTHORS_MAX, BuilderChecks, CHECK_AUTHORS_MAX, FUTURE_SLACK_SECONDS } from './keys.js';
 import { inSight, placeableInSight } from './sight.js';
 import { Inventory } from './inventory.js';
+import { NEBULA_RADIUS_MAX, SurveyQueue, chunkCenter, nebulaRound } from './nebula.js';
 /** How long SURVEY is held (ONOSENDAI terrain/surveyHold.ts SURVEY_HOLD_MS). */
 export const SURVEY_HOLD_MS = 5000;
 /** How long a block takes to dig: about a fast player's clicking. */
@@ -61,12 +62,20 @@ const RARITY = [197, 192, 196, 43, 195, 194, 193, 42, 7, 12, 8, 13, 14, 41, 40, 
 const COMMON = new Set([6, 3, 5, 4, 2, 1]);
 const rankOf = (id) => { const i = RARITY.indexOf(id); return i >= 0 ? i : RARITY.indexOf(9) - 0.5 + id / 1000; };
 const GROUND_NAMES = { temperate: 'Temperate', dune: 'Dune', frozen: 'Frozen', volcanic: 'Volcanic', crystal: 'Crystal', karst: 'Karst' };
+/** Where a survey report's links point: ONOSENDAI opens the place. */
+export const PLACE_LINK = 'https://www.onosendai.tech/C/';
+/** The most a survey report holds: message_operator's limit (operator.ts MAX_OPERATOR_MESSAGE). */
+const REPORT_MAX = 4000;
+/** The chunks of a report with a link of their own (the richest), and the kinds of find listed for each. */
+const REPORT_LINKS = 5;
+const REPORT_FINDS = 4;
 export class Blocks {
     deps;
     builder;
     own;
     undone;
     charge;
+    queue;
     inventory;
     checks;
     /** The builder key last found fit to name (never retired), by namedOrRefuse. */
@@ -80,6 +89,7 @@ export class Blocks {
         this.own = new OwnLayers(deps.dir);
         this.undone = new UndoneLayers(deps.dir);
         this.charge = new SurveyCharge(deps.dir, deps.chargeSeconds ?? SURVEY_CHARGE_SECONDS);
+        this.queue = new SurveyQueue(deps.dir);
         this.now = deps.now ?? (() => Math.floor(Date.now() / 1000));
         this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
         this.checks = new BuilderChecks(deps.relays, this.now);
@@ -474,8 +484,8 @@ export class Blocks {
             return { text: `${by}\n${card.text}`, data: { surveyedNow: surveyed, ...card.data } };
         });
     }
-    /** survey_chunk with around: the 27 chunks round the agent on one charge, nearest first, past the reach rule. */
-    async surveyAround() {
+    /** survey_chunk with around: the 27 chunks round the agent on one charge, nearest first, past the reach rule; `only` these (the queue's). */
+    async surveyAround(only) {
         const head = this.headOrRefuse();
         const center = chunkOf(head.position, head.plane);
         const now = this.now();
@@ -487,6 +497,8 @@ export class Blocks {
         const skipped = new Map();
         const targets = [];
         for (const n of offsets) {
+            if (only && !only.has(chunkId(n.chunk)))
+                continue;
             const v = r.views.get(chunkId(n.chunk));
             if (v.surveyed)
                 continue;
@@ -538,6 +550,224 @@ export class Blocks {
             text: `${head2} Chunks as offsets [right, up, toward the black sun] from yours, nearest first; survey_chunk on one chunk gives its full card (showing and buried).\n${rows.map(line).join('\n')}`,
             data: { surveyedNow: made.size, chunks: rows },
         };
+    }
+    /**
+     * nebula: the hardness of the chunks round a place (where the agent stands
+     * by default), hardest first, from terrain K alone: never a chunk's ground
+     * or where a block lies (nebula.ts).
+     */
+    nebula(input) {
+        const head = this.headOrRefuse();
+        const at = input.at === undefined ? head : parseCoordinate(input.at, head);
+        const radius = Blocks.radiusOrRefuse(input.radius);
+        const rows = nebulaRound(at, radius);
+        const shown = rows.slice(0, 27);
+        const line = (r) => `[${r.offset.join(',')}] hardness ${r.max} of 8 at its hardest, ${r.mean} on average${r.side === 'none' ? '' : `, ${r.side}`}`;
+        const hard = rows.filter((r) => r.max >= 4).length;
+        return {
+            text: `Hardness of the ${rows.length} chunks round ${input.at === undefined ? 'you' : 'that place'}, hardest first, as chunk offsets [right, up, toward the black sun] from its chunk${rows.length > shown.length ? ` (the hardest ${shown.length})` : ''}. ${hard} of them reach hardness 4 or more: the rare finds appear only where a chunk's hardest cube is hard enough. This is the terrain a nebula is drawn from, not the ground: survey to see what a chunk holds.\n${shown.map(line).join('\n')}`,
+            data: { radius, chunks: rows },
+        };
+    }
+    static radiusOrRefuse(r) {
+        const radius = r ?? 1;
+        if (!Number.isInteger(radius) || radius < 0 || radius > NEBULA_RADIUS_MAX)
+            throw new Refusal(`radius is the chunks out from the middle, 0 to ${NEBULA_RADIUS_MAX}.`);
+        return radius;
+    }
+    /**
+     * survey_queue: start the survey of the chunks round a place, stop it, or
+     * (with nothing) say where it stands. The queue surveys what the agent's
+     * charge reaches from where it stands, between turns (pump); it never
+     * moves the agent.
+     */
+    async surveyQueue(input) {
+        if (input.stop) {
+            const was = this.queue.active();
+            this.queue.stop();
+            return { text: was ? 'Survey queue stopped. What it surveyed stays surveyed; survey_report still sends its cards.' : 'No survey queue is running.', data: { queue: this.queueData() } };
+        }
+        if (input.at === undefined && input.radius === undefined && input.min_hardness === undefined) {
+            return { text: this.queueWords() ?? 'No survey queue. Start one with at (a place, default where you stand) and radius.', data: { queue: this.queueData() } };
+        }
+        const head = this.headOrRefuse();
+        const at = input.at === undefined ? head : parseCoordinate(input.at, head);
+        if (at.plane !== head.plane)
+            throw new Refusal('That place is in the other plane. You survey chunks in the plane you stand in.');
+        const radius = Blocks.radiusOrRefuse(input.radius);
+        const min = input.min_hardness ?? 0;
+        if (!Number.isInteger(min) || min < 0 || min > 8)
+            throw new Refusal('min_hardness is 0 to 8.');
+        // The builder key first, so a queue never starts that could not survey.
+        await this.one(() => this.namedOrRefuse());
+        this.queueProblem = null;
+        const q = this.queue.start(chunkOf(at.position, at.plane), radius, min, this.now());
+        if (q.chunks.length === 0) {
+            this.queue.stop();
+            throw new Refusal(`No chunk round that place is hardness ${min} or more. Nothing was queued.`);
+        }
+        this.queue.settle(chunkOf(head.position, head.plane));
+        void this.pump();
+        return {
+            text: `Queued ${q.chunks.length} chunk(s) round that place${min ? ` with hardness ${min} or more` : ''}. Between your turns the queue surveys every one your charge reaches from where you stand, the 27 round you on each charge, every ${this.charge.seconds} s. When the rest needs a hop it says where (orders_waiting's surveyQueue; your waker wakes you), and when all are surveyed, call survey_report to send your operator the cards. It never moves you. ${this.queueWords() ?? ''}`.trim(),
+            data: { queue: this.queueData() },
+        };
+    }
+    /** The queue as orders_waiting and survey_queue show it, or null with none. */
+    queueData() {
+        const q = this.queue.file;
+        if (!q)
+            return null;
+        const n = (st) => q.chunks.filter((c) => c.state === st).length;
+        const nextSpot = q.state === 'hop' && q.nextSpot ? chunkCenter(chunkFromId(q.nextSpot)).hex : null;
+        const wakeKey = q.state === 'hop' && q.nextSpot ? `hop:${q.startedAt}:${q.nextSpot}` : q.state === 'done' ? `done:${q.startedAt}` : null;
+        return { state: q.state, surveyed: n('surveyed'), skipped: n('skipped'), waiting: n('waiting'), total: q.chunks.length, nextSpot, wakeKey, problem: this.active() ? this.queueProblem : null };
+    }
+    /** The queue in words, or null with none. */
+    queueWords() {
+        const d = this.queueData();
+        if (!d)
+            return null;
+        const tally = `${d.surveyed} of ${d.total} surveyed${d.skipped ? `, ${d.skipped} skipped` : ''}${d.problem ? ` (its last try: ${d.problem})` : ''}`;
+        switch (d.state) {
+            case 'running': return `Survey queue: ${tally}; surveying what your charge reaches from where you stand.`;
+            case 'hop': return `Survey queue: ${tally}; the rest needs a hop: hop to ${d.nextSpot} and it goes on.`;
+            case 'done': return `Survey queue done: ${tally}. Call survey_report to send your operator the cards.`;
+            case 'reported': return `Survey queue reported: ${tally}.`;
+            default: return `Survey queue stopped: ${tally}.`;
+        }
+    }
+    pumping = null;
+    /** Why the queue's last step surveyed nothing, while it is so (queueData). */
+    queueProblem = null;
+    active() { return this.queue.active(); }
+    /**
+     * One step of the survey queue, between turns (the agent calls it every
+     * few seconds): when the charge is ready and a waiting chunk is within the
+     * 27 round where the agent stands, survey round it and read each card;
+     * then settle what comes next. Nothing while a block action runs, while a
+     * STOP holds, or with no chain. Never moves the agent.
+     */
+    pump() {
+        // A step already under way is the one asked for.
+        if (this.pumping)
+            return this.pumping;
+        this.pumping = this.pumpStep().finally(() => { this.pumping = null; });
+        return this.pumping;
+    }
+    async pumpStep() {
+        if (!this.queue.active() || this.busy)
+            return;
+        if (this.deps.halted?.())
+            return;
+        const head = this.deps.head();
+        if (!head)
+            return;
+        const here = chunkOf(head.position, head.plane);
+        const reach = this.queue.waitingInReach(here);
+        if (reach.length === 0) {
+            this.queue.settle(here);
+            return;
+        }
+        if (this.charge.wait(this.now()) > 0)
+            return;
+        try {
+            await this.one(async () => {
+                const res = await this.surveyAround(new Set(reach.map((c) => c.id)));
+                const rows = res.data.chunks;
+                const byId = new Map(rows.map((r) => [chunkId(chunkPlus(here, r.offset[0], r.offset[1], r.offset[2])), r]));
+                for (const c of reach) {
+                    const r = byId.get(c.id);
+                    if (!r)
+                        continue;
+                    if (r.state === 'skipped') {
+                        this.queue.mark(c.id, 'skipped', { why: r.why ?? '' });
+                        continue;
+                    }
+                    if (r.state !== 'surveyed now' && r.state !== 'surveyed before')
+                        continue;
+                    // Each chunk's full card (showing and buried need its own neighbors), read as survey_chunk reads it.
+                    const cr = await this.read(chunkFromId(c.id));
+                    if (!cr.answered)
+                        continue;
+                    const v = cr.views.get(c.id);
+                    if (v.surveyed)
+                        this.queue.mark(c.id, 'surveyed', { card: this.card(v, cr.hood) });
+                }
+                this.queueProblem = null;
+            });
+        }
+        catch (err) {
+            this.queueProblem = err instanceof Error ? err.message : String(err);
+            this.deps.log(`survey queue: ${this.queueProblem}; tried again shortly`);
+        }
+        finally {
+            this.queue.save();
+            const now = this.deps.head();
+            if (now)
+                this.queue.settle(chunkOf(now.position, now.plane));
+        }
+    }
+    /**
+     * survey_report: one private DM to the operator with the queue's cards:
+     * each chunk with finds, rarest first, its link and hardness, then the
+     * chunks of common rock. With send: false, the words only.
+     */
+    async surveyReport(input) {
+        const q = this.queue.file;
+        if (!q)
+            throw new Refusal('No survey queue: start one with survey_queue.');
+        const done = q.chunks.filter((c) => c.state === 'surveyed' && c.card);
+        if (done.length === 0)
+            throw new Refusal('The survey queue has no surveyed chunk yet: nothing to report.');
+        const link = (id) => `${PLACE_LINK}${chunkCenter(chunkFromId(id)).hex}`;
+        const findsOf = (c) => (c.card.data.finds ?? []);
+        const rich = done.filter((c) => findsOf(c).length > 0).sort((a, b) => rankOf(findsOf(a)[0].id) - rankOf(findsOf(b)[0].id));
+        const plain = done.filter((c) => findsOf(c).length === 0);
+        const waiting = q.chunks.filter((c) => c.state === 'waiting').length;
+        const skipped = q.chunks.filter((c) => c.state === 'skipped').length;
+        const head = `Survey of ${q.chunks.length} chunk(s) round ${link(q.middle)}: ${done.length} surveyed${skipped ? `, ${skipped} closed to agents` : ''}${waiting ? `, ${waiting} not yet` : ''}. Each is surveyed for everyone now: walk in and dig. Chunks as [right, up, toward the black sun] from the middle one, h its hardness of 8; finds rarest first, how many left (buried). Never where a block lies.`;
+        const lines = [];
+        let size = head.length;
+        let left = 0;
+        const push = (l) => { if (size + l.length + 1 <= REPORT_MAX - 40) {
+            lines.push(l);
+            size += l.length + 1;
+        }
+        else
+            left++; };
+        const where = (c) => `[${c.offset.join(',')}]`;
+        const h = (c) => { const x = c.card.data.hardness; return x ? `h${x.max}` : 'plot'; };
+        const finds = (c) => {
+            const all = findsOf(c);
+            const top = all.slice(0, REPORT_FINDS).map((f) => `${f.name} ${f.left}${f.buried ? ` (${f.buried} buried)` : ''}`).join(', ');
+            return all.length > REPORT_FINDS ? `${top}, ${all.length - REPORT_FINDS} more kind(s)` : top;
+        };
+        // The richest chunks with a link to walk in by; the rest by offset.
+        rich.forEach((c, i) => push(`${i < REPORT_LINKS ? `${link(c.id)} ` : ''}${where(c)} ${h(c)}: ${finds(c)}.`));
+        if (plain.length) {
+            let line = `Only common rock: ${plain.length} chunk(s):`;
+            let shown = 0;
+            for (const c of plain) {
+                const part = ` ${where(c)} ${h(c)},`;
+                if (size + line.length + part.length + 1 > REPORT_MAX - 40)
+                    break;
+                line += part;
+                shown++;
+            }
+            lines.push(line.replace(/,$/, '.'));
+            size += line.length + 1;
+            left += plain.length - shown;
+        }
+        const text = [head, ...lines, ...(left ? [`And ${left} more not listed here.`] : [])].join('\n');
+        if (input.send === false)
+            return { text, data: { sent: false, report: text, chunks: done.length } };
+        if (!this.deps.messageOperator)
+            throw new Refusal('This server has no way to message your operator.');
+        const sent = await this.deps.messageOperator(text);
+        if (q.state === 'done')
+            this.queue.reported();
+        return { text: `${sent.text}\nThe report:\n${text}`, data: { sent: true, report: text, chunks: done.length } };
     }
     /** look_blocks: the blocks in sight within reach, as the cursor reaches them. */
     lookBlocks() {

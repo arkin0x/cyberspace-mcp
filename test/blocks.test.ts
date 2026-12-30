@@ -257,6 +257,54 @@ describe('blocks', () => {
     expect(past.data.surveyedNow).toBe(false)
   }, 120_000)
 
+  it('reads the hardness round a place, then the survey queue surveys a nebula between turns and reports it', async () => {
+    const w = await agentBeside({ blocksQueueMs: 3_600_000 })
+    // A queue never starts before the builder key is named: it makes the key, and the next hop names it.
+    expect((await w.call('survey_queue', { at: { dx: -33 }, radius: 1 })).text).toMatch(/not named yet/)
+    expect(w.agent.blocks.queueData()).toBeNull()
+    await w.agent.hop({ target: { dx: -1 } })
+    // nebula: terrain only, 27 chunks hardest first, no ground and no block anywhere.
+    const neb = await w.call('nebula', { at: { dx: 3 } })
+    expect(neb.isError, neb.text).toBe(false)
+    const rows = neb.data.chunks as Array<{ offset: number[]; max: number; mean: number; side: string }>
+    expect(rows).toHaveLength(27)
+    for (let i = 1; i < rows.length; i++) expect(rows[i - 1].max).toBeGreaterThanOrEqual(rows[i].max)
+    expect(JSON.stringify(neb.data)).not.toMatch(/ground|finds|"(x|y|z|at|position)"/)
+    expect(layersOn(w)).toHaveLength(0)
+    // The queue round the chunk two from C; the agent stands in the chunk beside that, so 18 of the 27 are in its reach.
+    const q = await w.call('survey_queue', { at: { dx: -33 }, radius: 1 })
+    expect(q.isError, q.text).toBe(false)
+    await w.agent.blocks.pump()
+    let d = w.agent.blocks.queueData()!
+    expect(d.surveyed, w.log.filter((l) => l.includes('survey queue')).join('\n')).toBe(18)
+    expect(d).toMatchObject({ state: 'hop', surveyed: 18, waiting: 9, total: 27 })
+    expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey)).toHaveLength(18)
+    // The queue never moves the agent: it names the chunk to stand in (the middle one's center), and orders_waiting carries it.
+    expect(d.nextSpot).toBe(placeOf({ x: C.X - 64n + 16n, y: C.Y + 16n, z: C.Z + 16n }, 0).hex)
+    expect(w.agent.keeper.place().position.x).toBe(C.X - 2n)
+    const ow = await w.agent.ordersWaiting()
+    expect((ow.data.surveyQueue as { wakeKey: string }).wakeKey).toMatch(/^hop:/)
+    await w.agent.hop({ target: { dx: -32 } })
+    await w.agent.blocks.pump()
+    d = w.agent.blocks.queueData()!
+    expect(d).toMatchObject({ state: 'done', surveyed: 27, waiting: 0 })
+    expect(d.wakeKey).toMatch(/^done:/)
+    expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey)).toHaveLength(27)
+    // The report: one DM's words, each chunk linked by its center, cards with showing and buried, never where a block lies.
+    const r = await w.call('survey_report', { send: false })
+    expect(r.isError, r.text).toBe(false)
+    const text = r.data.report as string
+    expect(text.length).toBeLessThanOrEqual(4000)
+    expect(text).toContain('Survey of 27 chunk(s) round https://www.onosendai.tech/C/')
+    // Every chunk is in it, by its offset from the middle one; the richest with a link of its own.
+    expect((text.match(/\[-?\d,-?\d,-?\d\] (h\d|plot)/g) ?? []).length, text).toBe(27)
+    expect(text.match(/https:\/\/www\.onosendai\.tech\/C\/[0-9a-f]{64}/g)!.length).toBeGreaterThan(1)
+    expect(text).not.toMatch(/not listed/)
+    if (/showing/.test(text)) expect(text).toMatch(/\d+ showing, \d+ buried/)
+    // STOP-free stop: a stopped queue does nothing more.
+    expect((await w.call('survey_queue', { stop: true })).text).toMatch(/No survey queue is running/)
+  }, 180_000)
+
   it('ignores a throwaway key\'s forged survey and tunnel: the chunk is unsurveyed and the buried block stays out of sight', async () => {
     const { y, z } = solidRow()
     const w = await namedAt(y, z)

@@ -143,6 +143,8 @@ export interface AgentConfig {
   blocksHoldMs?: number
   blocksDigMs?: number
   blocksChargeSeconds?: number
+  /** How often the survey queue takes a step, in ms (tests). */
+  blocksQueueMs?: number
   /** Tests: the fake network's WebSocket, a known calibration, shorter relay waits. */
   websocketImplementation?: unknown
   calibration?: Calibration
@@ -463,6 +465,7 @@ export class Agent {
   readonly notes: Notes
   /** Survey, dig and build with blocks (blocks/blocks.ts): the builder key, the agent's layers, the bag, the survey charge. */
   readonly blocks: Blocks
+  private readonly queueTimer: ReturnType<typeof setInterval>
   /** Restores in flight, by trash entry: one at a time each (review of 485a2df). */
   private readonly restoring = new Map<string, Promise<void>>()
   calibration: Calibration
@@ -542,7 +545,12 @@ export class Agent {
       sealToSelf: (text) => this.sealToSelf(text), openFromSelf: (payload) => this.openFromSelf(payload),
       sign: (t) => this.sign(t), assertLock: (what) => held.assert(what), log: this.log,
       holdMs: config.blocksHoldMs, digMs: config.blocksDigMs, chargeSeconds: config.blocksChargeSeconds,
+      halted: () => this.operatorChannel.haltedSince() !== null,
+      messageOperator: (text) => this.operatorChannel.message(text),
     })
+    // The survey queue goes on between turns (blocks.ts pump): a step every few seconds while it has work.
+    this.queueTimer = setInterval(() => { void this.blocks.pump() }, config.blocksQueueMs ?? 5000)
+    this.queueTimer.unref()
     this.budget = new Budget(config.capCallSeconds, config.capSessionSeconds, {
       capDailySeconds: config.capDailySeconds ?? DEFAULT_CAP_DAILY_SECONDS,
       store: { read: () => dir.readJson<unknown>(DAILY_BUDGET_FILE, null), write: (r) => dir.writeJson(DAILY_BUDGET_FILE, r) },
@@ -1718,6 +1726,10 @@ export class Agent {
     // Chat heard in the room and not yet listened to (arkinox, 2026-10-11),
     // from memory. Only lines that address the agent (a mention) carry wake,
     // and a stranger's are rate limited in chat.ts; the rest are context.
+    // The survey queue (blocks.ts): a hop it needs, or its end, wakes the agent once each (wakeKey).
+    const sq = this.blocks.queueData()
+    const surveyQueue = sq && (sq.state === 'hop' || sq.state === 'done' || sq.state === 'running') ? sq : null
+    const queueWords = surveyQueue?.wakeKey ? ` ${this.blocks.queueWords()}` : ''
     const heard = this.chat.unreadSummary()
     // Below the update notice's min_safe, a stranger's line wakes nothing and is not counted (updates.ts GATED_FEATURES).
     const chatHeard = this.strangersOff()
@@ -1730,7 +1742,7 @@ export class Agent {
     try {
       result = await this.operatorChannel.ordersWaiting()
     } catch (err) {
-      if ((!operatorMoved && !roamDue && chatHeard.wake === null && !followSwitchedOff) || !(err instanceof Refusal)) throw err
+      if ((!operatorMoved && !roamDue && chatHeard.wake === null && !followSwitchedOff && !surveyQueue?.wakeKey) || !(err instanceof Refusal)) throw err
       result = { text: `Could not count orders: ${err.message}`, data: { orders: null, ordersError: err.message } }
     }
     // The ride's state rides along (arkinox, 2026-10-11), so the waker that
@@ -1752,7 +1764,7 @@ export class Agent {
     const since = this.operatorChannel.haltedSince()
     const halted = since === null ? null : { since: new Date(since * 1000).toISOString() }
     const haltWords = since === null ? '' : ` ${this.operatorChannel.haltLine()}`
-    return { text: `${result.text}${words}${movedWords}${roamWords}${chatWords}${offWords}${haltWords}`, data: { ...result.data, ride, operatorMoved, roamDue, chatHeard, followSwitchedOff, halted } }
+    return { text: `${result.text}${words}${movedWords}${roamWords}${queueWords}${chatWords}${offWords}${haltWords}`, data: { ...result.data, ride, operatorMoved, roamDue, surveyQueue, chatHeard, followSwitchedOff, halted } }
   }
 
   /**
@@ -4111,6 +4123,23 @@ export class Agent {
     return this.blocks.surveyChunk(input)
   }
 
+  /** The hardness of the chunks round a place (blocks/nebula.ts): terrain only, never ground. */
+  async nebula(input: { at?: CoordinateInput; radius?: number }): Promise<ToolResult> {
+    await this.refreshChain()
+    return this.blocks.nebula(input)
+  }
+
+  /** Start, stop or show the survey queue (blocks/blocks.ts pump): it goes on between turns and never moves the agent. */
+  async surveyQueue(input: { at?: CoordinateInput; radius?: number; min_hardness?: number; stop?: boolean }): Promise<ToolResult> {
+    await this.refreshChain()
+    return this.blocks.surveyQueue(input)
+  }
+
+  /** The survey queue's cards in one DM to the operator. */
+  surveyReport(input: { send?: boolean }): Promise<ToolResult> {
+    return this.blocks.surveyReport(input)
+  }
+
   async lookBlocks(): Promise<ToolResult> {
     await this.refreshChain()
     return this.blocks.lookBlocks()
@@ -4145,6 +4174,14 @@ export class Agent {
       this.log(`STOP: ${stopped.length} job(s) stopped`)
     } catch (err) {
       this.log(`STOP: the jobs could not be stopped: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    if (this.blocks.queue.active()) {
+      try {
+        this.blocks.queue.stop()
+        this.log('STOP: the survey queue is stopped')
+      } catch (err) {
+        this.log(`STOP: the survey queue could not be stopped: ${err instanceof Error ? err.message : String(err)}`)
+      }
     }
     if (this.transit.rideState().state === 'computing') {
       try {
@@ -4224,6 +4261,7 @@ export class Agent {
   async stop(): Promise<void> {
     if (this.stopped) return
     this.stopped = true
+    clearInterval(this.queueTimer)
     // A proof computing on its thread is stopped; the move it was for is refused, nothing signed.
     for (const p of this.proofs) p.abort()
     // A ride computing in the background ends first, its finished leaves flushed to disk (arkinox, 2026-10-11).
