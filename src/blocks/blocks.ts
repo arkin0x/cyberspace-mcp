@@ -56,6 +56,12 @@ import { NEBULA_RADIUS_MAX, SurveyQueue, chunkCenter, nebulaRound, type QueuedCh
 
 /** How long SURVEY is held (ONOSENDAI terrain/surveyHold.ts SURVEY_HOLD_MS). */
 export const SURVEY_HOLD_MS = 5000
+/**
+ * The gap between a batch's claims: 2.5 a second, as place_layout paces
+ * addressable events under the canonical relay's limit (3 a second, a burst
+ * of 8), so 27 claims never trip it and the key checks after them answer.
+ */
+export const CLAIM_GAP_MS = 400
 /** How long a block takes to dig: about a fast player's clicking. */
 export const DIG_MS = 250
 /** A chunk is surveyed and built in only with the chain's head within this many gibsons of its box (ONOSENDAI world.ts REACH). */
@@ -91,6 +97,8 @@ export interface BlocksDeps {
   log: (line: string) => void
   now?: () => number
   holdMs?: number
+  /** The gap between a batch's claims, in ms (CLAIM_GAP_MS; tests). */
+  claimGapMs?: number
   digMs?: number
   /** The survey charge in seconds (state.ts SURVEY_CHARGE_SECONDS; tests). */
   chargeSeconds?: number
@@ -541,7 +549,8 @@ export class Blocks {
       await this.namedOrRefuse()
       await this.sleep(this.deps.holdMs ?? SURVEY_HOLD_MS)
       if (this.moved(head)) throw new Refusal('You moved during the survey, so it was not finished. Nothing was published; ask again from where you stand.')
-      for (const c of targets) {
+      for (const [i, c] of targets.entries()) {
+        if (i > 0) await this.sleep(this.deps.claimGapMs ?? CLAIM_GAP_MS)
         const why = await this.claimChunk(c, now)
         if (why) skipped.set(chunkId(c), `Not surveyed: ${why}.`)
         else made.add(chunkId(c))
@@ -553,13 +562,16 @@ export class Blocks {
       const id = chunkId(n.chunk)
       const v = r.views.get(id)!
       const offset: [number, number, number] = [n.dx, n.dy, n.dz]
-      const state = made.has(id) ? 'surveyed now' : skipped.has(id) ? 'skipped' : v.surveyed ? 'surveyed before' : 'not surveyed'
-      const facts = v.surveyed && !skipped.has(id) ? this.counts(v) : null
-      return { offset, state, why: skipped.get(id) ?? null, ...(facts ?? {}) }
+      // A chunk surveyed before but closed (a key the canonical relay did not answer for, or a claim that cannot be counted) shows no counts from a partial set of layers.
+      const closed = !made.has(id) && !skipped.has(id) && v.surveyed && v.closed ? Blocks.chunkRefusal(v) : null
+      const state = made.has(id) ? 'surveyed now' : skipped.has(id) ? 'skipped' : closed ? (v.closed === 'unanswered' ? 'cannot be checked right now' : 'closed') : v.surveyed ? 'surveyed before' : 'not surveyed'
+      const facts = v.surveyed && !skipped.has(id) && !closed ? this.counts(v) : null
+      return { offset, state, why: skipped.get(id) ?? closed ?? null, ...(facts ?? {}) }
     })
     const line = (x: (typeof rows)[number]): string => {
       const where = `[${x.offset.join(',')}]`
       if (x.state === 'skipped') return `${where} skipped: ${x.why}`
+      if (x.state === 'cannot be checked right now' || x.state === 'closed') return `${where} surveyed before; ${x.why}`
       if (!('ground' in x)) return `${where} not surveyed.`
       const finds = (x.finds ?? []).map((f) => `${f.name} ${f.left}`).join(', ')
       return `${where} ${x.state}: ${x.plot ? 'a plot (open ground)' : `${x.ground} ground, revision ${x.revision}`}; ${finds ? `finds ${finds}` : 'no finds'}; ${x.total} blocks.`

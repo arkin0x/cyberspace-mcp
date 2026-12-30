@@ -141,6 +141,8 @@ export interface AgentConfig {
   objectsPerSecond?: number
   /** Blocks (blocks/blocks.ts): the survey hold and the time a block takes, in ms, and the survey charge in seconds (tests). */
   blocksHoldMs?: number
+  /** The gap between a batch survey's claims, in ms (tests). */
+  blocksClaimGapMs?: number
   blocksDigMs?: number
   blocksChargeSeconds?: number
   /** How often the survey queue takes a step, in ms (tests). */
@@ -544,7 +546,7 @@ export class Agent {
       operator: () => (this.operatorProblem() ? null : this.operatorOfProfile()),
       sealToSelf: (text) => this.sealToSelf(text), openFromSelf: (payload) => this.openFromSelf(payload),
       sign: (t) => this.sign(t), assertLock: (what) => held.assert(what), log: this.log,
-      holdMs: config.blocksHoldMs, digMs: config.blocksDigMs, chargeSeconds: config.blocksChargeSeconds,
+      holdMs: config.blocksHoldMs, claimGapMs: config.blocksClaimGapMs, digMs: config.blocksDigMs, chargeSeconds: config.blocksChargeSeconds,
       halted: () => this.operatorChannel.haltedSince() !== null,
       messageOperator: (text) => this.operatorChannel.message(text),
     })
