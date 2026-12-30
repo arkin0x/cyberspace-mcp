@@ -38,12 +38,13 @@ import { normalizeURL } from 'nostr-tools/utils';
 import { encryptForRegion } from '../hidden/crypto.js';
 import { parseCoordinate } from '../space/coords.js';
 import { Refusal } from '../tool.js';
-import { CELLS, LAYER_MAX_BYTES, NEWEST_GROUND_REVISION, OPEN_GROUND, blockName, cellIndex, chunkId, chunkKeys, chunkOf, decodePlane, encodePlane, groundOf, inHome, isMade, } from './ground.js';
+import { CELLS, LAYER_MAX_BYTES, NEWEST_GROUND_REVISION, OPEN_GROUND, blockName, cellIndex, chunkFromId, chunkId, chunkKeys, chunkOf, decodePlane, encodePlane, groundOf, inHome, isMade, } from './ground.js';
 import { Hood, LAYER_KIND, chunkView, hoodChunks, newestPerBuilder, openLayer, serializedBytes } from './view.js';
 import { BuilderKey, OwnLayers, SurveyCharge, SURVEY_CHARGE_CHUNKS, SURVEY_CHARGE_SECONDS, UndoneLayers } from './state.js';
 import { AUTHORS_MAX, BuilderChecks, CHECK_AUTHORS_MAX, FUTURE_SLACK_SECONDS } from './keys.js';
 import { inSight, placeableInSight } from './sight.js';
 import { Inventory } from './inventory.js';
+import { NEBULA_RADIUS_MAX, QUEUE_TRIES, SurveyQueue, chunkCenter, chunksRound, nebulaRound, surveyReportText } from './nebula.js';
 /** How long SURVEY is held (ONOSENDAI terrain/surveyHold.ts SURVEY_HOLD_MS). */
 export const SURVEY_HOLD_MS = 5000;
 /**
@@ -52,6 +53,9 @@ export const SURVEY_HOLD_MS = 5000;
  * of 8), so 27 claims never trip it and the key checks after them answer.
  */
 export const CLAIM_GAP_MS = 400;
+/** The survey queue's back-off while nothing can move on: 5 s, doubling, at most 5 minutes. */
+const QUEUE_BACKOFF_S = 5;
+const QUEUE_BACKOFF_MAX_S = 300;
 /** How long a block takes to dig: about a fast player's clicking. */
 export const DIG_MS = 250;
 /** A chunk is surveyed and built in only with the chain's head within this many gibsons of its box (ONOSENDAI world.ts REACH). */
@@ -67,12 +71,15 @@ const RARITY = [197, 192, 196, 43, 195, 194, 193, 42, 7, 12, 8, 13, 14, 41, 40, 
 const COMMON = new Set([6, 3, 5, 4, 2, 1]);
 const rankOf = (id) => { const i = RARITY.indexOf(id); return i >= 0 ? i : RARITY.indexOf(9) - 0.5 + id / 1000; };
 const GROUND_NAMES = { temperate: 'Temperate', dune: 'Dune', frozen: 'Frozen', volcanic: 'Volcanic', crystal: 'Crystal', karst: 'Karst' };
+/** Where a survey report's links point: ONOSENDAI opens the place. */
+export const PLACE_LINK = 'https://www.onosendai.tech/C/';
 export class Blocks {
     deps;
     builder;
     own;
     undone;
     charge;
+    queue;
     inventory;
     checks;
     /** The builder key last found fit to name (never retired), by namedOrRefuse. */
@@ -86,6 +93,7 @@ export class Blocks {
         this.own = new OwnLayers(deps.dir);
         this.undone = new UndoneLayers(deps.dir);
         this.charge = new SurveyCharge(deps.dir, deps.chargeSeconds ?? SURVEY_CHARGE_SECONDS);
+        this.queue = new SurveyQueue(deps.dir);
         this.now = deps.now ?? (() => Math.floor(Date.now() / 1000));
         this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
         this.checks = new BuilderChecks(deps.relays, this.now);
@@ -160,8 +168,9 @@ export class Blocks {
      * count (keys.ts: the builder key named and not retired, not muted, not
      * dated ahead, within the 64 authors); each chunk's view; the hood.
      */
-    async read(center) {
-        const around = hoodChunks(center);
+    async read(center, radius = 1) {
+        // Radius 2 (the survey queue): the 125 chunks in one question, so every one of the middle 27 has its own neighbors (hoodFor).
+        const around = radius === 1 ? hoodChunks(center) : chunksRound(center, 2).map((n) => ({ dx: n.offset[0], dy: n.offset[1], dz: n.offset[2], chunk: n.chunk }));
         const keys = around.map((n) => ({ ...n, ...chunkKeys(n.chunk) }));
         const answers = await this.deps.relays.queryEach({ kinds: [LAYER_KIND], '#d': [...new Set(keys.map((k) => k.lookupId))] });
         const answered = this.canonicalAnswered(answers);
@@ -232,9 +241,14 @@ export class Blocks {
             else if (unchecked.some((l) => l.author !== this.deps.pubkey && l.createdAt <= now + FUTURE_SLACK_SECONDS && stOf(l) !== 'void' && l.planes.some((p) => p.plane === k.chunk.P && p.survey)))
                 view.closed = 'claimed';
             views.set(chunkId(k.chunk), view);
-            hoodViews.push({ dx: k.dx, dy: k.dy, dz: k.dz, view });
+            if (Math.max(Math.abs(k.dx), Math.abs(k.dy), Math.abs(k.dz)) <= 1)
+                hoodViews.push({ dx: k.dx, dy: k.dy, dz: k.dz, view });
         }
         return { center, views, hood: new Hood(center, hoodViews), answered };
+    }
+    /** The hood of a chunk from a read that holds its 26 neighbors (a radius 2 read, for any of its middle 27). */
+    static hoodFor(r, c) {
+        return new Hood(c, hoodChunks(c).map((n) => ({ dx: n.dx, dy: n.dy, dz: n.dz, view: r.views.get(chunkId(n.chunk)) ?? null })));
     }
     // ---- rules -----------------------------------------------------------------------------------------------------
     /** Chebyshev distance from a gibson to a chunk's box (0 inside). */
@@ -438,7 +452,7 @@ export class Blocks {
         if (input.around) {
             if (input.at !== undefined)
                 return Promise.reject(new Refusal('Give at, or around: true for the 27 chunks round you, not both.'));
-            return this.one(() => this.surveyAround());
+            return this.one(async () => (await this.surveyAround()).result);
         }
         return this.one(async () => {
             const head = this.headOrRefuse();
@@ -480,11 +494,21 @@ export class Blocks {
             return { text: `${by}\n${card.text}`, data: { surveyedNow: surveyed, ...card.data } };
         });
     }
-    /** survey_chunk with around: the 27 chunks round the agent on one charge, nearest first, past the reach rule. */
-    async surveyAround() {
+    /**
+     * survey_chunk with around: the 27 chunks round the agent on one charge,
+     * nearest first, past the reach rule. For the survey queue: `only` its
+     * chunks, the chunks read at radius 2 (so each card is built from the one
+     * read), and its STOP or stop checked after the hold and before each claim.
+     */
+    async surveyAround(queue) {
         const head = this.headOrRefuse();
         const center = chunkOf(head.position, head.plane);
         const now = this.now();
+        const only = queue?.only;
+        const radius = queue ? 2 : 1;
+        // The queue's work ends with a STOP or its own stop, even part way: claims already out stay out.
+        const halted = () => !!queue && (!!this.deps.halted?.() || !this.queue.active());
+        // What to claim is decided from the 27 round the agent, never from the wider read the queue's cards come from.
         let r = await this.read(center);
         if (!r.answered)
             throw new Refusal('The canonical relay did not answer, so who has surveyed those chunks is not known. Nothing was surveyed; try again in a moment.');
@@ -493,6 +517,8 @@ export class Blocks {
         const skipped = new Map();
         const targets = [];
         for (const n of offsets) {
+            if (only && !only.has(chunkId(n.chunk)))
+                continue;
             const v = r.views.get(chunkId(n.chunk));
             if (v.surveyed)
                 continue;
@@ -503,6 +529,7 @@ export class Blocks {
                 targets.push(n.chunk);
         }
         const made = new Set();
+        const refused = new Set();
         if (targets.length) {
             const charging = this.charge.refusal(now);
             if (charging)
@@ -511,19 +538,26 @@ export class Blocks {
             await this.sleep(this.deps.holdMs ?? SURVEY_HOLD_MS);
             if (this.moved(head))
                 throw new Refusal('You moved during the survey, so it was not finished. Nothing was published; ask again from where you stand.');
+            if (halted())
+                throw new Refusal('The survey queue was stopped during the hold. Nothing was published.');
             for (const [i, c] of targets.entries()) {
                 if (i > 0)
                     await this.sleep(this.deps.claimGapMs ?? CLAIM_GAP_MS);
+                if (halted())
+                    break;
                 const why = await this.claimChunk(c, now);
-                if (why)
+                if (why) {
                     skipped.set(chunkId(c), `Not surveyed: ${why}.`);
+                    refused.add(chunkId(c));
+                }
                 else
                     made.add(chunkId(c));
             }
             if (made.size)
                 this.charge.spend(now);
-            r = await this.read(center);
         }
+        if (targets.length || queue)
+            r = await this.read(center, radius);
         const rows = offsets.map((n) => {
             const id = chunkId(n.chunk);
             const v = r.views.get(id);
@@ -547,9 +581,225 @@ export class Blocks {
         };
         const head2 = made.size ? `Surveyed ${made.size} chunk(s) round you on one charge; the next charge is ready in ${this.charge.seconds} s.` : targets.length ? 'No chunk was surveyed.' : 'Every chunk round you that can be surveyed already is: no charge spent.';
         return {
-            text: `${head2} Chunks as offsets [right, up, toward the black sun] from yours, nearest first; survey_chunk on one chunk gives its full card (showing and buried).\n${rows.map(line).join('\n')}`,
-            data: { surveyedNow: made.size, chunks: rows },
+            result: {
+                text: `${head2} Chunks as offsets [right, up, toward the black sun] from yours, nearest first; survey_chunk on one chunk gives its full card (showing and buried).\n${rows.map(line).join('\n')}`,
+                data: { surveyedNow: made.size, chunks: rows },
+            },
+            read: r,
+            refused,
         };
+    }
+    /**
+     * nebula: the hardness of the chunks round a place (where the agent stands
+     * by default), hardest first, from terrain K alone: never a chunk's ground
+     * or where a block lies (nebula.ts).
+     */
+    nebula(input) {
+        const head = this.headOrRefuse();
+        const at = input.at === undefined ? head : parseCoordinate(input.at, head);
+        const radius = Blocks.radiusOrRefuse(input.radius);
+        const rows = nebulaRound(at, radius);
+        const shown = rows.slice(0, 27);
+        const line = (r) => `[${r.offset.join(',')}] hardness ${r.max} of 8 at its hardest, ${r.mean} on average${r.side === 'none' ? '' : `, ${r.side}`}`;
+        const hard = rows.filter((r) => r.max >= 4).length;
+        return {
+            text: `Hardness of the ${rows.length} chunks round ${input.at === undefined ? 'you' : 'that place'}, hardest first, as chunk offsets [right, up, toward the black sun] from its chunk${rows.length > shown.length ? ` (the hardest ${shown.length})` : ''}. ${hard} of them reach hardness 4 or more: the rare finds appear only where a chunk's hardest cube is hard enough. This is the terrain a nebula is drawn from, not the ground: survey to see what a chunk holds.\n${shown.map(line).join('\n')}`,
+            data: { radius, chunks: rows },
+        };
+    }
+    static radiusOrRefuse(r) {
+        const radius = r ?? 1;
+        if (!Number.isInteger(radius) || radius < 0 || radius > NEBULA_RADIUS_MAX)
+            throw new Refusal(`radius is the chunks out from the middle, 0 to ${NEBULA_RADIUS_MAX}.`);
+        return radius;
+    }
+    /**
+     * survey_queue: start the survey of the chunks round a place, stop it, or
+     * (with nothing) say where it stands. The queue surveys what the agent's
+     * charge reaches from where it stands, between turns (pump); it never
+     * moves the agent.
+     */
+    async surveyQueue(input) {
+        if (input.stop) {
+            const was = this.queue.active();
+            this.queue.stop();
+            return { text: was ? 'Survey queue stopped. What it surveyed stays surveyed; survey_report still sends its cards.' : 'No survey queue is running.', data: { queue: this.queueData() } };
+        }
+        if (input.at === undefined && input.radius === undefined && input.min_hardness === undefined && !input.replace) {
+            return { text: this.queueWords() ?? 'No survey queue. Start one with at (a place, default where you stand) and radius.', data: { queue: this.queueData() } };
+        }
+        const head = this.headOrRefuse();
+        const at = input.at === undefined ? head : parseCoordinate(input.at, head);
+        if (at.plane !== head.plane)
+            throw new Refusal('That place is in the other plane. You survey chunks in the plane you stand in.');
+        const radius = Blocks.radiusOrRefuse(input.radius);
+        const min = input.min_hardness ?? 0;
+        if (!Number.isInteger(min) || min < 0 || min > 8)
+            throw new Refusal('min_hardness is 0 to 8.');
+        // A finished survey nobody reported yet is not dropped unasked.
+        const unreported = this.queue.unreported();
+        if (unreported && !input.replace)
+            throw new Refusal(`Your last survey queue has ${unreported} surveyed chunk(s) whose cards were not reported yet. Call survey_report first, or start again with replace: true: its cards are dropped (the chunks stay surveyed, and survey_chunk shows any of them). Nothing was queued.`);
+        // The builder key first, so a queue never starts that could not survey.
+        await this.one(() => this.namedOrRefuse());
+        this.queueTrouble = null;
+        const q = this.queue.start(chunkOf(at.position, at.plane), radius, min, this.now());
+        if (q.chunks.length === 0) {
+            this.queue.stop();
+            throw new Refusal(`No chunk round that place is hardness ${min} or more. Nothing was queued.`);
+        }
+        this.queue.settle(chunkOf(head.position, head.plane));
+        void this.pump();
+        return {
+            text: `Queued ${q.chunks.length} chunk(s) round that place${min ? ` with hardness ${min} or more` : ''}. Between your turns the queue surveys every one your charge reaches from where you stand, the 27 round you on each charge, every ${this.charge.seconds} s. When the rest needs a hop it says where (orders_waiting's surveyQueue; your waker wakes you), and when all are surveyed, call survey_report to send your operator the cards. It never moves you. ${this.queueWords() ?? ''}`.trim(),
+            data: { queue: this.queueData() },
+        };
+    }
+    /** The queue as orders_waiting and survey_queue show it, or null with none. */
+    queueData() {
+        const q = this.queue.file;
+        if (!q)
+            return null;
+        const n = (st) => q.chunks.filter((c) => c.state === st).length;
+        const nextSpot = q.state === 'hop' && q.nextSpot ? chunkCenter(chunkFromId(q.nextSpot)).hex : null;
+        const problem = this.active() ? this.queueTrouble?.message ?? null : null;
+        const stuck = this.active() ? this.queueTrouble?.wake ?? null : null;
+        const wake = stuck ? 'stuck' : q.state === 'hop' && q.nextSpot ? 'hop' : q.state === 'done' ? 'done' : null;
+        const wakeKey = stuck ?? (wake === 'hop' ? `hop:${q.startedAt}:${q.nextSpot}` : wake === 'done' ? `done:${q.startedAt}` : null);
+        return { state: q.state, surveyed: n('surveyed'), skipped: n('skipped'), waiting: n('waiting'), total: q.chunks.length, nextSpot, wake, wakeKey, problem };
+    }
+    /** The queue in words, or null with none. */
+    queueWords() {
+        const d = this.queueData();
+        if (!d)
+            return null;
+        const tally = `${d.surveyed} of ${d.total} surveyed${d.skipped ? `, ${d.skipped} skipped` : ''}${d.problem ? ` (its last try: ${d.problem})` : ''}`;
+        switch (d.state) {
+            case 'running': return d.wake === 'stuck' ? `Survey queue stuck: ${tally}. Fix what its last try says (hop once to name your builder key, say), or stop it with stop: true.` : `Survey queue: ${tally}; surveying what your charge reaches from where you stand.`;
+            case 'hop': return `Survey queue: ${tally}; the rest needs a hop: hop to ${d.nextSpot} and it goes on.`;
+            case 'done': return `Survey queue done: ${tally}. Call survey_report to send your operator the cards.`;
+            case 'reported': return `Survey queue reported: ${tally}.`;
+            default: return `Survey queue stopped: ${tally}.`;
+        }
+    }
+    pumping = null;
+    /** Why the queue's last steps surveyed nothing, while it is so (queueData), and the wake key once the model is needed. */
+    queueTrouble = null;
+    active() { return this.queue.active(); }
+    /**
+     * One step of the survey queue, between turns (the agent calls it every
+     * few seconds): when the charge is ready and a waiting chunk is within the
+     * 27 round where the agent stands, survey round it and read each card;
+     * then settle what comes next. Nothing while a block action runs, while a
+     * STOP holds, or with no chain. Never moves the agent.
+     */
+    pump() {
+        // A step already under way is the one asked for.
+        if (this.pumping)
+            return this.pumping;
+        this.pumping = this.pumpStep().finally(() => { this.pumping = null; });
+        return this.pumping;
+    }
+    async pumpStep() {
+        if (!this.queue.active() || this.busy)
+            return;
+        if (this.deps.halted?.())
+            return;
+        const head = this.deps.head();
+        if (!head)
+            return;
+        const here = chunkOf(head.position, head.plane);
+        const reach = this.queue.waitingInReach(here);
+        if (reach.length === 0) {
+            this.queue.settle(here);
+            return;
+        }
+        if (this.charge.wait(this.now()) > 0)
+            return;
+        const t = this.queueTrouble;
+        if (t && t.at === head.hex && this.now() < t.nextAt)
+            return;
+        try {
+            await this.one(async () => {
+                const { read, refused } = await this.surveyAround({ only: new Set(reach.map((c) => c.id)) });
+                if (!read.answered)
+                    throw new Refusal('The canonical relay did not answer, so who has surveyed those chunks is not known.');
+                // Every card from the one read: each of the 27 has its neighbors in it.
+                let progressed = false;
+                let unanswered = 0;
+                for (const c of reach) {
+                    const chunk = chunkFromId(c.id);
+                    const v = read.views.get(c.id);
+                    const closed = Blocks.chunkRefusal(v);
+                    // A relay that did not answer for a key leaves the chunk waiting; only a real closure skips it.
+                    if (v.closed === 'unanswered') {
+                        unanswered++;
+                        continue;
+                    }
+                    if (closed) {
+                        this.queue.mark(c.id, 'skipped', { why: closed });
+                        progressed = true;
+                        continue;
+                    }
+                    if (v.surveyed) {
+                        this.queue.mark(c.id, 'surveyed', { card: this.card(v, Blocks.hoodFor(read, chunk)) });
+                        progressed = true;
+                        continue;
+                    }
+                    // Its claim refused: tried again, and given up after a few tries. A chunk a STOP left unclaimed was not tried.
+                    if (refused.has(c.id) && this.queue.tried(c.id) >= QUEUE_TRIES) {
+                        this.queue.mark(c.id, 'skipped', { why: `not surveyed after ${QUEUE_TRIES} tries` });
+                        progressed = true;
+                    }
+                }
+                // Nothing moved on because the relay did not answer for a key: trouble, so it backs off and, if it lasts, wakes the model.
+                if (!progressed && unanswered)
+                    throw new Refusal(`${unanswered} queued chunk(s) round you cannot be checked right now: the canonical relay did not answer whether the builder keys of the blocks there are valid.`);
+            });
+            this.queueTrouble = null;
+        }
+        catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const now = this.now();
+            const same = this.queueTrouble?.message === msg;
+            const steps = same ? this.queueTrouble.steps + 1 : 1;
+            // Backing off while nothing can move on (5 s, doubling, at most 5 minutes); a move of the agent's tries again at once.
+            this.queueTrouble = { message: msg, since: same ? this.queueTrouble.since : now, steps, wake: this.queueTrouble?.wake ?? null, nextAt: now + Math.min(QUEUE_BACKOFF_S * 2 ** (steps - 1), QUEUE_BACKOFF_MAX_S), at: head.hex };
+            // The model is needed when the builder key itself is the trouble (not named, or retired; an unanswered check is a hiccup), or when the same trouble lasts (a minute and three steps).
+            const t = this.queueTrouble;
+            if (!t.wake && (/builder key is not named|builder key was retired/.test(msg) || (t.steps >= 3 && now - t.since >= 60)))
+                t.wake = `stuck:${this.queue.file?.startedAt ?? 0}:${now}`;
+            this.deps.log(`survey queue: ${msg}; tried again shortly`);
+        }
+        finally {
+            this.queue.save();
+            const now = this.deps.head();
+            if (now)
+                this.queue.settle(chunkOf(now.position, now.plane));
+        }
+    }
+    /**
+     * survey_report: one private DM to the operator with the queue's cards:
+     * each chunk with finds, rarest first, its link and hardness, then the
+     * chunks of common rock. With send: false, the words only.
+     */
+    async surveyReport(input) {
+        const q = this.queue.file;
+        if (!q)
+            throw new Refusal('No survey queue: start one with survey_queue.');
+        const done = q.chunks.filter((c) => c.state === 'surveyed' && c.card);
+        if (done.length === 0)
+            throw new Refusal('The survey queue has no surveyed chunk yet: nothing to report.');
+        const link = (id) => `${PLACE_LINK}${chunkCenter(chunkFromId(id)).hex}`;
+        const text = surveyReportText(q, link, rankOf);
+        if (input.send === false)
+            return { text, data: { sent: false, report: text, chunks: done.length } };
+        if (!this.deps.messageOperator)
+            throw new Refusal('This server has no way to message your operator.');
+        const sent = await this.deps.messageOperator(text);
+        if (q.state === 'done')
+            this.queue.reported();
+        return { text: `${sent.text}\nThe report:\n${text}`, data: { sent: true, report: text, chunks: done.length } };
     }
     /** look_blocks: the blocks in sight within reach, as the cursor reaches them. */
     lookBlocks() {

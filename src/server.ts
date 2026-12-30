@@ -27,6 +27,7 @@ import { SURVEY_MAX_DEPTH, SURVEY_MIN_DEPTH } from './space/surveyKeys.js'
 import { ITEMS_KEPT } from './space/regionKeys.js'
 import { BLOCK_REACH, CELLS_PER_CALL, CHUNK_REACH } from './blocks/blocks.js'
 import { SURVEY_CHARGE_CHUNKS, SURVEY_CHARGE_SECONDS } from './blocks/state.js'
+import { NEBULA_RADIUS_MAX } from './blocks/nebula.js'
 
 /** The seven rules with no undo (agents note 6), as the resource carries them. */
 const FATAL_RULES = [
@@ -149,7 +150,7 @@ export const STARTER_TOOLS: readonly string[] = ['identity', 'whereami', 'look',
  */
 export const TOOL_NAMES: readonly string[] = [
   'identity', 'whereami', 'look', 'plan_hop', 'hop', 'station', 'board', 'ride', 'ride_status', 'say', 'listen', 'wait_for',
-  'find', 'survey', 'playtest', 'hide', 'items', 'drop_item', 'forge_item', 'seal_chest', 'seal_door', 'open_chest', 'comment', 'take', 'place', 'place_layout', 'blocks', 'survey_chunk', 'look_blocks', 'dig', 'place_blocks', 'placed', 'remove_placed',
+  'find', 'survey', 'playtest', 'hide', 'items', 'drop_item', 'forge_item', 'seal_chest', 'seal_door', 'open_chest', 'comment', 'take', 'place', 'place_layout', 'blocks', 'survey_chunk', 'nebula', 'survey_queue', 'survey_report', 'look_blocks', 'dig', 'place_blocks', 'placed', 'remove_placed',
   'move_placed', 'constrain_placed', 'builds', 'build', 'build_add', 'build_rename', 'build_use', 'build_notes', 'notes', 'delete_build', 'trash', 'restore_build', 'set_avatar', 'publish_object', 'validate_object', 'render', 'scene', 'kit', 'kit_piece', 'check_layout', 'budget', 'outbox', 'inbox',
   'orders_waiting', 'follow_operator', 'roam', 'visit', 'wallet', 'message_operator', 'log_travel', 'wake_again', 'work_done',
 ]
@@ -758,6 +759,36 @@ export function createServer(agent: Agent, log: (line: string) => void = () => {
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   }, async (args) => call(() => agent.surveyChunk(args)))
+
+  server.registerTool('nebula', {
+    title: 'Hardness round a place',
+    description: `The hardness of the chunks round a place (where you stand by default), hardest first, each as a chunk offset [right, up, toward the black sun]: its hardest 8-gibson cube and the mean of its 64, 0 to 8, and whether it is the blue or the red side of a nebula. These are the same terrain numbers ONOSENDAI draws a nebula from and a survey card shows: a rare find appears only where a chunk's hardest cube is hard enough, so a nebula is good hunting ground. Never a chunk's ground or where a block lies: survey to see what a chunk holds. Computes; asks no relay; changes nothing.`,
+    inputSchema: {
+      at: coordinate.optional().describe('A place: default where you stand.'),
+      radius: z.number().int().min(0).max(NEBULA_RADIUS_MAX).optional().describe(`Chunks out from the middle: 1 (default) is the 27, ${NEBULA_RADIUS_MAX} the 125.`),
+    },
+    annotations: { readOnlyHint: true },
+  }, async (args) => call(() => agent.nebula(args)))
+
+  server.registerTool('survey_queue', {
+    title: 'Survey the chunks round a place',
+    description: `Queue the survey of the chunks round a place (a nebula, say): the chunks within radius of its chunk, optionally only those of at least min_hardness (see nebula). Between your turns the queue surveys every queued chunk your charge reaches from where you stand, the ${SURVEY_CHARGE_CHUNKS} round you on each charge (one every ${SURVEY_CHARGE_SECONDS} s), and reads each chunk's card. It never moves you: when the rest needs a hop, orders_waiting says where (surveyQueue) and your waker wakes you; hop there and it goes on. When all are surveyed, call survey_report. A new queue replaces the old one; over one whose cards were not reported yet it is refused unless replace: true. A STOP stops it, even part way through a charge. When it is stuck (your builder key not named, or the same trouble lasting a minute), orders_waiting says why and your waker wakes you. With no arguments: where the queue stands. stop: true stops it.`,
+    inputSchema: {
+      at: coordinate.optional().describe('A place in the middle chunk: default where you stand.'),
+      radius: z.number().int().min(0).max(NEBULA_RADIUS_MAX).optional().describe('Chunks out from the middle: 1 (default) is the 27.'),
+      min_hardness: z.number().int().min(0).max(8).optional().describe('Only chunks whose hardest cube is at least this hard (0 to 8; default 0, every chunk).'),
+      stop: z.boolean().optional().describe('true: stop the queue. What it surveyed stays surveyed.'),
+      replace: z.boolean().optional().describe('true: start over a queue whose cards were not reported yet, dropping them.'),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  }, async (args) => call(() => agent.surveyQueue(args)))
+
+  server.registerTool('survey_report', {
+    title: 'Report a survey to your operator',
+    description: `One private DM to your operator (as message_operator) with the survey queue's cards: each chunk with finds, rarest first, with how many are left, showing and buried, its hardness and a link to the chunk in ONOSENDAI; then the chunks of common rock. At most ${MAX_OPERATOR_MESSAGE} characters: what does not fit is counted. send: false returns the words without sending.`,
+    inputSchema: { send: z.boolean().optional().describe('false: the words only, nothing sent. Default true.') },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  }, async (args) => call(() => agent.surveyReport(args)))
 
   server.registerTool('look_blocks', {
     title: 'Look at the blocks round you',

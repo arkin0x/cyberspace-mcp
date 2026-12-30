@@ -242,6 +242,29 @@ describe('the waker', () => {
     t.cleanup()
   })
 
+  it('wakes once when the survey queue needs a hop, once when it is stuck, and once when it is done', async () => {
+    const t = setup('log')
+    t.set({ surveyQueue: { state: 'running', wake: null, wakeKey: null } })
+    await t.waker.tick()
+    expect(t.turns()).toHaveLength(0)
+    t.set({ surveyQueue: { state: 'hop', wake: 'hop', wakeKey: 'hop:1:a' } })
+    await t.waker.tick()
+    await t.waker.tick()
+    expect(t.turns()).toHaveLength(1)
+    expect(t.turns()[0].args[0]).toContain('the rest needs a hop')
+    t.set({ surveyQueue: { state: 'running', wake: 'stuck', wakeKey: 'stuck:1:9', problem: 'x' } })
+    await t.waker.tick()
+    await t.waker.tick()
+    expect(t.turns()).toHaveLength(2)
+    expect(t.turns()[1].args[0]).toContain('your survey queue is stuck')
+    t.set({ surveyQueue: { state: 'done', wake: 'done', wakeKey: 'done:1' } })
+    await t.waker.tick()
+    await t.waker.tick()
+    expect(t.turns()).toHaveLength(3)
+    expect(t.turns()[2].args[0]).toContain('survey_report')
+    t.cleanup()
+  })
+
   it('waits for the operator to stand still before a move wakes the agent, then wakes once for the newest move', async () => {
     const t = setup('log')
     // clock starts at 1_000_000 ms, so "now" in seconds is 1000.

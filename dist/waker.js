@@ -211,6 +211,17 @@ export const FOLLOW_OFF_PROMPT = (reason) => `Wake-up from your waker: your foll
 export const ROAM_PROMPT = 'Wake-up from your waker: a roam step is due. Call inbox first (new orders override the plan), reread your STRATEGY, then call roam '
     + 'with no arguments for a suggested destination. If your STRATEGY allows roaming, hop to it, then look. Tell your operator with message_operator only if '
     + 'you saw something worth telling (a person, a bag, a build). If roam is refused, end your turn. Do not wait for further prompts in this turn.' + BRIEF + TOOLS;
+/** The survey queue needs a hop, or is done. */
+export const SURVEY_QUEUE_PROMPTS = {
+    stuck: 'Wake-up from your waker: your survey queue is stuck. Call inbox first (new orders override the plan), then survey_queue with no arguments for '
+        + 'what its last try said. Fix it if you can (a hop of one gibson names your builder key), or stop it with stop: true and tell your operator why in '
+        + 'one line, and end your turn. Do not wait for further prompts in this turn.' + BRIEF + TOOLS,
+    hop: 'Wake-up from your waker: your survey queue surveyed every queued chunk it reaches from where you stand; the rest needs a hop. Call inbox first '
+        + '(new orders override the plan), then survey_queue with no arguments for the next spot. Hop there (ride first if it is far) and end your turn: '
+        + 'the queue goes on by itself. Do not wait for further prompts in this turn.' + BRIEF + TOOLS,
+    done: 'Wake-up from your waker: your survey queue is done. Call inbox first (new orders override the plan), then survey_report to send your operator '
+        + 'the cards in one DM, and end your turn. Do not wait for further prompts in this turn.' + BRIEF + TOOLS,
+};
 /** Someone tagged the agent in local chat. */
 export const CHAT_PROMPTS = {
     operator: (n) => `Wake-up from your waker: your operator tagged you in local chat (${n} unread line(s) mention you). Call inbox first (new orders `
@@ -256,6 +267,7 @@ export class Waker {
     lastRide = null;
     lastMoved = null;
     lastRoamWake = 0;
+    lastSurveyWake = null;
     lastStrangerChatWake = -Infinity;
     pendingChat = { wake: null, addressed: 0 };
     /** Every turn started, for the tests and the log. */
@@ -860,6 +872,11 @@ export class Waker {
             this.lastWake = this.now();
             const after = await this.ask();
             this.lastMoved = after?.operatorMoved?.eventId ?? moved.eventId;
+        }
+        else if (data.surveyQueue?.wakeKey && data.surveyQueue.wake && data.surveyQueue.wakeKey !== this.lastSurveyWake && SURVEY_QUEUE_PROMPTS[data.surveyQueue.wake]) {
+            this.lastSurveyWake = data.surveyQueue.wakeKey;
+            await this.turn(`survey queue: ${data.surveyQueue.wake}`, SURVEY_QUEUE_PROMPTS[data.surveyQueue.wake], 'work');
+            this.lastWake = this.now();
         }
         else if (data.roamDue && now - this.lastRoamWake >= s.roamRewakeMinutes * 60_000) {
             await this.turn('roam step due', ROAM_PROMPT, 'work');
