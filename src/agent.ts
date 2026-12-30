@@ -141,6 +141,8 @@ export interface AgentConfig {
   objectsPerSecond?: number
   /** Blocks (blocks/blocks.ts): the survey hold and the time a block takes, in ms, and the survey charge in seconds (tests). */
   blocksHoldMs?: number
+  /** The gap between a batch survey's claims, in ms (tests). */
+  blocksClaimGapMs?: number
   blocksDigMs?: number
   blocksChargeSeconds?: number
   /** Tests: the fake network's WebSocket, a known calibration, shorter relay waits. */
@@ -541,7 +543,7 @@ export class Agent {
       operator: () => (this.operatorProblem() ? null : this.operatorOfProfile()),
       sealToSelf: (text) => this.sealToSelf(text), openFromSelf: (payload) => this.openFromSelf(payload),
       sign: (t) => this.sign(t), assertLock: (what) => held.assert(what), log: this.log,
-      holdMs: config.blocksHoldMs, digMs: config.blocksDigMs, chargeSeconds: config.blocksChargeSeconds,
+      holdMs: config.blocksHoldMs, claimGapMs: config.blocksClaimGapMs, digMs: config.blocksDigMs, chargeSeconds: config.blocksChargeSeconds,
     })
     this.budget = new Budget(config.capCallSeconds, config.capSessionSeconds, {
       capDailySeconds: config.capDailySeconds ?? DEFAULT_CAP_DAILY_SECONDS,

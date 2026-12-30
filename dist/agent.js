@@ -370,7 +370,7 @@ export class Agent {
             operator: () => (this.operatorProblem() ? null : this.operatorOfProfile()),
             sealToSelf: (text) => this.sealToSelf(text), openFromSelf: (payload) => this.openFromSelf(payload),
             sign: (t) => this.sign(t), assertLock: (what) => held.assert(what), log: this.log,
-            holdMs: config.blocksHoldMs, digMs: config.blocksDigMs, chargeSeconds: config.blocksChargeSeconds,
+            holdMs: config.blocksHoldMs, claimGapMs: config.blocksClaimGapMs, digMs: config.blocksDigMs, chargeSeconds: config.blocksChargeSeconds,
         });
         this.budget = new Budget(config.capCallSeconds, config.capSessionSeconds, {
             capDailySeconds: config.capDailySeconds ?? DEFAULT_CAP_DAILY_SECONDS,

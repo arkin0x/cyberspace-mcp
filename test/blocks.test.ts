@@ -28,7 +28,7 @@ const running: World[] = []
 afterEach(async () => { while (running.length) await running.pop()!.stop() })
 
 async function agentBeside(config: Parameters<typeof world>[1] = {}, start: Place = START, urls: string[] = [CANON]): Promise<World> {
-  const w = await world(urls, { blocksHoldMs: 0, blocksDigMs: 0, blocksChargeSeconds: 0, ...config })
+  const w = await world(urls, { blocksHoldMs: 0, blocksClaimGapMs: 0, blocksDigMs: 0, blocksChargeSeconds: 0, ...config })
   running.push(w)
   const sk = keyOf(w)
   const at = nowSeconds() - 600
@@ -232,9 +232,12 @@ describe('blocks', () => {
   }, 120_000)
 
   it('surveys the 27 chunks round the agent on one charge, past the reach rule, as ULTRASURVEY does', async () => {
-    const w = await agentBeside({ blocksChargeSeconds: 600 })
+    const sleeps: number[] = []
+    const w = await agentBeside({ blocksChargeSeconds: 600, blocksClaimGapMs: 400 })
     expect((await w.call('survey_chunk', { around: true })).isError).toBe(true)
     await w.agent.hop({ target: { dx: -1 } })
+    // The claims go out 0.4 s apart, under the canonical relay's rate limit (the hold and the gaps, counted, not slept).
+    ;(w.agent.blocks as unknown as { sleep: (ms: number) => Promise<void> }).sleep = async (ms) => { sleeps.push(ms) }
     const s = await w.call('survey_chunk', { around: true })
     expect(s.isError, s.text).toBe(false)
     expect(s.data.surveyedNow).toBe(27)
@@ -243,6 +246,7 @@ describe('blocks', () => {
     expect(rows[0].offset).toEqual([0, 0, 0])
     expect(rows.every((r) => r.state === 'surveyed now')).toBe(true)
     expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey)).toHaveLength(27)
+    expect(sleeps.filter((ms) => ms === 400)).toHaveLength(26)
     // The cards say what and how many, never where.
     expect(s.text).not.toMatch(/[0-9a-f]{64}/)
     expect(JSON.stringify(s.data)).not.toMatch(/"(x|y|z|at|position)"/)
@@ -334,10 +338,16 @@ describe('blocks', () => {
     // Every b question times out; the R questions and the layers answer.
     const spy = vi.spyOn(checks, 'ask').mockImplementation(async (f) => (f['#b'] ? null : real(f)))
     const s = await w.call('survey_chunk', { at: { dx: 5 } })
+    // The batch the same: that chunk's row says it cannot be checked, with no counts from a partial set of layers.
+    const batch = await w.call('survey_chunk', { around: true })
     spy.mockRestore()
     expect(s.isError).toBe(true)
     expect(s.text).toMatch(/cannot be checked right now/)
-    expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey)).toHaveLength(0)
+    const rows = batch.data.chunks as Array<{ why: string | null; total?: number }>
+    const row = rows.find((r) => r.why && /cannot be checked right now/.test(r.why))
+    expect(row, batch.text).toBeDefined()
+    expect(row!.total).toBeUndefined()
+    expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey).every((e) => !e.tags.some((t) => t[0] === 'd' && t[1] === chunkKeys(C).lookupId))).toBe(true)
     // Answered again, the named layer counts.
     const again = await w.call('survey_chunk', { at: { dx: 5 } })
     expect(again.data.surveyedNow).toBe(false)
