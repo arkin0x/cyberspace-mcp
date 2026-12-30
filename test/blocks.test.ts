@@ -47,17 +47,20 @@ const layersOn = (w: World): NostrEvent[] => w.relays[0].all().filter((e) => e.k
  * Another player's layer in the chunk: surveyed at revision 5, with these
  * cells changed. `named`: its builder key named on one of the author's own
  * moves (seeded beside it), so it counts; 'retired': named, then retired by
- * name on a later move (void: ignored, as ONOSENDAI ignores it); false: a
- * throwaway forgery named nowhere.
+ * name on a later move (void: ignored, as ONOSENDAI ignores it); 'moves':
+ * named nowhere by an author who has moves (unknown: does not count); false:
+ * a throwaway forgery by a key with no moves at all (void). `at`: the
+ * layer's created_at, when not `surveyed`.
  */
-async function othersLayer(w: World, changes: Map<number, number>, surveyed: number, named: boolean | 'retired'): Promise<void> {
+async function othersLayer(w: World, changes: Map<number, number>, surveyed: number, named: boolean | 'retired' | 'moves', at = surveyed): Promise<void> {
   const builder = generateSecretKey()
   const authorSk = generateSecretKey()
   const author = getPublicKey(authorSk)
   const { key, lookupId } = chunkKeys(C)
   const plaintext = { planes: [encodePlane(C, 5, surveyed, changes)], cobuilders: [] }
-  w.relays[0].seed(signEvent({ kind: LAYER_KIND, created_at: surveyed, content: '', tags: [['d', lookupId], ['p', author], ['encrypted', 'aes-256-gcm', await encryptForRegion(key, JSON.stringify(plaintext))], ['version', '1']] }, builder))
-  if (named) {
+  w.relays[0].seed(signEvent({ kind: LAYER_KIND, created_at: at, content: '', tags: [['d', lookupId], ['p', author], ['encrypted', 'aes-256-gcm', await encryptForRegion(key, JSON.stringify(plaintext))], ['version', '1']] }, builder))
+  if (named === 'moves') w.relays[0].seed(signEvent({ kind: 3333, created_at: surveyed - 60, content: '', tags: [['A', 'hop']] }, authorSk))
+  else if (named) {
     const k = getPublicKey(builder)
     w.relays[0].seed(signEvent({ kind: 3333, created_at: surveyed - 60, content: '', tags: [['A', 'hop'], ['builder', k], ['b', k]] }, authorSk))
     if (named === 'retired') w.relays[0].seed(signEvent({ kind: 3333, created_at: surveyed - 30, content: '', tags: [['A', 'hop'], ['builder-retire', k], ['R', k]] }, authorSk))
@@ -224,22 +227,60 @@ describe('blocks', () => {
     expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey)).toHaveLength(0)
   }, 120_000)
 
-  it('closes a chunk to agents when a claim there does not count: a forged survey or tunnel changes nothing', async () => {
+  it('ignores a throwaway key\'s forged survey and tunnel: the chunk is unsurveyed and the buried block stays out of sight', async () => {
     const { y, z } = solidRow()
     const w = await namedAt(y, z)
-    // A throwaway key, named nowhere, claims the chunk and carves a tunnel from the face to the fourth cell in.
+    // A key with no move at all claims the chunk and carves a tunnel from the face to the fourth cell in.
     await othersLayer(w, new Map([[cellIndex(0, y, z), 0], [cellIndex(1, y, z), 0], [cellIndex(2, y, z), 0]]), nowSeconds() - 3600, false)
+    const s = await w.call('survey_chunk', { at: { dx: 5 } })
+    expect(s.isError, s.text).toBe(false)
+    expect(s.data.surveyedNow).toBe(true)
+    const look = await w.call('look_blocks')
+    const listed = (look.data.kinds as Array<{ at: number[][] }>).flatMap((k) => k.at.map((a) => a.join(',')))
+    expect(listed).not.toContain('5,0,0')
+    expect(listed).not.toContain('2,0,0')
+    const deep = await w.call('dig', { cells: [{ dx: 5, dy: 0, dz: 0 }] })
+    expect(deep.data.stopped).toMatch(/out of sight/)
+    // Its cells are still never the agent's to touch.
+    const face = await w.call('dig', { cells: [{ dx: 2, dy: 0, dz: 0 }] })
+    expect(face.data.stopped).toMatch(/another player's work/)
+    expect((await w.call('blocks')).data.held).toEqual([])
+  }, 120_000)
+
+  it('closes a chunk to agents when a player\'s claim there cannot be counted', async () => {
+    const { y, z } = solidRow()
+    const w = await namedAt(y, z)
+    // An author with moves, whose key no move of theirs names (as far as the b index shows).
+    await othersLayer(w, new Map([[cellIndex(0, y, z), 0]]), nowSeconds() - 3600, 'moves')
     const s = await w.call('survey_chunk', { at: { dx: 5 } })
     expect(s.isError).toBe(true)
     expect(s.text).toMatch(/closed to agents/)
-    // Nothing is published, nothing in reach is listed, and the buried block cannot be dug.
     expect(layersOn(w).filter((e) => e.pubkey === w.agent.blocks.builder.pubkey)).toHaveLength(0)
     const look = await w.call('look_blocks')
     expect(look.isError).toBe(true)
     expect(look.text).toMatch(/closed to agents/)
-    const deep = await w.call('dig', { cells: [{ dx: 5, dy: 0, dz: 0 }] })
-    expect(deep.isError).toBe(true)
-    expect((await w.call('blocks')).data.held).toEqual([])
+    expect((await w.call('dig', { cells: [{ dx: 5, dy: 0, dz: 0 }] })).isError).toBe(true)
+  }, 120_000)
+
+  it('ignores a claim dated more than 600 s ahead, as ONOSENDAI does', async () => {
+    const { y, z } = solidRow()
+    const w = await namedAt(y, z)
+    await othersLayer(w, new Map([[cellIndex(0, y, z), 0]]), nowSeconds() - 3600, 'moves', nowSeconds() + 3600)
+    const s = await w.call('survey_chunk', { at: { dx: 5 } })
+    expect(s.isError, s.text).toBe(false)
+    expect(s.data.surveyedNow).toBe(true)
+  }, 120_000)
+
+  it('says a survey the canonical relay refuses was not made, and keeps no claim', async () => {
+    const { y, z } = solidRow()
+    const w = await namedAt(y, z)
+    w.relays[0].policy.refuse = (ev) => (ev.kind === LAYER_KIND ? 'blocked: not today' : null)
+    const s = await w.call('survey_chunk', { at: { dx: 5 } })
+    expect(s.isError).toBe(true)
+    expect(s.text).toMatch(/refused your survey/)
+    expect(w.agent.blocks.own.count()).toBe(0)
+    w.relays[0].policy.refuse = () => null
+    expect((await w.call('survey_chunk', { at: { dx: 5 } })).data.surveyedNow).toBe(true)
   }, 120_000)
 
   it('ignores a claim whose key was retired, as ONOSENDAI does: the chunk is unsurveyed and open', async () => {
@@ -276,11 +317,17 @@ describe('blocks', () => {
     const { y, z } = solidRow()
     const w = await namedAt(y, z)
     expect((await w.call('survey_chunk', { at: { dx: 5 } })).data.surveyedNow).toBe(true)
-    w.relays[0].policy.refuse = (ev) => (ev.kind === LAYER_KIND ? 'blocked: not today' : null)
+    let refusedLayer: NostrEvent | null = null
+    w.relays[0].policy.refuse = (ev) => { if (ev.kind !== LAYER_KIND) return null; refusedLayer = ev; return 'blocked: not today' }
     const dug = await w.call('dig', { cells: [{ dx: 2, dy: 0, dz: 0 }] })
     expect(dug.text).toMatch(/refused 1 layer/)
     expect((await w.call('blocks')).data.held).toEqual([])
     w.relays[0].policy.refuse = () => null
+    // A relay that stored the refused version anyway (its OK lost) never brings it back.
+    w.relays[0].seed(refusedLayer!)
+    const look = await w.call('look_blocks')
+    const listed = (look.data.kinds as Array<{ at: number[][] }>).flatMap((k) => k.at.map((a) => a.join(',')))
+    expect(listed).toContain('2,0,0')
     // The cell is still the ground's: it digs once the relay takes layers again.
     const again = await w.call('dig', { cells: [{ dx: 2, dy: 0, dz: 0 }] })
     expect((again.data.dug as unknown[]).length).toBe(1)

@@ -37,7 +37,7 @@ import { parseCoordinate } from '../space/coords.js';
 import { Refusal } from '../tool.js';
 import { CELLS, LAYER_MAX_BYTES, NEWEST_GROUND_REVISION, OPEN_GROUND, blockName, cellIndex, chunkId, chunkKeys, chunkOf, decodePlane, encodePlane, groundOf, inHome, isMade, } from './ground.js';
 import { Hood, LAYER_KIND, chunkView, hoodChunks, newestPerBuilder, openLayer, serializedBytes } from './view.js';
-import { BuilderKey, DEFAULT_PACE, OwnLayers, Pace } from './state.js';
+import { BuilderKey, DEFAULT_PACE, OwnLayers, Pace, UndoneLayers } from './state.js';
 import { AUTHORS_MAX, BuilderChecks, CHECK_AUTHORS_MAX, FUTURE_SLACK_SECONDS } from './keys.js';
 import { inSight, placeableInSight } from './sight.js';
 import { Inventory } from './inventory.js';
@@ -62,6 +62,7 @@ export class Blocks {
     deps;
     builder;
     own;
+    undone;
     pace;
     inventory;
     checks;
@@ -74,6 +75,7 @@ export class Blocks {
         this.deps = deps;
         this.builder = new BuilderKey(deps.dir);
         this.own = new OwnLayers(deps.dir);
+        this.undone = new UndoneLayers(deps.dir);
         this.pace = new Pace(deps.dir, deps.pace ?? DEFAULT_PACE);
         this.now = deps.now ?? (() => Math.floor(Date.now() / 1000));
         this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
@@ -167,9 +169,10 @@ export class Blocks {
                 if (!l)
                     continue;
                 if (l.builder === mine && l.author === this.deps.pubkey) {
-                    // The agent's own key: what it keeps is the truth; a newer copy on the relays (another run's) is taken in.
+                    // The agent's own key: what it keeps is the truth; a newer copy on the relays (another run's) is taken in,
+                    // never a version it undid after the canonical relay refused it (a relay may have stored it anyway).
                     const kept = this.own.get(k.lookupId);
-                    if (!kept || l.createdAt > kept.createdAt)
+                    if (!this.undone.has(l.id) && (!kept || l.createdAt > kept.createdAt))
                         this.own.set(k.lookupId, { chunk: chunkId({ ...k.chunk, P: 0 }), plaintext: l.plaintext, createdAt: l.createdAt, eventId: l.id });
                     continue;
                 }
@@ -216,7 +219,8 @@ export class Blocks {
             const stOf = (l) => statusOf.get(`${l.author}|${l.builder}`) ?? (live(l) && l.author !== this.deps.pubkey ? 'unanswered' : undefined);
             if (list.some((l) => l.author !== this.deps.pubkey && stOf(l) === 'unanswered'))
                 view.closed = 'unanswered';
-            else if (unchecked.some((l) => l.author !== this.deps.pubkey && stOf(l) !== 'void' && l.planes.some((p) => p.plane === k.chunk.P && p.survey)))
+            // A layer dated more than 600 s ahead is ignored, as ONOSENDAI ignores it (§7.1): it closes nothing.
+            else if (unchecked.some((l) => l.author !== this.deps.pubkey && l.createdAt <= now + FUTURE_SLACK_SECONDS && stOf(l) !== 'void' && l.planes.some((p) => p.plane === k.chunk.P && p.survey)))
                 view.closed = 'claimed';
             views.set(chunkId(k.chunk), view);
             hoodViews.push({ dx: k.dx, dy: k.dy, dz: k.dz, view });
@@ -265,7 +269,7 @@ export class Blocks {
             throw new Refusal('The canonical relay did not answer whether your builder key is still valid, so nothing was changed. Try again in a moment.');
         const since = file.namedAt ?? file.createdAt;
         const byAll = st.lastAll !== null && st.lastAll >= since;
-        if (st.retiredByName || byAll || st.status === 'void') {
+        if (st.retiredByName || byAll) {
             this.own.setAside(key.slice(0, 16));
             this.builder.replace(Math.max(now, (st.lastAll ?? 0) + 1));
             this.cleared = this.builder.pubkey;
@@ -294,7 +298,7 @@ export class Blocks {
         // As ONOSENDAI writes it: the co-builder list, empty (§8).
         if (!Array.isArray(plaintext.cobuilders))
             plaintext.cobuilders = [];
-        const createdAt = Math.max(this.now(), (kept?.createdAt ?? 0) + 1);
+        const createdAt = Math.max(this.now(), (kept?.createdAt ?? 0) + 1, this.undone.newestAt(lookupId) + 1);
         const template = {
             kind: LAYER_KIND, created_at: createdAt, content: '',
             // Exactly the tags §5.1 allows: never C, a height, a hint, sectors, a client tag.
@@ -413,7 +417,17 @@ export class Blocks {
                     throw new Refusal('That chunk was claimed at a revision of the ground this server does not read. Nothing was surveyed.');
                 if (this.moved(head))
                     throw new Refusal('You moved during the survey, so it was not finished. Nothing was published; ask again from where you stand.');
-                await this.deps.outbox.send(await this.signLayer(c, { revision, surveyed: now, changes: new Map() }));
+                const lookupId = chunkKeys(c).lookupId;
+                const prev = this.own.get(lookupId);
+                const entry = await this.signLayer(c, { revision, surveyed: now, changes: new Map() });
+                await this.deps.outbox.send(entry);
+                const refused = entry.refused?.[normalizeURL(this.deps.relays.canonical)];
+                if (refused && entry.accepted.length === 0) {
+                    this.own.restore(lookupId, prev);
+                    this.undone.note(entry.event.id, lookupId, entry.event.created_at);
+                    this.deps.log(`survey layer ${entry.event.id.slice(0, 8)}... refused by the canonical relay (${refused}); the claim is dropped`);
+                    throw new Refusal(`The canonical relay refused your survey (${refused}), and no relay took it, so the chunk is not surveyed. Nothing was kept.`);
+                }
                 surveyed = true;
                 r = await this.read(c);
                 v = r.views.get(chunkId(c));
@@ -752,6 +766,7 @@ export class Blocks {
             const refused = d.entry.refused?.[canon];
             if (refused && d.entry.accepted.length === 0) {
                 this.own.restore(d.lookupId, d.prev);
+                this.undone.note(d.entry.event.id, d.lookupId, d.entry.event.created_at);
                 bag(d.chunk, true);
                 undone++;
                 refusedWhy.push(refused);

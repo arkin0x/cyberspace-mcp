@@ -9,6 +9,8 @@
 //   for the pace guard. Bookkeeping for a limit, not player state: a fresh
 //   or deleted state directory starts the pace again (it guards an agent
 //   playing on, not someone who controls its files).
+// - the undone layers (blocks-undone.json): versions the canonical relay
+//   refused and the agent undid, never taken back from another relay.
 // The bag itself syncs across devices (inventory.ts).
 
 import { bytesToHex, hexToBytes } from '../nostr/event.js'
@@ -122,6 +124,39 @@ export class OwnLayers {
     this.dir.writeJson(`blocks-layers-${suffix}.json`, { version: 1, layers: this.layers })
     this.layers = {}
     this.dir.writeJson(LAYERS_FILE, { version: 1, layers: this.layers })
+  }
+}
+
+const UNDONE_FILE = 'blocks-undone.json'
+const UNDONE_MAX = 2000
+
+/**
+ * The agent's own layer versions it undid because the canonical relay
+ * refused them outright (blocks.ts commit): a relay that stored one anyway
+ * must never bring it back, and the next version of that chunk is dated
+ * after it so it wins wherever it was stored.
+ */
+export class UndoneLayers {
+  private ids: Record<string, { lookupId: string; createdAt: number }>
+
+  constructor(private readonly dir: StateDir) {
+    const f = dir.readJson<{ version?: number; ids?: Record<string, { lookupId: string; createdAt: number }> } | null>(UNDONE_FILE, null)
+    this.ids = f?.version === 1 && f.ids && typeof f.ids === 'object' ? f.ids : {}
+  }
+
+  has(id: string): boolean { return id in this.ids }
+
+  /** The newest undone version's created_at at a chunk, or 0. */
+  newestAt(lookupId: string): number {
+    let n = 0
+    for (const v of Object.values(this.ids)) if (v.lookupId === lookupId && v.createdAt > n) n = v.createdAt
+    return n
+  }
+
+  note(id: string, lookupId: string, createdAt: number): void {
+    const all = Object.entries({ ...this.ids, [id]: { lookupId, createdAt } }).sort((a, b) => b[1].createdAt - a[1].createdAt).slice(0, UNDONE_MAX)
+    this.ids = Object.fromEntries(all)
+    this.dir.writeJson(UNDONE_FILE, { version: 1, ids: this.ids })
   }
 }
 

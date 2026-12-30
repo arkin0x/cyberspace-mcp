@@ -121,11 +121,22 @@ export class BuilderChecks {
                         unanswered.add(k);
                 }
             }
+            // A key named nowhere, by an author with no move at all: a throwaway, which no move of theirs can ever have
+            // named (§4.2): void. One question, asked only then; no answer leaves those keys unanswered.
+            let moves = null;
+            if (ask.some((k) => !unanswered.has(k) && namesOf(k).length === 0)) {
+                const any = await this.ask({ kinds: [ACTION], authors: [author], limit: 1 });
+                moves = any === null ? null : any.some((e) => e.pubkey === author && e.kind === ACTION);
+            }
             for (const k of ask) {
                 if (unanswered.has(k))
                     continue;
                 const namings = namesOf(k);
-                if (namings.length === 0)
+                if (namings.length === 0 && moves === null)
+                    unanswered.add(k);
+                else if (namings.length === 0 && !moves)
+                    facts.set(k, { status: 'void', retiredByName: false, lastAll });
+                else if (namings.length === 0)
                     facts.set(k, { status: 'unknown', retiredByName: false, lastAll });
                 else if (builderKeyValid(k, [...retirements, ...namings]))
                     facts.set(k, { status: 'valid', retiredByName: false, lastAll });

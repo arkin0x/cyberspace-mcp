@@ -33,7 +33,8 @@ export const CHECK_AUTHORS_MAX = 128
 
 /**
  * - valid: named on the author's own move, not retired (§4.4);
- * - void: retired by name, or named before the author's newest `all` (ONOSENDAI ignores its layers);
+ * - void: retired by name, or named before the author's newest `all` (ONOSENDAI ignores its layers), or
+ *   named nowhere by an author with no move at all (a throwaway key: nothing can ever have named it);
  * - unknown: the relay answered, and no naming carrying the b index was found;
  * - unanswered: the canonical relay did not answer a question (a timeout, a rate limit), so nothing is known.
  */
@@ -123,10 +124,19 @@ export class BuilderChecks {
           else unanswered.add(k)
         }
       }
+      // A key named nowhere, by an author with no move at all: a throwaway, which no move of theirs can ever have
+      // named (§4.2): void. One question, asked only then; no answer leaves those keys unanswered.
+      let moves: boolean | null = null
+      if (ask.some((k) => !unanswered.has(k) && namesOf(k).length === 0)) {
+        const any = await this.ask({ kinds: [ACTION], authors: [author], limit: 1 })
+        moves = any === null ? null : any.some((e) => e.pubkey === author && e.kind === ACTION)
+      }
       for (const k of ask) {
         if (unanswered.has(k)) continue
         const namings = namesOf(k)
-        if (namings.length === 0) facts.set(k, { status: 'unknown', retiredByName: false, lastAll })
+        if (namings.length === 0 && moves === null) unanswered.add(k)
+        else if (namings.length === 0 && !moves) facts.set(k, { status: 'void', retiredByName: false, lastAll })
+        else if (namings.length === 0) facts.set(k, { status: 'unknown', retiredByName: false, lastAll })
         else if (builderKeyValid(k, [...retirements, ...namings])) facts.set(k, { status: 'valid', retiredByName: false, lastAll })
         // Named, but every naming before the newest `all`: void, as ONOSENDAI reads it.
         else facts.set(k, { status: 'void', retiredByName: false, lastAll })
