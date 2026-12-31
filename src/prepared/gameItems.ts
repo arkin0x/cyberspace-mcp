@@ -36,15 +36,16 @@ const SECONDS = /^(0|[1-9][0-9]*)$/
 
 /** What a well and an Aurora share: where, since when, and whether picked up. */
 interface Standing { at: Position; plane: Plane; placed: number; out: boolean }
-export interface Well extends Standing { cores: number; strength: string }
+/** `fromWell`: placed from a Well item, so its entry carries ["from", "well"] and its pick-up returns the Well (§8.12.4). */
+export interface Well extends Standing { cores: number; strength: string; fromWell?: boolean }
 export interface Aurora extends Standing { color: string }
 
-const standing = (kind: number, s: Standing, own: string[][], createdAt: number): EventTemplate => ({
+const standing = (kind: number, s: Standing, own: string[][], createdAt: number, after: string[][] = []): EventTemplate => ({
   kind, created_at: createdAt, content: '',
-  tags: [['version', '1'], ['C', positionHex(s.at, s.plane)], ...own, ['placed', String(s.placed)], ...(s.out ? [['status', 'out']] : []), ['-']],
+  tags: [['version', '1'], ['C', positionHex(s.at, s.plane)], ...own, ['placed', String(s.placed)], ...after, ...(s.out ? [['status', 'out']] : []), ['-']],
 })
 
-export const wellTemplate = (w: Well, createdAt: number): EventTemplate => standing(WELL_KIND, w, [['cores', String(w.cores)], ['strength', w.strength]], createdAt)
+export const wellTemplate = (w: Well, createdAt: number): EventTemplate => standing(WELL_KIND, w, [['cores', String(w.cores)], ['strength', w.strength]], createdAt, w.fromWell ? [['from', 'well']] : [])
 export const auroraTemplate = (a: Aurora, createdAt: number): EventTemplate => standing(AURORA_KIND, a, [['color', a.color]], createdAt)
 
 /** A well or an Aurora, signed with its own tags: "A writer writes the tags above and no others" (DECK-0010 §8.8.4, §8.12.4), so signEvent's client tag stays off these two, and only these two. */
@@ -83,7 +84,9 @@ export function readWell(e: BagEntry, bag: FoundIn): Well | null {
   const cores = s && only(s.tags, 'cores')
   const strength = s && only(s.tags, 'strength')
   if (!s || !cores || !CORE_STEPS.map(String).includes(cores) || !strength || !STRENGTHS.includes(strength)) return null
-  return { at: s.at, plane: s.plane, placed: s.placed, out: s.out, cores: Number(cores), strength }
+  // Anything but exactly one ["from", "well"] is a well placed from cores (§8.12.4): a rewrite then writes no from tag.
+  const from = only(s.tags, 'from')
+  return { at: s.at, plane: s.plane, placed: s.placed, out: s.out, cores: Number(cores), strength, ...(from === 'well' ? { fromWell: true } : {}) }
 }
 
 export function readAurora(e: BagEntry, bag: FoundIn): Aurora | null {

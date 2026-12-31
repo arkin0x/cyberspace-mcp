@@ -16,7 +16,7 @@ import { AUDIO_KIND, HIDDEN_KIND, OBJECT_KIND, SHARD_KIND, isReference, type Bag
 import { decryptForRegion, encryptForRegion, regionKeyAt } from '../src/hidden/crypto.js'
 import { bytesToHex, signEvent, type NostrEvent } from '../src/nostr/event.js'
 import { fadeCap, fadeEndCap, sealSound, soundTemplate } from '../src/prepared/sounds.js'
-import { AURORA_KIND, CARD_KIND, WELL_KIND, readWell, recordText, readsAsCard, signStanding } from '../src/prepared/gameItems.js'
+import { AURORA_KIND, CARD_KIND, WELL_KIND, pickedUp, readWell, recordText, readsAsCard, signStanding, wellTemplate } from '../src/prepared/gameItems.js'
 import { prepared } from '../src/prepared/command.js'
 import { pretendRelay } from '../src/prepared/pretendRelay.js'
 import { placeFromHex, positionHex, type Position } from '../src/space/coords.js'
@@ -336,6 +336,48 @@ describe('changing and taking down', () => {
     expect(room[0].tags).toContainEqual(['status', 'out'])
     expect(kinds(await entriesOf(bagAt([4096, 0, 0], 12), 12, [4096, 0, 0]))).toEqual([WELL_KIND])
   })
+
+  // DECK-0010 §8.12.9: a change of strength and a pick-up keep `from` as the entry has it.
+  for (const [name, from, kept] of [
+    ['keeps ["from", "well"]', [['from', 'well']], [['from', 'well']]],
+    ['adds no from tag where there is none', [], []],
+    ['writes no from tag for one of another value, which reads as from cores', [['from', 'cores']], []],
+  ] as Array<[string, string[][], string[][]]>) {
+    it(`${name}, through a change of strength and a take-down`, async () => {
+      const list = (await pieces()).slice(3, 4)
+      write(list)
+      await place()
+      const bag = bagAt([0, 0, 0], 12)!
+      const [well] = await entriesOf(bag, 12) as NostrEvent[]
+      // The same placement, as another of the key's clients would have left it.
+      const tags = [...well.tags.slice(0, -1), ...from, ...well.tags.slice(-1)]
+      const theirs = signStanding({ kind: WELL_KIND, created_at: well.created_at, content: '', tags }, sk)
+      const key = regionKeyAt(ANCHOR, 12, 20)
+      const sealed = await encryptForRegion(key.key, JSON.stringify([theirs]))
+      clock += 100
+      relay.seed(signEvent({ kind: HIDDEN_KIND, created_at: clock, content: '', tags: bag.tags.map((t) => (t[0] === 'encrypted' ? ['encrypted', 'aes-256-gcm', sealed] : t)) }, sk))
+      const fromOf = async (): Promise<string[][]> => {
+        const room = await entriesOf(bagAt([0, 0, 0], 12), 12) as NostrEvent[]
+        expect(room.length).toBe(1)
+        return room[0].tags.filter((t) => t[0] === 'from')
+      }
+      clock += 100
+      write([{ ...list[0], strength: '2' }])
+      let changed = await place()
+      // An entry that is not the one we left is written over only when the run says so.
+      const edited = /--edited (\w+)/.exec(changed.text)?.[1]
+      if (edited) changed = await place('--edited', edited)
+      expect(changed.code, changed.text).toBe(0)
+      expect((await entriesOf(bagAt([0, 0, 0], 12), 12) as NostrEvent[])[0].tags).toContainEqual(['strength', '2'])
+      expect(await fromOf()).toEqual(kept)
+      const code = /--confirm (\w+)/.exec((await run('down', file, '--state', state)).text)![1]
+      clock += 100
+      const down = await run('down', file, '--state', state, '--as', npubEncode(pubkey), '--confirm', code)
+      expect(down.code, down.text).toBe(0)
+      expect((await entriesOf(bagAt([0, 0, 0], 12), 12) as NostrEvent[])[0].tags).toContainEqual(['status', 'out'])
+      expect(await fromOf()).toEqual(kept)
+    })
+  }
 
   it('takes everything down: the card first, wells and Auroras marked and not removed, the rest deleted; and puts it back', async () => {
     write(await pieces())
@@ -1155,6 +1197,24 @@ describe('the entries, against the published vectors and ONOSENDAI', () => {
       const well = readWell(entry, { pubkey: getPublicKey(mine), createdAt: v.bag_created_at, room })
       expect(well !== null, v.name).toBe(v.valid)
       if (well) expect(!well.out, v.name).toBe(v.standing)
+    }
+  })
+
+  it('takes a well as from a Well only with exactly one ["from", "well"], and rewrites it so', () => {
+    const owner = generateSecretKey()
+    const room = { x: 0n, y: 0n, z: 0n }
+    const bag = { pubkey: getPublicKey(owner), createdAt: 100, room }
+    const base = wellTemplate({ at: room, plane: 0, cores: 4, strength: '1', placed: 100, out: false }, 100)
+    const cases: Array<[string[][], boolean]> = [
+      [[['from', 'well']], true], [[], false], [[['from', 'cores']], false], [[['from', 'well', 'x']], false], [[['from', 'well'], ['from', 'well']], false],
+    ]
+    for (const [from, fromWell] of cases) {
+      const entry = signStanding({ ...base, tags: [...base.tags, ...from] }, owner)
+      const well = readWell(entry, bag)!
+      expect(well.fromWell === true).toBe(fromWell)
+      const want = fromWell ? [['from', 'well']] : []
+      expect(pickedUp(entry, bag, 100)!.tags.filter((t) => t[0] === 'from')).toEqual(want)
+      expect(wellTemplate({ ...well, strength: '2' }, 100).tags.filter((t) => t[0] === 'from')).toEqual(want)
     }
   })
 
