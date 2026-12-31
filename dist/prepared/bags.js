@@ -155,12 +155,12 @@ export async function buildBag(t, current, o) {
         const b = p.body;
         if (b.type === 'well') {
             const old = i >= 0 ? readWell(entries[i], bag) : null;
-            // Only its strength: the same placement goes on. Anything else is a new one, in place of a picked-up entry when there is one (§8.12.9).
+            // Only its strength: the same placement goes on, and what it was placed from with it. Anything else is a new one, in place of a picked-up entry when there is one (§8.12.9).
             const same = old && !old.out && was.C === positionHex(p.at, plane) && old.cores === b.cores;
             const taken = new Set([...places.values()].flatMap((x) => (x ? [entryKey(x.entry)] : [])));
             const spare = i >= 0 ? i : entries.findIndex((e) => !!e && readWell(e, bag)?.out === true && !taken.has(entryKey(e)));
             roomChanged();
-            put(p, signStanding(wellTemplate({ at: p.at, plane, cores: b.cores, strength: b.strength, placed: same ? old.placed : now, out: false }, now), signer.sk), spare);
+            put(p, signStanding(wellTemplate({ at: p.at, plane, cores: b.cores, strength: b.strength, placed: same ? old.placed : now, fromWell: same ? old.fromWell : false, out: false }, now), signer.sk), spare);
         }
         else if (b.type === 'aurora') {
             const auroras = entries.flatMap((e, k) => (e && !isReference(e) && e.kind === AURORA_KIND ? [{ k, read: readAurora(e, bag) }] : []));

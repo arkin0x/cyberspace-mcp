@@ -28,11 +28,11 @@ export const CHANGE_GAP_S = 60;
 export const RECORD_MAX_BYTES = 98_304;
 const COLOR = /^#[0-9a-f]{6}$/;
 const SECONDS = /^(0|[1-9][0-9]*)$/;
-const standing = (kind, s, own, createdAt) => ({
+const standing = (kind, s, own, createdAt, after = []) => ({
     kind, created_at: createdAt, content: '',
-    tags: [['version', '1'], ['C', positionHex(s.at, s.plane)], ...own, ['placed', String(s.placed)], ...(s.out ? [['status', 'out']] : []), ['-']],
+    tags: [['version', '1'], ['C', positionHex(s.at, s.plane)], ...own, ['placed', String(s.placed)], ...after, ...(s.out ? [['status', 'out']] : []), ['-']],
 });
-export const wellTemplate = (w, createdAt) => standing(WELL_KIND, w, [['cores', String(w.cores)], ['strength', w.strength]], createdAt);
+export const wellTemplate = (w, createdAt) => standing(WELL_KIND, w, [['cores', String(w.cores)], ['strength', w.strength]], createdAt, w.fromWell ? [['from', 'well']] : []);
 export const auroraTemplate = (a, createdAt) => standing(AURORA_KIND, a, [['color', a.color]], createdAt);
 /** A well or an Aurora, signed with its own tags: "A writer writes the tags above and no others" (DECK-0010 §8.8.4, §8.12.4), so signEvent's client tag stays off these two, and only these two. */
 export function signStanding(template, secretKey) {
@@ -71,7 +71,9 @@ export function readWell(e, bag) {
     const strength = s && only(s.tags, 'strength');
     if (!s || !cores || !CORE_STEPS.map(String).includes(cores) || !strength || !STRENGTHS.includes(strength))
         return null;
-    return { at: s.at, plane: s.plane, placed: s.placed, out: s.out, cores: Number(cores), strength };
+    // Anything but exactly one ["from", "well"] is a well placed from cores (§8.12.4): a rewrite then writes no from tag.
+    const from = only(s.tags, 'from');
+    return { at: s.at, plane: s.plane, placed: s.placed, out: s.out, cores: Number(cores), strength, ...(from === 'well' ? { fromWell: true } : {}) };
 }
 export function readAurora(e, bag) {
     const s = readStanding(e, AURORA_KIND, bag);
